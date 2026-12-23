@@ -1,0 +1,243 @@
+import Foundation
+
+/// The API key + shared secret from https://www.flickr.com/services/apps/create/
+public struct FlickrAppCredentials: Codable, Sendable, Equatable {
+    public var key: String
+    public var secret: String
+
+    public init(key: String, secret: String) {
+        self.key = key
+        self.secret = secret
+    }
+
+    public var isFilled: Bool {
+        !key.trimmingCharacters(in: .whitespaces).isEmpty
+            && !secret.trimmingCharacters(in: .whitespaces).isEmpty
+    }
+}
+
+/// The long-lived access token handed back at the end of the OAuth dance.
+public struct FlickrAccessToken: Codable, Sendable, Equatable {
+    public var token: String
+    public var secret: String
+    public var userID: String
+    public var username: String
+    public var fullName: String
+
+    public init(token: String, secret: String, userID: String, username: String, fullName: String) {
+        self.token = token
+        self.secret = secret
+        self.userID = userID
+        self.username = username
+        self.fullName = fullName
+    }
+}
+
+/// What the access token is allowed to do. Flickr's scopes are cumulative.
+public enum FlickrPermission: String, Codable, Sendable, CaseIterable {
+    case read
+    case write
+    case delete
+
+    public var label: String {
+        switch self {
+        case .read: return "Read only"
+        case .write: return "Read and write"
+        case .delete: return "Read, write, and delete"
+        }
+    }
+}
+
+/// OAuth 2.0 session for Google Cloud / Gemini Developer API access.
+public struct GoogleOAuthToken: Codable, Sendable, Equatable {
+    public var accessToken: String
+    public var refreshToken: String
+    public var expiresAt: Date
+    public var email: String
+
+    public init(accessToken: String, refreshToken: String, expiresAt: Date, email: String = "") {
+        self.accessToken = accessToken
+        self.refreshToken = refreshToken
+        self.expiresAt = expiresAt
+        self.email = email
+    }
+
+    public var isExpired: Bool {
+        Date().addingTimeInterval(60) >= expiresAt
+    }
+}
+
+/// Everything the app persists, as one record.
+///
+/// This is deliberately a single blob: each keychain item carries its own ACL,
+/// and macOS prompts per item. Consolidating everything here means one authorization
+/// prompt total, even as additional AI providers are added.
+public struct StoredCredentials: Codable, Sendable, Equatable {
+    public var apiKey = ""
+    public var apiSecret = ""
+    public var oauthToken = ""
+    public var oauthSecret = ""
+    public var userID = ""
+    public var username = ""
+    public var fullName = ""
+    public var permission = FlickrPermission.read
+    /// Blank means "fall back to ANTHROPIC_API_KEY"; we never persist the env value.
+    public var anthropicKey = ""
+    /// Blank means "fall back to GEMINI_API_KEY"; we never persist the env value.
+    public var geminiKey = ""
+    /// Optional Google Cloud OAuth Desktop client for OAuth-based Gemini API calls.
+    public var googleOAuthClientID = ""
+    public var googleOAuthClientSecret = ""
+    public var googleOAuthToken: GoogleOAuthToken?
+
+    public init() {}
+
+    /// Backward-compatible decoding so existing Keychain blobs without Gemini/Google fields load cleanly.
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        apiKey = try c.decodeIfPresent(String.self, forKey: .apiKey) ?? ""
+        apiSecret = try c.decodeIfPresent(String.self, forKey: .apiSecret) ?? ""
+        oauthToken = try c.decodeIfPresent(String.self, forKey: .oauthToken) ?? ""
+        oauthSecret = try c.decodeIfPresent(String.self, forKey: .oauthSecret) ?? ""
+        userID = try c.decodeIfPresent(String.self, forKey: .userID) ?? ""
+        username = try c.decodeIfPresent(String.self, forKey: .username) ?? ""
+        fullName = try c.decodeIfPresent(String.self, forKey: .fullName) ?? ""
+        permission = try c.decodeIfPresent(FlickrPermission.self, forKey: .permission) ?? .read
+        anthropicKey = try c.decodeIfPresent(String.self, forKey: .anthropicKey) ?? ""
+        geminiKey = try c.decodeIfPresent(String.self, forKey: .geminiKey) ?? ""
+        googleOAuthClientID = try c.decodeIfPresent(String.self, forKey: .googleOAuthClientID) ?? ""
+        googleOAuthClientSecret = try c.decodeIfPresent(String.self, forKey: .googleOAuthClientSecret) ?? ""
+        googleOAuthToken = try c.decodeIfPresent(GoogleOAuthToken.self, forKey: .googleOAuthToken)
+    }
+
+    public var app: FlickrAppCredentials {
+        FlickrAppCredentials(key: apiKey, secret: apiSecret)
+    }
+
+    public var token: FlickrAccessToken? {
+        guard !oauthToken.isEmpty, !oauthSecret.isEmpty, !userID.isEmpty else { return nil }
+        return FlickrAccessToken(
+            token: oauthToken,
+            secret: oauthSecret,
+            userID: userID,
+            username: username,
+            fullName: fullName
+        )
+    }
+
+    public mutating func adopt(token: FlickrAccessToken, permission: FlickrPermission) {
+        oauthToken = token.token
+        oauthSecret = token.secret
+        userID = token.userID
+        username = token.username
+        fullName = token.fullName
+        self.permission = permission
+    }
+
+    public func with(anthropicKey: String) -> StoredCredentials {
+        var copy = self
+        copy.anthropicKey = anthropicKey
+        return copy
+    }
+
+    public func with(geminiKey: String) -> StoredCredentials {
+        var copy = self
+        copy.geminiKey = geminiKey
+        return copy
+    }
+
+    public mutating func clearToken() {
+        oauthToken = ""
+        oauthSecret = ""
+        userID = ""
+        username = ""
+        fullName = ""
+        permission = .read
+    }
+}
+
+/// Reads and writes the single keychain record.
+public enum CredentialStore {
+    private static let account = "flickrino.credentials.v1"
+    private static let migrationFlag = "flickrino.migratedCredentials"
+
+    /// The five items this used to be, kept only long enough to migrate.
+    private enum Legacy {
+        static let apiKey = "flickr.api.key"
+        static let apiSecret = "flickr.api.secret"
+        static let oauthToken = "flickr.oauth.token"
+        static let oauthSecret = "flickr.oauth.secret"
+        static let anthropicKey = "anthropic.api.key"
+        static let all = [apiKey, apiSecret, oauthToken, oauthSecret, anthropicKey]
+
+        static let userID = "flickr.user.id"
+        static let username = "flickr.user.name"
+        static let fullName = "flickr.user.fullname"
+        static let permission = "flickr.permission"
+        static let defaultsKeys = [userID, username, fullName, permission]
+    }
+
+    /// One keychain read per launch. Falls back to migrating the old layout the
+    /// first time, then never touches those items again.
+    public static func load() -> StoredCredentials {
+        if let raw = Keychain.get(account),
+           let data = raw.data(using: .utf8),
+           let decoded = try? JSONDecoder().decode(StoredCredentials.self, from: data) {
+            return decoded
+        }
+        return migrateFromLegacyLayout()
+    }
+
+    public static func save(_ credentials: StoredCredentials) throws {
+        let data = try JSONEncoder().encode(credentials)
+        try Keychain.set(String(decoding: data, as: UTF8.self), for: account)
+    }
+
+    public static func anthropicKey(from stored: StoredCredentials) -> String? {
+        let trimmed = stored.anthropicKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty { return trimmed }
+        return ProcessInfo.processInfo.environment["ANTHROPIC_API_KEY"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    public static func geminiKey(from stored: StoredCredentials) -> String? {
+        let trimmed = stored.geminiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty { return trimmed }
+        let env = ProcessInfo.processInfo.environment["GEMINI_API_KEY"]
+            ?? ProcessInfo.processInfo.environment["GOOGLE_API_KEY"]
+        return env?.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// Reads the pre-consolidation items once, rewrites them as one record, and
+    /// deletes the originals. Costs one final round of prompts, then it is done.
+    private static func migrateFromLegacyLayout() -> StoredCredentials {
+        let defaults = UserDefaults.standard
+        guard !defaults.bool(forKey: migrationFlag) else { return StoredCredentials() }
+        defaults.set(true, forKey: migrationFlag)
+
+        var credentials = StoredCredentials()
+        credentials.apiKey = Keychain.get(Legacy.apiKey) ?? ""
+        credentials.apiSecret = Keychain.get(Legacy.apiSecret) ?? ""
+        credentials.oauthToken = Keychain.get(Legacy.oauthToken) ?? ""
+        credentials.oauthSecret = Keychain.get(Legacy.oauthSecret) ?? ""
+        credentials.anthropicKey = Keychain.get(Legacy.anthropicKey) ?? ""
+        credentials.userID = defaults.string(forKey: Legacy.userID) ?? ""
+        credentials.username = defaults.string(forKey: Legacy.username) ?? ""
+        credentials.fullName = defaults.string(forKey: Legacy.fullName) ?? ""
+        credentials.permission = defaults.string(forKey: Legacy.permission)
+            .flatMap(FlickrPermission.init(rawValue:)) ?? .read
+
+        guard credentials != StoredCredentials() else { return credentials }
+
+        try? save(credentials)
+        Legacy.all.forEach(Keychain.delete)
+        Legacy.defaultsKeys.forEach(defaults.removeObject(forKey:))
+        return credentials
+    }
+
+    /// Forgets everything, including the migration marker.
+    public static func reset() {
+        Keychain.delete(account)
+        UserDefaults.standard.removeObject(forKey: migrationFlag)
+    }
+}

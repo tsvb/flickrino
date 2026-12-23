@@ -1,0 +1,701 @@
+import AppKit
+import FlickrKit
+import SwiftUI
+
+/// Side-by-side review workspace for exact metadata duplicates, Apple Vision visual matches,
+/// and near-identical burst sequences.
+struct DuplicatesView: View {
+    @Environment(AppModel.self) private var model
+
+    enum ScopeChoice: String, CaseIterable, Identifiable {
+        case library = "Entire Library"
+        case lastView = "Last View"
+        case selection = "Selected"
+        var id: String { rawValue }
+    }
+
+    enum KindFilter: String, CaseIterable, Identifiable {
+        case all = "All"
+        case exact = "Exact"
+        case visual = "Visual"
+        case bursts = "Bursts"
+        var id: String { rawValue }
+    }
+
+    @State private var scopeChoice: ScopeChoice = .library
+    @State private var kindFilter: KindFilter = .all
+    @State private var sensitivity: DuplicateSensitivity = .balanced
+    @State private var includeBursts = true
+    @State private var scopePhotos: [Photo] = []
+
+    @State private var selectedGroupID: String?
+    @State private var chosenKeeperByGroup: [String: String] = [:]
+    @State private var mergeTagsIntoKeeper = true
+    @State private var mergeAlbumsIntoKeeper = true
+    @State private var confirmDeleteGroup: DuplicateGroup?
+
+    private var filteredGroups: [DuplicateGroup] {
+        switch kindFilter {
+        case .all:
+            return model.duplicateGroups
+        case .exact:
+            return model.duplicateGroups.filter { $0.kind == .exactMetadata }
+        case .visual:
+            return model.duplicateGroups.filter { $0.kind == .visualDuplicate }
+        case .bursts:
+            return model.duplicateGroups.filter { $0.kind == .burst }
+        }
+    }
+
+    private var activeGroup: DuplicateGroup? {
+        if let id = selectedGroupID, let hit = filteredGroups.first(where: { $0.id == id }) {
+            return hit
+        }
+        return filteredGroups.first
+    }
+
+    private var scanOptions: DuplicateFinder.Options {
+        DuplicateFinder.Options(
+            sensitivity: sensitivity,
+            burstWindowSeconds: 5.0,
+            includeBursts: includeBursts
+        )
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            controlBar
+            if model.isScanningDuplicates {
+                scanProgressBar
+            }
+            Divider()
+
+            if filteredGroups.isEmpty {
+                emptyState
+            } else {
+                HSplitView {
+                    groupSidebar
+                        .frame(minWidth: 230, idealWidth: 270, maxWidth: 340)
+
+                    if let group = activeGroup {
+                        comparisonStage(for: group)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    } else {
+                        ContentUnavailableView(
+                            "Pick a Group",
+                            systemImage: "square.on.square",
+                            description: Text("Select a duplicate or burst group on the left to compare side-by-side.")
+                        )
+                    }
+                }
+            }
+        }
+        .background(Color(nsColor: .textBackgroundColor))
+        .task(id: scopeChoice) {
+            await loadScopeAndQuickScan()
+        }
+        .onChange(of: sensitivity) {
+            reclusterWithCachedEmbeddings()
+        }
+        .onChange(of: includeBursts) {
+            reclusterWithCachedEmbeddings()
+        }
+        .confirmationDialog(
+            deleteDialogTitle,
+            isPresented: Binding(
+                get: { confirmDeleteGroup != nil },
+                set: { if !$0 { confirmDeleteGroup = nil } }
+            ),
+            titleVisibility: .visible
+        ) {
+            if let group = confirmDeleteGroup {
+                let keeper = resolvedKeeper(in: group)
+                let others = group.photos.filter { $0.id != keeper.id }
+                Button("Delete \(others.count) Duplicate\(others.count == 1 ? "" : "s") Permanently", role: .destructive) {
+                    confirmDeleteGroup = nil
+                    Task {
+                        await model.resolveDuplicateGroup(
+                            group,
+                            keeper: keeper,
+                            others: others,
+                            mergeTags: mergeTagsIntoKeeper,
+                            mergeAlbums: mergeAlbumsIntoKeeper,
+                            deleteOthers: true
+                        )
+                    }
+                }
+            }
+            Button("Cancel", role: .cancel) { confirmDeleteGroup = nil }
+        } message: {
+            if let group = confirmDeleteGroup {
+                let keeper = resolvedKeeper(in: group)
+                let keeperName = keeper.title.isEmpty ? "Untitled (\(keeper.id))" : keeper.title
+                Text("This cannot be undone. \u{201C}\(keeperName)\u{201D} will be kept"
+                     + (mergeTagsIntoKeeper || mergeAlbumsIntoKeeper ? " after copying tags/albums over" : "")
+                     + ", and the other copies will be removed from Flickr permanently.")
+            }
+        }
+    }
+
+    private var deleteDialogTitle: String {
+        guard let group = confirmDeleteGroup else { return "Delete duplicates?" }
+        let count = max(0, group.photos.count - 1)
+        return "Keep best & delete \(count) duplicate\(count == 1 ? "" : "s") from Flickr?"
+    }
+
+    // MARK: - Top Control Bar
+
+    private var controlBar: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 10) {
+                Picker("Scope", selection: $scopeChoice) {
+                    Text("Entire Library").tag(ScopeChoice.library)
+                    if model.lastLibrarySource != .photostream {
+                        Text(model.title(for: model.lastLibrarySource)).tag(ScopeChoice.lastView)
+                    }
+                    if !model.selection.isEmpty {
+                        Text("Selected (\(model.selection.count))").tag(ScopeChoice.selection)
+                    }
+                }
+                .labelsHidden()
+                .frame(width: 160)
+                .controlSize(.small)
+
+                Picker("Sensitivity", selection: $sensitivity) {
+                    ForEach(DuplicateSensitivity.allCases) { level in
+                        Text(level.rawValue).tag(level)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .frame(width: 210)
+                .controlSize(.small)
+                .help("Visual similarity threshold for Apple Vision feature prints")
+
+                Toggle("Include bursts", isOn: $includeBursts)
+                    .controlSize(.small)
+
+                Spacer()
+
+                if model.indexStats.embeddingIndexedCount > 0 {
+                    Text("\(model.indexStats.embeddingIndexedCount.formatted())/\(model.indexStats.photoCount.formatted()) fingerprinted")
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                }
+
+                if model.isScanningDuplicates {
+                    Button("Stop", role: .cancel) {
+                        model.stopDuplicateScan()
+                    }
+                    .controlSize(.small)
+                } else {
+                    Button {
+                        model.startDuplicateScan(
+                            in: scopePhotos,
+                            runVisualExtraction: true,
+                            options: scanOptions
+                        )
+                    } label: {
+                        Label("Visual AI Scan", systemImage: "eye.circle")
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                    .disabled(scopePhotos.count < 2)
+                    .help("Analyze images locally on Apple Silicon using Vision VNFeaturePrintObservation")
+                }
+            }
+
+            HStack(spacing: 6) {
+                filterPill(.all, count: model.duplicateGroups.count)
+                filterPill(.exact, count: model.duplicateGroups.filter { $0.kind == .exactMetadata }.count)
+                filterPill(.visual, count: model.duplicateGroups.filter { $0.kind == .visualDuplicate }.count)
+                filterPill(.bursts, count: model.duplicateGroups.filter { $0.kind == .burst }.count)
+                Spacer()
+                if !model.dismissedDuplicateGroupIDs.isEmpty {
+                    Button("Reset Dismissed (\(model.dismissedDuplicateGroupIDs.count))") {
+                        model.dismissedDuplicateGroupIDs.removeAll()
+                        reclusterWithCachedEmbeddings()
+                    }
+                    .buttonStyle(.link)
+                    .controlSize(.small)
+                }
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 9)
+        .background(.bar)
+    }
+
+    private func filterPill(_ kind: KindFilter, count: Int) -> some View {
+        let active = kindFilter == kind
+        return Button {
+            kindFilter = kind
+        } label: {
+            HStack(spacing: 4) {
+                Text(kind.rawValue)
+                Text("\(count)")
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(active ? Color.accentColor : .secondary)
+            }
+            .font(.callout)
+            .foregroundStyle(active ? Color.accentColor : .secondary)
+            .padding(.horizontal, 9)
+            .padding(.vertical, 3)
+            .background(
+                active ? Color.accentColor.opacity(0.15) : Color.secondary.opacity(0.10),
+                in: Capsule()
+            )
+        }
+        .buttonStyle(.plain)
+    }
+
+    private var scanProgressBar: some View {
+        HStack(spacing: 10) {
+            ProgressView().controlSize(.mini)
+            Text(model.duplicateScanLabel ?? "Scanning…")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            if let progress = model.duplicateScanProgress {
+                ProgressView(value: progress)
+                    .frame(width: 180)
+            }
+            Spacer()
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 6)
+        .background(Color.accentColor.opacity(0.08))
+    }
+
+    // MARK: - Left Group List
+
+    private var groupSidebar: some View {
+        List(filteredGroups, selection: Binding(
+            get: { activeGroup?.id },
+            set: { newID in
+                selectedGroupID = newID
+                if let newID, let grp = filteredGroups.first(where: { $0.id == newID }), let first = grp.photos.first {
+                    model.selection = [first.id]
+                }
+            }
+        )) { group in
+            HStack(spacing: 10) {
+                stackedThumbnail(for: group)
+
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: 5) {
+                        kindBadge(for: group)
+                        Text("\(group.photos.count) photos")
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
+                    Text(group.photos.first?.title.isEmpty == false ? group.photos[0].title : "Untitled")
+                        .font(.callout.weight(.medium))
+                        .lineLimit(1)
+                    Text(group.reason)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+            }
+            .padding(.vertical, 3)
+            .tag(group.id)
+        }
+        .listStyle(.inset(alternatesRowBackgrounds: true))
+    }
+
+    private func stackedThumbnail(for group: DuplicateGroup) -> some View {
+        ZStack {
+            if group.photos.count > 1 {
+                RemoteImage(url: group.photos[1].url(size: .thumbnail), maxPixelSize: 120)
+                    .frame(width: 38, height: 38)
+                    .clipShape(RoundedRectangle(cornerRadius: 5))
+                    .offset(x: 6, y: -4)
+                    .opacity(0.85)
+            }
+            if let first = group.photos.first {
+                RemoteImage(url: first.url(size: .thumbnail), maxPixelSize: 120)
+                    .frame(width: 42, height: 42)
+                    .clipShape(RoundedRectangle(cornerRadius: 6))
+                    .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(.background, lineWidth: 1.5))
+                    .offset(x: -3, y: 2)
+            }
+        }
+        .frame(width: 52, height: 48)
+    }
+
+    private func kindBadge(for group: DuplicateGroup) -> some View {
+        let color: Color = {
+            switch group.kind {
+            case .exactMetadata: return .red
+            case .visualDuplicate: return .orange
+            case .burst: return .blue
+            }
+        }()
+        let text: String = {
+            if let pct = group.similarityPercent, group.kind != .exactMetadata {
+                return "\(group.kind.shortLabel) \(pct)%"
+            }
+            return group.kind.shortLabel
+        }()
+        return Text(text)
+            .font(.caption2.weight(.semibold))
+            .foregroundStyle(color)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 1)
+            .background(color.opacity(0.14), in: Capsule())
+    }
+
+    // MARK: - Right Side-by-Side Comparison Stage
+
+    private func comparisonStage(for group: DuplicateGroup) -> some View {
+        let keeper = resolvedKeeper(in: group)
+        let others = group.photos.filter { $0.id != keeper.id }
+        let maxPixels = group.photos.map { ($0.originalWidth ?? 0) * ($0.originalHeight ?? 0) }.max() ?? 0
+        let maxViews = group.photos.map(\.views).max() ?? 0
+        let maxFaves = group.photos.map(\.faves).max() ?? 0
+
+        return VStack(spacing: 0) {
+            // Stage header
+            HStack(spacing: 10) {
+                kindBadge(for: group)
+                Text(group.reason)
+                    .font(.headline)
+                Spacer()
+                Button {
+                    if let second = others.first {
+                        model.openLightboxCompare(primaryID: keeper.id, secondaryID: second.id, in: group.photos)
+                    } else {
+                        model.openLightbox(for: keeper.id, in: group.photos)
+                    }
+                } label: {
+                    Label("Compare 2-Up in Lightbox", systemImage: "rectangle.split.2x1")
+                }
+                .controlSize(.small)
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 10)
+            .background(.bar)
+            Divider()
+
+            // Side-by-side candidate cards
+            ScrollView([.horizontal, .vertical]) {
+                HStack(alignment: .top, spacing: 14) {
+                    ForEach(group.photos) { photo in
+                        let isKeeper = photo.id == keeper.id
+                        let isRecommended = photo.id == group.recommendedKeeperID
+                        let albums = model.duplicateAlbumMemberships[photo.id] ?? []
+
+                        DuplicateCandidateCard(
+                            photo: photo,
+                            albums: albums,
+                            isKeeper: isKeeper,
+                            isRecommended: isRecommended,
+                            isBestResolution: maxPixels > 0 && ((photo.originalWidth ?? 0) * (photo.originalHeight ?? 0)) == maxPixels,
+                            isBestViews: maxViews > 0 && photo.views == maxViews,
+                            isBestFaves: maxFaves > 0 && photo.faves == maxFaves,
+                            onChooseKeeper: {
+                                chosenKeeperByGroup[group.id] = photo.id
+                                model.selection = [photo.id]
+                            },
+                            onInspect: {
+                                model.selection = [photo.id]
+                            },
+                            onOpenLightbox: {
+                                model.openLightbox(for: photo.id, in: group.photos)
+                            }
+                        )
+                    }
+                }
+                .padding(16)
+            }
+
+            Divider()
+
+            // Resolution bar
+            HStack(spacing: 12) {
+                VStack(alignment: .leading, spacing: 4) {
+                    Toggle("Copy tags from removed copies into keeper", isOn: $mergeTagsIntoKeeper)
+                    Toggle("Add keeper to albums of removed copies", isOn: $mergeAlbumsIntoKeeper)
+                }
+                .controlSize(.small)
+                .disabled(!model.canWrite)
+
+                Spacer()
+
+                Button("Not Duplicates") {
+                    model.dismissDuplicateGroup(group)
+                }
+                .controlSize(.regular)
+
+                Button {
+                    Task {
+                        await model.resolveDuplicateGroup(
+                            group,
+                            keeper: keeper,
+                            others: others,
+                            mergeTags: mergeTagsIntoKeeper,
+                            mergeAlbums: mergeAlbumsIntoKeeper,
+                            deleteOthers: false,
+                            flagTag: "duplicate"
+                        )
+                    }
+                } label: {
+                    Label("Tag \(others.count) as duplicate", systemImage: "tag")
+                }
+                .disabled(!model.canWrite || others.isEmpty)
+                .help("Non-destructive: merges tags/albums into keeper and tags the other copies with 'duplicate'")
+
+                Button(role: .destructive) {
+                    confirmDeleteGroup = group
+                } label: {
+                    Label("Keep Best & Delete \(others.count)…", systemImage: "trash")
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(.red)
+                .disabled(!model.canDelete || others.isEmpty)
+                .help(model.canDelete
+                    ? "Keep the selected best photo and permanently delete the other copies from Flickr"
+                    : "Reconnect with delete access in Settings to delete duplicates permanently")
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 12)
+            .background(.bar)
+        }
+    }
+
+    private var emptyState: some View {
+        ContentUnavailableView {
+            Label(
+                model.duplicateGroups.isEmpty ? "No Duplicates Found Yet" : "No Matches for This Filter",
+                systemImage: "checkmark.seal"
+            )
+        } description: {
+            if !model.duplicateGroups.isEmpty {
+                Text("Switch the filter above to see the other detected groups.")
+            } else if model.indexStats.embeddingIndexedCount < scopePhotos.count {
+                Text("Metadata scan found no exact duplicates. Run Visual AI Scan to compare photos visually on-device using Apple Vision.")
+            } else {
+                Text("Your scanned photos look clean! Try switching sensitivity to Broad if you want to surface looser burst shots.")
+            }
+        } actions: {
+            if model.duplicateGroups.isEmpty && scopePhotos.count >= 2 && !model.isScanningDuplicates {
+                Button("Run Visual AI Scan") {
+                    model.startDuplicateScan(
+                        in: scopePhotos,
+                        runVisualExtraction: true,
+                        options: scanOptions
+                    )
+                }
+                .buttonStyle(.borderedProminent)
+            } else if !model.duplicateGroups.isEmpty {
+                Button("Show All Groups") {
+                    kindFilter = .all
+                }
+            }
+        }
+    }
+
+    // MARK: - Helpers
+
+    private func resolvedKeeper(in group: DuplicateGroup) -> Photo {
+        if let chosenID = chosenKeeperByGroup[group.id],
+           let found = group.photos.first(where: { $0.id == chosenID }) {
+            return found
+        }
+        return group.photos.first(where: { $0.id == group.recommendedKeeperID }) ?? group.photos[0]
+    }
+
+    private func loadScopeAndQuickScan() async {
+        switch scopeChoice {
+        case .library:
+            scopePhotos = await model.photosInScope(.photostream)
+        case .lastView:
+            scopePhotos = await model.photosInScope(model.lastLibrarySource)
+        case .selection:
+            scopePhotos = model.selectedPhotos
+        }
+        reclusterWithCachedEmbeddings()
+    }
+
+    private func reclusterWithCachedEmbeddings() {
+        model.startDuplicateScan(
+            in: scopePhotos,
+            runVisualExtraction: false,
+            options: scanOptions
+        )
+    }
+}
+
+// MARK: - Candidate Card
+
+private struct DuplicateCandidateCard: View {
+    @Environment(AppModel.self) private var model
+
+    let photo: Photo
+    let albums: [Album]
+    let isKeeper: Bool
+    let isRecommended: Bool
+    let isBestResolution: Bool
+    let isBestViews: Bool
+    let isBestFaves: Bool
+    let onChooseKeeper: () -> Void
+    let onInspect: () -> Void
+    let onOpenLightbox: () -> Void
+
+    private var resolutionLabel: String {
+        guard let w = photo.originalWidth, let h = photo.originalHeight, w > 0, h > 0 else {
+            return "Unknown"
+        }
+        let mp = Double(w * h) / 1_000_000.0
+        return String(format: "%d × %d (%.1f MP)", w, h, mp)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            // Keeper header pill
+            HStack {
+                if isKeeper {
+                    Label(isRecommended ? "Keep (Recommended)" : "Keep", systemImage: "checkmark.circle.fill")
+                        .font(.callout.weight(.semibold))
+                        .foregroundStyle(.green)
+                } else {
+                    Label("Duplicate Copy", systemImage: "minus.circle")
+                        .font(.callout.weight(.medium))
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                if !isKeeper {
+                    Button("Keep This") { onChooseKeeper() }
+                        .controlSize(.small)
+                }
+            }
+
+            // Preview image
+            RemoteImage(
+                url: photo.url(size: .medium) ?? photo.url(size: .small),
+                placeholderURL: photo.url(size: .thumbnail),
+                contentMode: .fit,
+                maxPixelSize: 800
+            )
+            .frame(width: 280, height: 210)
+            .background(Color.black.opacity(0.06), in: RoundedRectangle(cornerRadius: 8))
+            .clipShape(RoundedRectangle(cornerRadius: 8))
+            .overlay(alignment: .topTrailing) {
+                Button(action: onOpenLightbox) {
+                    Image(systemName: "arrow.up.left.and.arrow.down.right")
+                        .font(.caption)
+                        .foregroundStyle(.white)
+                        .padding(6)
+                        .background(.black.opacity(0.55), in: Circle())
+                }
+                .buttonStyle(.plain)
+                .padding(6)
+                .help("Open in Lightbox")
+            }
+            .contentShape(Rectangle())
+            .onTapGesture { onInspect() }
+            .simultaneousGesture(TapGesture(count: 2).onEnded { onOpenLightbox() })
+
+            Text(photo.title.isEmpty ? "Untitled" : photo.title)
+                .font(.headline)
+                .lineLimit(2)
+
+            // Metrics table
+            Grid(alignment: .leading, horizontalSpacing: 10, verticalSpacing: 4) {
+                metricRow("Resolution", resolutionLabel, highlight: isBestResolution)
+                metricRow("Views", photo.views.formatted(), highlight: isBestViews)
+                metricRow("Faves", "\(photo.faves.formatted()) · \(photo.comments) comments", highlight: isBestFaves)
+                metricRow("Visibility", photo.visibility.label, highlight: false)
+                if let taken = photo.formattedDateTaken {
+                    metricRow("Taken", taken, highlight: false)
+                }
+                if let uploaded = photo.dateUploaded {
+                    metricRow("Uploaded", uploaded.formatted(date: .abbreviated, time: .shortened), highlight: false)
+                }
+                if photo.hasLocation {
+                    metricRow("GPS", "Geotagged", highlight: true)
+                }
+                metricRow("Photo ID", photo.id, highlight: false)
+            }
+            .font(.caption)
+
+            // Albums
+            VStack(alignment: .leading, spacing: 4) {
+                Text("Albums (\(albums.count))")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                if albums.isEmpty {
+                    Text("Not in any album")
+                        .font(.caption2)
+                        .foregroundStyle(.tertiary)
+                } else {
+                    FlowLayout(spacing: 4) {
+                        ForEach(albums) { album in
+                            Label(album.title, systemImage: "rectangle.stack")
+                                .font(.caption2)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(Color.green.opacity(0.14), in: Capsule())
+                        }
+                    }
+                }
+            }
+
+            // Tags
+            VStack(alignment: .leading, spacing: 4) {
+                Text("Tags (\(photo.tags.count))")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                if photo.tags.isEmpty {
+                    Text("No tags")
+                        .font(.caption2)
+                        .foregroundStyle(.tertiary)
+                } else {
+                    FlowLayout(spacing: 4) {
+                        ForEach(photo.tags.prefix(12), id: \.self) { tag in
+                            Text(tag)
+                                .font(.caption2)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(Color.accentColor.opacity(0.12), in: Capsule())
+                        }
+                        if photo.tags.count > 12 {
+                            Text("+\(photo.tags.count - 12)")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                }
+            }
+
+            if let url = model.webURL(for: photo) {
+                Link("Open on Flickr", destination: url)
+                    .font(.caption)
+            }
+        }
+        .padding(12)
+        .frame(width: 304, alignment: .topLeading)
+        .background(
+            isKeeper ? Color.green.opacity(0.06) : Color(nsColor: .controlBackgroundColor),
+            in: RoundedRectangle(cornerRadius: 10)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 10)
+                .strokeBorder(
+                    isKeeper ? Color.green.opacity(0.7) : Color.primary.opacity(0.12),
+                    lineWidth: isKeeper ? 2 : 1
+                )
+        )
+    }
+
+    private func metricRow(_ label: String, _ value: String, highlight: Bool) -> some View {
+        GridRow {
+            Text(label)
+                .foregroundStyle(.secondary)
+            Text(value)
+                .foregroundStyle(highlight ? .green : .primary)
+                .fontWeight(highlight ? .semibold : .regular)
+                .lineLimit(1)
+        }
+    }
+}

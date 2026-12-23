@@ -1,0 +1,248 @@
+import Foundation
+import Synchronization
+import Testing
+@testable import FlickrKit
+
+private final class BackupMockURLProtocol: URLProtocol, @unchecked Sendable {
+    typealias Handler = @Sendable (URLRequest) throws -> (HTTPURLResponse, Data)
+    private static let handlers = Mutex<[String: Handler]>([:])
+
+    static func makeSession(handler: @escaping Handler) -> URLSession {
+        let token = UUID().uuidString
+        handlers.withLock { $0[token] = handler }
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [BackupMockURLProtocol.self]
+        config.httpAdditionalHeaders = ["X-Backup-Mock": token]
+        return URLSession(configuration: config)
+    }
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        guard let token = request.value(forHTTPHeaderField: "X-Backup-Mock"),
+              let handler = Self.handlers.withLock({ $0[token] }) else {
+            client?.urlProtocol(self, didFailWithError: URLError(.badURL))
+            return
+        }
+        do {
+            let (resp, data) = try handler(request)
+            client?.urlProtocol(self, didReceive: resp, cacheStoragePolicy: .notAllowed)
+            client?.urlProtocol(self, didLoad: data)
+            client?.urlProtocolDidFinishLoading(self)
+        } catch {
+            client?.urlProtocol(self, didFailWithError: error)
+        }
+    }
+
+    override func stopLoading() {}
+}
+
+@Suite("Album Ordering & Incremental Backup Exporter")
+struct BackupAndOrderingTests {
+    private func makeAlbum(id: String, title: String, primaryPhotoID: String = "1", photoCount: Int = 1) -> Album {
+        Album(json: .object([
+            "id": .string(id),
+            "title": .object(["_content": .string(title)]),
+            "description": .object(["_content": .string("")]),
+            "photos": .int(photoCount),
+            "videos": .int(0),
+            "primary": .string(primaryPhotoID),
+            "secret": .string("s"),
+            "server": .string("1"),
+        ]))
+    }
+
+    @Test("AlbumOrdering moves single and multi-selected items while preserving relative order")
+    func albumOrderingMoves() {
+        let ids = ["a", "b", "c", "d", "e"]
+
+        // Single move backward
+        #expect(AlbumOrdering.reordered(allIDs: ids, moving: ["d"], before: "b") == ["a", "d", "b", "c", "e"])
+
+        // Single move forward
+        #expect(AlbumOrdering.reordered(allIDs: ids, moving: ["a"], before: "d") == ["b", "c", "a", "d", "e"])
+
+        // Multi-item move preserves relative order from `allIDs` even if `moving` is unsorted
+        #expect(AlbumOrdering.reordered(allIDs: ids, moving: ["e", "b"], before: "d") == ["a", "c", "b", "e", "d"])
+
+        // No-op when already immediately before target
+        #expect(AlbumOrdering.reordered(allIDs: ids, moving: ["b"], before: "c") == nil)
+
+        // No-op when dropping onto a moving item or unknown target
+        #expect(AlbumOrdering.reordered(allIDs: ids, moving: ["b", "c"], before: "c") == nil)
+        #expect(AlbumOrdering.reordered(allIDs: ids, moving: ["b"], before: "missing") == nil)
+    }
+
+    @Test("BackupExporter.buildPlan disambiguates duplicate album titles and assigns unfiled photos")
+    func backupPlanLayout() {
+        let p1 = Photo(id: "1", ownerID: "u1", secret: "s", server: "1", title: "Harbour / Dawn")
+        let p2 = Photo(id: "2", ownerID: "u1", secret: "s", server: "1", title: "Loose Shot")
+
+        let a1 = makeAlbum(id: "alb1", title: "Trips", primaryPhotoID: "1")
+        let a2 = makeAlbum(id: "alb2", title: "Trips", primaryPhotoID: "1")
+
+        let flat = BackupExporter.buildPlan(photos: [p1, p2], albums: [a1, a2], albumMemberships: ["alb1": ["1"]], organizeIntoAlbumFolders: false)
+        #expect(flat.map(\.folders) == [[""], [""]])
+
+        let organized = BackupExporter.buildPlan(
+            photos: [p1, p2],
+            albums: [a1, a2],
+            albumMemberships: ["alb1": ["1"], "alb2": ["1"]],
+            organizeIntoAlbumFolders: true
+        )
+        #expect(organized.count == 2)
+        #expect(organized[0].folders == ["Trips_alb1", "Trips_alb2"])
+        #expect(organized[0].albumNames == ["Trips", "Trips"])
+        #expect(organized[1].folders == ["Not in an Album"])
+        #expect(organized[1].albumNames.isEmpty)
+    }
+
+    @Test("BackupExporter downloads, clones multi-album photos, writes sidecars, and skips on incremental rerun")
+    func backupExportAndIncrementalSkip() async throws {
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("flickrino-backup-test-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+        let p1 = Photo(
+            id: "101",
+            ownerID: "u1",
+            secret: "sec1",
+            server: "1",
+            title: "Golden:Bridge",
+            description: "Fog rolling in",
+            isPublic: true,
+            tags: ["sf", "bridge"],
+            urls: ["o": "https://live.staticflickr.com/1/101_o.jpg"]
+        )
+        let p2 = Photo(
+            id: "102",
+            ownerID: "u1",
+            secret: "sec2",
+            server: "1",
+            title: "Broken Photo",
+            urls: ["o": "https://live.staticflickr.com/1/102_o.jpg"]
+        )
+
+        let a1 = makeAlbum(id: "a1", title: "California", primaryPhotoID: "101")
+        let a2 = makeAlbum(id: "a2", title: "Favorites", primaryPhotoID: "101")
+
+        let downloadHits = Mutex(0)
+        let fail102 = Mutex(true)
+        let session = BackupMockURLProtocol.makeSession { request in
+            downloadHits.withLock { $0 += 1 }
+            let url = request.url!
+            if url.lastPathComponent.contains("102"), fail102.withLock({ $0 }) {
+                let resp = HTTPURLResponse(url: url, statusCode: 500, httpVersion: nil, headerFields: nil)!
+                return (resp, Data())
+            }
+            let resp = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!
+            return (resp, Data([0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10]))
+        }
+
+        let client = FlickrClient(
+            app: FlickrAppCredentials(key: "k", secret: "s"),
+            token: FlickrAccessToken(token: "t", secret: "ts", userID: "u1", username: "tim", fullName: "Tim"),
+            permission: .read,
+            session: session
+        )
+        let exporter = BackupExporter(client: client)
+
+        let plan = BackupExporter.buildPlan(
+            photos: [p1, p2],
+            albums: [a1, a2],
+            albumMemberships: ["a1": ["101"], "a2": ["101"]],
+            organizeIntoAlbumFolders: true
+        )
+
+        let exif = ["101": [ExifEntry(tag: "Model", label: "Camera", raw: "Nikon Z 7", clean: "Nikon Z 7")]]
+        let vision = [
+            "101": VisionResult(
+                photo: p1,
+                analysis: VisionAnalysis(
+                    summary: "Suspension bridge emerging from coastal fog.",
+                    suggestedTitle: "Bridge in Fog",
+                    suggestedTags: ["bridge", "fog"],
+                    subjects: ["bridge"],
+                    quality: "Sharp",
+                    notes: ""
+                ),
+                model: "gemma3:12b"
+            )
+        ]
+
+        // Run 1: p1 succeeds (cloned into California + Favorites), p2 fails with HTTP 500
+        let first = await exporter.export(
+            plan: plan,
+            into: tempRoot,
+            options: BackupOptions(size: .original, skipExisting: true, writeJSONSidecars: true, writeManifest: true, organizeIntoAlbumFolders: true, maxConcurrent: 2),
+            exifByPhotoID: exif,
+            visionByPhotoID: vision
+        ) { _ in }
+
+        #expect(first.downloaded == 1)
+        #expect(first.skipped == 0)
+        #expect(first.failures.count == 1)
+        #expect(first.failures.first?.photo.id == "102")
+        #expect(first.bytesDownloaded == 6)
+
+        let expectedFilename = "Golden-Bridge_101.jpg"
+        let calFile = tempRoot.appendingPathComponent("California/\(expectedFilename)")
+        let favFile = tempRoot.appendingPathComponent("Favorites/\(expectedFilename)")
+        let calSidecar = calFile.appendingPathExtension("json")
+        let manifest = tempRoot.appendingPathComponent("backup-manifest.json")
+
+        #expect(FileManager.default.fileExists(atPath: calFile.path))
+        #expect(FileManager.default.fileExists(atPath: favFile.path))
+        #expect(FileManager.default.fileExists(atPath: calSidecar.path))
+        #expect(FileManager.default.fileExists(atPath: manifest.path))
+
+        let sidecarText = try String(contentsOf: calSidecar, encoding: .utf8)
+        #expect(sidecarText.contains("Nikon Z 7"))
+        #expect(sidecarText.contains("Bridge in Fog"))
+        #expect(sidecarText.contains("California"))
+        #expect(sidecarText.contains("Favorites"))
+
+        // Run 2: p2 now succeeds, p1 MUST be skipped with zero network request for p1
+        fail102.withLock { $0 = false }
+        downloadHits.withLock { $0 = 0 }
+
+        let second = await exporter.export(
+            plan: plan,
+            into: tempRoot,
+            options: BackupOptions(size: .original, skipExisting: true, writeJSONSidecars: true, writeManifest: true, organizeIntoAlbumFolders: true, maxConcurrent: 2),
+            exifByPhotoID: exif,
+            visionByPhotoID: vision
+        ) { _ in }
+
+        #expect(second.skipped == 1)
+        #expect(second.downloaded == 1)
+        #expect(second.failures.isEmpty)
+        #expect(downloadHits.withLock { $0 } == 1)
+        #expect(FileManager.default.fileExists(atPath: tempRoot.appendingPathComponent("Not in an Album/Broken Photo_102.jpg").path))
+    }
+
+    @Test("LibraryIndex returns ordered album photoIDs and full membership map")
+    func libraryIndexAlbumMemberships() async throws {
+        let index = LibraryIndex(inMemory: true)
+        let photos = ["p1", "p2", "p3"].map {
+            Photo(id: $0, ownerID: "u1", secret: "s", server: "1", title: "Photo \($0)")
+        }
+        let albums = [
+            makeAlbum(id: "alb1", title: "First", primaryPhotoID: "p3", photoCount: 2),
+            makeAlbum(id: "alb2", title: "Second", primaryPhotoID: "p2", photoCount: 1),
+        ]
+
+        try await index.upsertPhotos(photos)
+        try await index.replaceAlbums(albums)
+        try await index.replaceAlbumMembership(albumID: "alb1", photoIDs: ["p3", "p1"])
+        try await index.replaceAlbumMembership(albumID: "alb2", photoIDs: ["p2"])
+
+        let ordered = try await index.photoIDs(inAlbum: "alb1")
+        #expect(ordered == ["p3", "p1"])
+
+        let all = try await index.allAlbumMemberships()
+        #expect(all["alb1"] == ["p3", "p1"])
+        #expect(all["alb2"] == ["p2"])
+    }
+}

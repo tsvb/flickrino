@@ -1,0 +1,84 @@
+import Foundation
+
+public extension FlickrClient {
+    /// Fetches every album for the signed-in account, paginating past Flickr's 500-per-page cap.
+    func albums() async throws -> [Album] {
+        let token = try requireToken()
+        var all: [Album] = []
+        var page = 1
+        var totalPages = 1
+
+        repeat {
+            let json = try await call("flickr.photosets.getList", [
+                "user_id": token.userID,
+                "primary_photo_extras": "url_q",
+                "per_page": "500",
+                "page": String(page),
+            ])
+            let container = json["photosets"]
+            all.append(contentsOf: container["photoset"].array.map(Album.init))
+            totalPages = container["pages"].int ?? 1
+            page += 1
+        } while page <= totalPages
+
+        return all
+    }
+
+    /// Flickr has no "empty album" concept — creating one requires a cover photo.
+    func createAlbum(title: String, description: String, primaryPhotoID: String) async throws -> Album {
+        try require(.write)
+        let json = try await call("flickr.photosets.create", [
+            "title": title,
+            "description": description,
+            "primary_photo_id": primaryPhotoID,
+        ], httpMethod: "POST")
+        return Album(json: json["photoset"])
+    }
+
+    func editAlbumMeta(albumID: String, title: String, description: String) async throws {
+        try require(.write)
+        try await call("flickr.photosets.editMeta", [
+            "photoset_id": albumID,
+            "title": title,
+            "description": description,
+        ], httpMethod: "POST")
+    }
+
+    func addPhoto(_ photoID: String, toAlbum albumID: String) async throws {
+        try require(.write)
+        try await call("flickr.photosets.addPhoto", [
+            "photoset_id": albumID,
+            "photo_id": photoID,
+        ], httpMethod: "POST")
+    }
+
+    func removePhotos(_ photoIDs: [String], fromAlbum albumID: String) async throws {
+        try require(.write)
+        try await call("flickr.photosets.removePhotos", [
+            "photoset_id": albumID,
+            "photo_ids": photoIDs.joined(separator: ","),
+        ], httpMethod: "POST")
+    }
+
+    func setAlbumCover(albumID: String, photoID: String) async throws {
+        try require(.write)
+        try await call("flickr.photosets.setPrimaryPhoto", [
+            "photoset_id": albumID,
+            "photo_id": photoID,
+        ], httpMethod: "POST")
+    }
+
+    func reorderPhotos(_ photoIDs: [String], inAlbum albumID: String) async throws {
+        try require(.write)
+        try await call("flickr.photosets.reorderPhotos", [
+            "photoset_id": albumID,
+            "photo_ids": photoIDs.joined(separator: ","),
+        ], httpMethod: "POST")
+    }
+
+    /// Deletes the album only. The photos themselves stay in the photostream.
+    func deleteAlbum(_ albumID: String) async throws {
+        try require(.write)
+        try await call("flickr.photosets.delete", ["photoset_id": albumID], httpMethod: "POST")
+    }
+}
