@@ -80,13 +80,32 @@ public enum OAuth1 {
         return signed
     }
 
+    /// Formats `oauth_*` parameters into an RFC 5849 §3.5.1 `Authorization` header value.
+    public static func authorizationHeader(params: [String: String]) -> String {
+        let fields = params
+            .filter { $0.key.hasPrefix("oauth_") }
+            .sorted { $0.key < $1.key }
+            .map { "\(percentEncode($0.key))=\"\(percentEncode($0.value))\"" }
+            .joined(separator: ", ")
+        return "OAuth \(fields)"
+    }
+
     /// Parses `a=1&b=2` bodies, which is how the OAuth token endpoints reply.
+    /// Decodes `+` as space before percent-decoding per `application/x-www-form-urlencoded`.
     public static func parseFormEncoded(_ body: String) -> [String: String] {
         var result: [String: String] = [:]
         for pair in body.split(separator: "&") {
-            let parts = pair.split(separator: "=", maxSplits: 1)
-            guard let name = parts.first?.removingPercentEncoding else { continue }
-            result[name] = parts.count > 1 ? parts[1].removingPercentEncoding : ""
+            let parts = pair.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false)
+            guard let rawName = parts.first, !rawName.isEmpty,
+                  let name = rawName.replacingOccurrences(of: "+", with: " ").removingPercentEncoding else {
+                continue
+            }
+            if parts.count > 1 {
+                let rawValue = parts[1].replacingOccurrences(of: "+", with: " ")
+                result[name] = rawValue.removingPercentEncoding
+            } else {
+                result[name] = ""
+            }
         }
         return result
     }

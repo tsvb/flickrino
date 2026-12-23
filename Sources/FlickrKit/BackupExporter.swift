@@ -163,16 +163,18 @@ public actor BackupExporter {
             }
         }
 
-        // Disambiguate duplicate album titles cleanly (`Trip` + `Trip (albumID)`).
+        // Disambiguate duplicate album titles cleanly (`Trip` + `Trip_<albumID>`).
         var titleCounts: [String: Int] = [:]
         for album in albums {
-            let clean = sanitizedFolderName(album.title, fallback: album.id)
+            let safeAlbumID = SecureFileIO.sanitizedIdentifier(album.id, fallback: "album")
+            let clean = sanitizedFolderName(album.title, fallback: safeAlbumID)
             titleCounts[clean, default: 0] += 1
         }
         func folderName(for album: Album) -> String {
-            let clean = sanitizedFolderName(album.title, fallback: album.id)
+            let safeAlbumID = SecureFileIO.sanitizedIdentifier(album.id, fallback: "album")
+            let clean = sanitizedFolderName(album.title, fallback: safeAlbumID)
             if (titleCounts[clean] ?? 0) > 1 {
-                return "\(clean)_\(album.id)"
+                return "\(clean)_\(safeAlbumID)"
             }
             return clean
         }
@@ -196,18 +198,27 @@ public actor BackupExporter {
         visionByPhotoID: [String: VisionResult] = [:],
         onProgress: @Sendable @escaping (BackupProgress) -> Void
     ) async -> BackupSummary {
-        try? FileManager.default.createDirectory(at: rootDirectory, withIntermediateDirectories: true)
+        // Pre-create unique directories and build a single-pass O(N) directory index once.
+        let prepared = Self.prepareDirectoriesAndIndex(
+            plan: plan,
+            rootDirectory: rootDirectory,
+            skipExisting: options.skipExisting
+        )
 
         var downloaded = 0
         var skipped = 0
         var failures: [BackupFailure] = []
         var bytesDownloaded: Int64 = 0
         let total = plan.count
+        let client = self.client
 
-        _ = await runConcurrent(plan, maxConcurrent: options.maxConcurrent) { [self] item in
-            await self.exportOne(
+        _ = await runConcurrent(plan, maxConcurrent: options.maxConcurrent) { item in
+            await Self.exportOne(
+                client: client,
                 item: item,
                 rootDirectory: rootDirectory,
+                dirByFolder: prepared.dirByFolder,
+                existingByDir: prepared.existingByDir,
                 options: options,
                 exif: exifByPhotoID[item.photo.id],
                 vision: visionByPhotoID[item.photo.id]
@@ -241,18 +252,15 @@ public actor BackupExporter {
 
         var manifestURL: URL?
         if options.writeManifest, !Task.isCancelled {
-            let dest = rootDirectory.appendingPathComponent("backup-manifest.json")
-            if let data = try? Self.encodeManifest(
+            manifestURL = Self.writeManifestIfSafe(
+                rootDirectory: rootDirectory,
                 total: total,
                 downloaded: downloaded,
                 skipped: skipped,
                 failures: failures,
                 bytesDownloaded: bytesDownloaded,
                 options: options
-            ) {
-                try? data.write(to: dest, options: .atomic)
-                manifestURL = dest
-            }
+            )
         }
 
         return BackupSummary(
@@ -271,76 +279,186 @@ public actor BackupExporter {
         case failed(Photo, String)
     }
 
-    private func exportOne(
+    private struct PreparedDirectories: Sendable {
+        let dirByFolder: [String: URL]
+        let existingByDir: [URL: [String: URL]]
+    }
+
+    private nonisolated static func prepareDirectoriesAndIndex(
+        plan: [BackupPlanItem],
+        rootDirectory: URL,
+        skipExisting: Bool
+    ) -> PreparedDirectories {
+        let fm = FileManager.default
+        if !isSymlink(rootDirectory) {
+            try? fm.createDirectory(at: rootDirectory, withIntermediateDirectories: true)
+        }
+
+        var dirByFolder: [String: URL] = [:]
+        for item in plan {
+            for folder in item.folders where dirByFolder[folder] == nil {
+                let dir = folder.isEmpty
+                    ? rootDirectory
+                    : rootDirectory.appendingPathComponent(folder, isDirectory: true)
+                guard !isSymlink(dir), SecureFileIO.isContained(dir, inside: rootDirectory) else {
+                    continue
+                }
+                try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
+                if !isSymlink(dir), SecureFileIO.isContained(dir, inside: rootDirectory) {
+                    dirByFolder[folder] = dir
+                }
+            }
+        }
+
+        var existingByDir: [URL: [String: URL]] = [:]
+        if skipExisting {
+            let uniqueDirs = Set(dirByFolder.values)
+            existingByDir.reserveCapacity(uniqueDirs.count)
+            for dir in uniqueDirs {
+                existingByDir[dir] = indexExistingPhotoFiles(in: dir, rootDirectory: rootDirectory)
+            }
+        }
+        return PreparedDirectories(dirByFolder: dirByFolder, existingByDir: existingByDir)
+    }
+
+    private nonisolated static func indexExistingPhotoFiles(
+        in directory: URL,
+        rootDirectory: URL
+    ) -> [String: URL] {
+        guard let files = try? FileManager.default.contentsOfDirectory(
+            at: directory,
+            includingPropertiesForKeys: [.fileSizeKey, .isRegularFileKey, .isSymbolicLinkKey],
+            options: [.skipsHiddenFiles]
+        ) else { return [:] }
+
+        var index: [String: URL] = [:]
+        index.reserveCapacity(files.count)
+        for file in files {
+            let ext = file.pathExtension.lowercased()
+            guard ext != "json" else { continue }
+            guard let vals = try? file.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey, .isSymbolicLinkKey]),
+                  vals.isSymbolicLink != true,
+                  vals.isRegularFile == true,
+                  (vals.fileSize ?? 0) > 0,
+                  SecureFileIO.isContained(file, inside: rootDirectory)
+            else { continue }
+
+            let stem = file.deletingPathExtension().lastPathComponent
+            if index[stem] == nil {
+                index[stem] = file
+            }
+            var searchStart = stem.startIndex
+            while let underscore = stem[searchStart...].firstIndex(of: "_") {
+                let next = stem.index(after: underscore)
+                if next < stem.endIndex {
+                    let suffix = String(stem[next...])
+                    if index[suffix] == nil {
+                        index[suffix] = file
+                    }
+                }
+                searchStart = next
+            }
+        }
+        return index
+    }
+
+    private nonisolated static func isAllowedDownloadURL(_ url: URL, isVideo: Bool) -> Bool {
+        isVideo ? URLValidator.isValidFlickrVideoURL(url) : URLValidator.isValidFlickrMediaURL(url)
+    }
+
+    private nonisolated static func isSymlink(_ url: URL) -> Bool {
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
+              let type = attrs[.type] as? FileAttributeType
+        else { return false }
+        return type == .typeSymbolicLink
+    }
+
+    private nonisolated static func validateDestination(_ dest: URL, inside rootDirectory: URL) throws {
+        guard !isSymlink(dest) else {
+            throw FlickrError.malformedResponse("refusing to overwrite symbolic link at \(dest.lastPathComponent)")
+        }
+        guard SecureFileIO.isContained(dest, inside: rootDirectory) else {
+            throw FlickrError.malformedResponse("destination path escapes backup root directory")
+        }
+    }
+
+    private nonisolated static func exportOne(
+        client: FlickrClient,
         item: BackupPlanItem,
         rootDirectory: URL,
+        dirByFolder: [String: URL],
+        existingByDir: [URL: [String: URL]],
         options: BackupOptions,
         exif: [ExifEntry]?,
         vision: VisionResult?
     ) async -> ItemOutcome {
         do {
             try Task.checkCancellation()
-            let targetDirs = item.folders.map { folder -> URL in
-                let dir = folder.isEmpty ? rootDirectory : rootDirectory.appendingPathComponent(folder, isDirectory: true)
-                try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            let targetDirs = try item.folders.map { folder -> URL in
+                guard let dir = dirByFolder[folder] else {
+                    throw FlickrError.malformedResponse("destination folder escapes backup root directory")
+                }
                 return dir
             }
             guard let primaryDir = targetDirs.first else {
                 return .failed(item.photo, "No destination directory")
             }
 
-            // Incremental check: if the photo already exists in primaryDir, reuse it without hitting Flickr!
-            if options.skipExisting, let existingFile = Self.existingPhotoFile(photoID: item.photo.id, in: primaryDir) {
-                for extraDir in targetDirs.dropFirst() {
-                    let mirror = extraDir.appendingPathComponent(existingFile.lastPathComponent)
-                    if !FileManager.default.fileExists(atPath: mirror.path) {
-                        try? FileManager.default.copyItem(at: existingFile, to: mirror)
-                    }
-                    if options.writeJSONSidecars {
-                        Self.writeSidecarIfNeeded(for: mirror, item: item, exif: exif, vision: vision)
-                    }
-                }
-                if options.writeJSONSidecars {
-                    Self.writeSidecarIfNeeded(for: existingFile, item: item, exif: exif, vision: vision)
-                }
+            let safePhotoID = SecureFileIO.sanitizedIdentifier(item.photo.id, fallback: "photo")
+
+            // Incremental check using pre-scanned O(1) directory index (zero per-photo directory re-scans).
+            if options.skipExisting,
+               let dirIndex = existingByDir[primaryDir],
+               let existingFile = dirIndex[item.photo.id] ?? dirIndex[safePhotoID],
+               !isSymlink(existingFile),
+               SecureFileIO.isContained(existingFile, inside: rootDirectory) {
+                try mirrorExistingFileAndSidecars(
+                    existingFile: existingFile,
+                    extraDirs: Array(targetDirs.dropFirst()),
+                    rootDirectory: rootDirectory,
+                    item: item,
+                    writeSidecars: options.writeJSONSidecars,
+                    exif: exif,
+                    vision: vision
+                )
                 return .skipped(name: existingFile.lastPathComponent)
             }
 
-            let url = try await resolveURL(for: item.photo, size: options.size)
+            let isVideo = item.photo.media.lowercased() == "video"
+            let url = try await resolveURL(client: client, for: item.photo, size: options.size, isVideo: isVideo)
+            guard isAllowedDownloadURL(url, isVideo: isVideo) else {
+                return .failed(item.photo, "Untrusted download URL")
+            }
+
             let (temp, response) = try await client.session.download(from: url)
-            if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
+            do {
+                if let finalURL = response.url, !isAllowedDownloadURL(finalURL, isVideo: isVideo) {
+                    try? FileManager.default.removeItem(at: temp)
+                    return .failed(item.photo, "Blocked redirect to untrusted host")
+                }
+                if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
+                    try? FileManager.default.removeItem(at: temp)
+                    return .failed(item.photo, "HTTP \(http.statusCode)")
+                }
+
+                let ext = SecureFileIO.sanitizedExtension(url.pathExtension, fallback: "jpg")
+                let filename = canonicalFilename(for: item.photo, extension: ext)
+                let fileSize = try finalizeDownloadedFile(
+                    tempFile: temp,
+                    filename: filename,
+                    primaryDir: primaryDir,
+                    extraDirs: Array(targetDirs.dropFirst()),
+                    rootDirectory: rootDirectory,
+                    item: item,
+                    writeSidecars: options.writeJSONSidecars,
+                    exif: exif,
+                    vision: vision
+                )
+                return .downloaded(bytes: fileSize, name: filename)
+            } catch {
                 try? FileManager.default.removeItem(at: temp)
-                return .failed(item.photo, "HTTP \(http.statusCode)")
+                throw error
             }
-
-            let ext = url.pathExtension.isEmpty ? "jpg" : url.pathExtension.lowercased()
-            let filename = Self.canonicalFilename(for: item.photo, extension: ext)
-            let primaryDest = primaryDir.appendingPathComponent(filename)
-
-            if FileManager.default.fileExists(atPath: primaryDest.path) {
-                try? FileManager.default.removeItem(at: primaryDest)
-            }
-            try FileManager.default.moveItem(at: temp, to: primaryDest)
-
-            let fileSize = Int64((try? FileManager.default.attributesOfItem(atPath: primaryDest.path)[.size] as? Int64) ?? 0)
-
-            if options.writeJSONSidecars {
-                Self.writeSidecarIfNeeded(for: primaryDest, item: item, exif: exif, vision: vision)
-            }
-
-            // Copy-on-write clone into any additional album directories this photo belongs to.
-            for extraDir in targetDirs.dropFirst() {
-                let mirror = extraDir.appendingPathComponent(filename)
-                if FileManager.default.fileExists(atPath: mirror.path) {
-                    try? FileManager.default.removeItem(at: mirror)
-                }
-                try? FileManager.default.copyItem(at: primaryDest, to: mirror)
-                if options.writeJSONSidecars {
-                    Self.writeSidecarIfNeeded(for: mirror, item: item, exif: exif, vision: vision)
-                }
-            }
-
-            return .downloaded(bytes: fileSize, name: filename)
         } catch is CancellationError {
             return .failed(item.photo, "Cancelled")
         } catch {
@@ -348,8 +466,123 @@ public actor BackupExporter {
         }
     }
 
-    private func resolveURL(for photo: Photo, size: PhotoSize) async throws -> URL {
-        if let direct = photo.url(size: size) { return direct }
+    private nonisolated static func mirrorExistingFileAndSidecars(
+        existingFile: URL,
+        extraDirs: [URL],
+        rootDirectory: URL,
+        item: BackupPlanItem,
+        writeSidecars: Bool,
+        exif: [ExifEntry]?,
+        vision: VisionResult?
+    ) throws {
+        let sidecarData: Data? = writeSidecars
+            ? (try? encodeSidecar(photo: item.photo, albums: item.albumNames, exif: exif, vision: vision))
+            : nil
+
+        let fm = FileManager.default
+        for extraDir in extraDirs {
+            let mirror = extraDir.appendingPathComponent(existingFile.lastPathComponent)
+            guard !isSymlink(mirror), SecureFileIO.isContained(mirror, inside: rootDirectory) else { continue }
+            if !fm.fileExists(atPath: mirror.path) {
+                try? fm.copyItem(at: existingFile, to: mirror)
+            }
+            if let sidecarData {
+                writeSidecarData(sidecarData, for: mirror, inside: rootDirectory)
+            }
+        }
+        if let sidecarData {
+            writeSidecarData(sidecarData, for: existingFile, inside: rootDirectory)
+        }
+    }
+
+    private nonisolated static func finalizeDownloadedFile(
+        tempFile: URL,
+        filename: String,
+        primaryDir: URL,
+        extraDirs: [URL],
+        rootDirectory: URL,
+        item: BackupPlanItem,
+        writeSidecars: Bool,
+        exif: [ExifEntry]?,
+        vision: VisionResult?
+    ) throws -> Int64 {
+        let fm = FileManager.default
+        let primaryDest = primaryDir.appendingPathComponent(filename)
+        try validateDestination(primaryDest, inside: rootDirectory)
+
+        if fm.fileExists(atPath: primaryDest.path) {
+            try fm.removeItem(at: primaryDest)
+        }
+        try fm.moveItem(at: tempFile, to: primaryDest)
+
+        let fileSize = Int64((try? fm.attributesOfItem(atPath: primaryDest.path)[.size] as? Int64) ?? 0)
+
+        let sidecarData: Data? = writeSidecars
+            ? (try? encodeSidecar(photo: item.photo, albums: item.albumNames, exif: exif, vision: vision))
+            : nil
+
+        if let sidecarData {
+            writeSidecarData(sidecarData, for: primaryDest, inside: rootDirectory)
+        }
+
+        // Copy-on-write clone into any additional album directories this photo belongs to.
+        for extraDir in extraDirs {
+            let mirror = extraDir.appendingPathComponent(filename)
+            guard !isSymlink(mirror), SecureFileIO.isContained(mirror, inside: rootDirectory) else { continue }
+            if fm.fileExists(atPath: mirror.path) {
+                try? fm.removeItem(at: mirror)
+            }
+            try? fm.copyItem(at: primaryDest, to: mirror)
+            if let sidecarData {
+                writeSidecarData(sidecarData, for: mirror, inside: rootDirectory)
+            }
+        }
+
+        return fileSize
+    }
+
+    private nonisolated static func writeSidecarData(_ data: Data, for photoFile: URL, inside rootDirectory: URL) {
+        let sidecarURL = photoFile.appendingPathExtension("json")
+        guard !isSymlink(sidecarURL), SecureFileIO.isContained(sidecarURL, inside: rootDirectory) else { return }
+        try? data.write(to: sidecarURL, options: .atomic)
+    }
+
+    private nonisolated static func writeManifestIfSafe(
+        rootDirectory: URL,
+        total: Int,
+        downloaded: Int,
+        skipped: Int,
+        failures: [BackupFailure],
+        bytesDownloaded: Int64,
+        options: BackupOptions
+    ) -> URL? {
+        let dest = rootDirectory.appendingPathComponent("backup-manifest.json")
+        guard !isSymlink(dest), SecureFileIO.isContained(dest, inside: rootDirectory) else { return nil }
+        guard let data = try? encodeManifest(
+            total: total,
+            downloaded: downloaded,
+            skipped: skipped,
+            failures: failures,
+            bytesDownloaded: bytesDownloaded,
+            options: options
+        ) else { return nil }
+        do {
+            try data.write(to: dest, options: .atomic)
+            return dest
+        } catch {
+            return nil
+        }
+    }
+
+    private nonisolated static func resolveURL(
+        client: FlickrClient,
+        for photo: Photo,
+        size: PhotoSize,
+        isVideo: Bool
+    ) async throws -> URL {
+        if let direct = photo.url(size: size), isAllowedDownloadURL(direct, isVideo: isVideo) {
+            return direct
+        }
 
         let available = try await client.sizes(for: photo.id)
         let preferred: [String]
@@ -361,64 +594,76 @@ public actor BackupExporter {
         case .thumbnail: preferred = ["Large Square", "Square", "Thumbnail"]
         }
         for label in preferred {
-            if let match = available.first(where: { $0.label == label }), let url = URL(string: match.url) {
+            if let match = available.first(where: { $0.label == label }),
+               let url = URL(string: match.url),
+               isAllowedDownloadURL(url, isVideo: isVideo) {
                 return url
             }
         }
-        guard let fallback = available.last, let url = URL(string: fallback.url) else {
-            throw FlickrError.malformedResponse("no downloadable size for photo \(photo.id)")
+        if let fallback = available.reversed().compactMap({ URL(string: $0.url) }).first(where: {
+            isAllowedDownloadURL($0, isVideo: isVideo)
+        }) {
+            return fallback
         }
-        return url
+        throw FlickrError.malformedResponse("no valid downloadable size for photo \(photo.id)")
     }
 
     // MARK: - Deterministic Naming, Sidecars & Manifest
+
+    private nonisolated static func makeJSONEncoder() -> JSONEncoder {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        return encoder
+    }
 
     public static func sanitizedFolderName(_ raw: String, fallback: String) -> String {
         let cleaned = raw
             .replacingOccurrences(of: "/", with: "-")
             .replacingOccurrences(of: ":", with: "-")
+            .replacingOccurrences(of: "\\", with: "-")
             .replacingOccurrences(of: "\0", with: "")
             .trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: ".")))
-        return cleaned.isEmpty ? fallback : String(cleaned.prefix(80))
+        if cleaned.isEmpty || cleaned == "." || cleaned == ".." {
+            return fallback
+        }
+        return String(cleaned.prefix(80))
     }
 
     public static func canonicalFilename(for photo: Photo, extension ext: String) -> String {
-        let cleanExt = ext.isEmpty ? "jpg" : ext.lowercased()
+        let cleanExt = SecureFileIO.sanitizedExtension(ext, fallback: "jpg")
+        let safeID = SecureFileIO.sanitizedIdentifier(photo.id, fallback: "photo")
         let cleanTitle = sanitizedFolderName(photo.title, fallback: "")
-        let base = cleanTitle.isEmpty ? photo.id : "\(cleanTitle)_\(photo.id)"
+        let base = cleanTitle.isEmpty ? safeID : "\(cleanTitle)_\(safeID)"
         return "\(base).\(cleanExt)"
     }
 
-    /// Detects whether `photoID` was already exported to `directory` (ignoring `.json` sidecars).
+    /// Detects whether `photoID` was already exported to `directory` (ignoring `.json` sidecars and symlinks).
     public static func existingPhotoFile(photoID: String, in directory: URL) -> URL? {
         guard let files = try? FileManager.default.contentsOfDirectory(
             at: directory,
-            includingPropertiesForKeys: [.fileSizeKey],
+            includingPropertiesForKeys: [.fileSizeKey, .isRegularFileKey, .isSymbolicLinkKey],
             options: [.skipsHiddenFiles]
         ) else { return nil }
 
-        let suffix = "_\(photoID)"
+        let safeID = SecureFileIO.sanitizedIdentifier(photoID, fallback: "photo")
+        let suffixRaw = "_\(photoID)"
+        let suffixSafe = "_\(safeID)"
         for file in files {
             let ext = file.pathExtension.lowercased()
             guard ext != "json" else { continue }
             let stem = file.deletingPathExtension().lastPathComponent
-            guard stem == photoID || stem.hasSuffix(suffix) else { continue }
-            let size = (try? file.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
-            if size > 0 { return file }
+            let matches = stem == photoID || stem.hasSuffix(suffixRaw)
+                || stem == safeID || stem.hasSuffix(suffixSafe)
+            guard matches else { continue }
+            guard let vals = try? file.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey, .isSymbolicLinkKey]),
+                  vals.isSymbolicLink != true,
+                  vals.isRegularFile == true,
+                  (vals.fileSize ?? 0) > 0,
+                  SecureFileIO.isContained(file, inside: directory)
+            else { continue }
+            return file
         }
         return nil
-    }
-
-    private static func writeSidecarIfNeeded(
-        for photoFile: URL,
-        item: BackupPlanItem,
-        exif: [ExifEntry]?,
-        vision: VisionResult?
-    ) {
-        let sidecarURL = photoFile.appendingPathExtension("json")
-        if let data = try? encodeSidecar(photo: item.photo, albums: item.albumNames, exif: exif, vision: vision) {
-            try? data.write(to: sidecarURL, options: .atomic)
-        }
     }
 
     public static func encodeSidecar(
@@ -506,9 +751,7 @@ public actor BackupExporter {
             aiVision: visionBlock
         )
 
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        return try encoder.encode(sidecar)
+        return try makeJSONEncoder().encode(sidecar)
     }
 
     private static func encodeManifest(
@@ -545,8 +788,6 @@ public actor BackupExporter {
             organizedIntoAlbums: options.organizeIntoAlbumFolders,
             failures: failures.map { .init(photoID: $0.photo.id, title: $0.photo.title, error: $0.error) }
         )
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        return try encoder.encode(manifest)
+        return try makeJSONEncoder().encode(manifest)
     }
 }

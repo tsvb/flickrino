@@ -3,6 +3,8 @@ import Foundation
 public enum GPXError: LocalizedError, Equatable {
     case invalidXML
     case noTimestampedPoints
+    case unsupportedFile
+    case fileTooLarge(maxBytes: Int)
 
     public var errorDescription: String? {
         switch self {
@@ -10,6 +12,11 @@ public enum GPXError: LocalizedError, Equatable {
             return "Couldn't parse the GPX file — check that it is valid GPX XML."
         case .noTimestampedPoints:
             return "This GPX file contains no track points with timestamps."
+        case .unsupportedFile:
+            return "Only regular local GPX files (not symbolic links) can be imported."
+        case let .fileTooLarge(maxBytes):
+            let mb = max(1, maxBytes / (1024 * 1024))
+            return "This GPX file exceeds the \(mb) MB safety limit."
         }
     }
 }
@@ -92,16 +99,44 @@ public struct GPXMatchSummary: Equatable, Sendable {
 
 /// Pure Foundation XML parser for GPX 1.0 / 1.1 track files.
 public enum GPXParser {
+    public static let maxFileBytes = 50 * 1024 * 1024
+    public static let maxTrackPoints = 500_000
+
     public static func parse(url: URL) throws -> GPXTrack {
-        let data = try Data(contentsOf: url)
+        guard SecureFileIO.isRegularNonSymlinkFile(url) else {
+            throw GPXError.unsupportedFile
+        }
+        if let values = try? url.resourceValues(forKeys: [.fileSizeKey]),
+           let size = values.fileSize,
+           size > maxFileBytes {
+            throw GPXError.fileTooLarge(maxBytes: maxFileBytes)
+        }
+        let handle = try FileHandle(forReadingFrom: url)
+        defer { try? handle.close() }
+        let data = try handle.read(upToCount: maxFileBytes + 1) ?? Data()
+        guard data.count <= maxFileBytes else {
+            throw GPXError.fileTooLarge(maxBytes: maxFileBytes)
+        }
         return try parse(data: data)
     }
 
     public static func parse(data: Data) throws -> GPXTrack {
+        guard data.count <= maxFileBytes else {
+            throw GPXError.fileTooLarge(maxBytes: maxFileBytes)
+        }
+        // Reject DTD entity declarations up front as defense-in-depth alongside XMLParserDelegate
+        // callbacks (Foundation's libxml2 wrapper can suppress foundExternalEntityDeclaration when
+        // externalEntityResolvingPolicy is .never).
+        if containsEntityDeclaration(data) {
+            throw GPXError.invalidXML
+        }
         let delegate = GPXXMLDelegate()
         let parser = XMLParser(data: data)
+        parser.shouldResolveExternalEntities = false
+        parser.externalEntityResolvingPolicy = .never
+        parser.shouldProcessNamespaces = false
         parser.delegate = delegate
-        guard parser.parse() else {
+        guard parser.parse(), !delegate.abortedForSecurity else {
             throw GPXError.invalidXML
         }
         guard !delegate.points.isEmpty else {
@@ -110,26 +145,157 @@ public enum GPXParser {
         return GPXTrack(name: delegate.trackName, points: delegate.points)
     }
 
-    /// Parses RFC 3339 / ISO 8601 UTC and offset timestamps (with or without fractional seconds).
-    static func parseISO8601(_ raw: String) -> Date? {
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return nil }
+    private static func containsEntityDeclaration(_ data: Data) -> Bool {
+        // Case-insensitive ASCII scan for "<!ENTITY" (8 bytes) without decoding the full buffer to String.
+        let pattern: [UInt8] = [0x3C, 0x21, 0x45, 0x4E, 0x54, 0x49, 0x54, 0x59] // "<!ENTITY"
+        let count = data.count
+        guard count >= pattern.count else { return false }
+        return data.withUnsafeBytes { raw in
+            guard let bytes = raw.bindMemory(to: UInt8.self).baseAddress else { return false }
+            let limit = count - pattern.count
+            var i = 0
+            while i <= limit {
+                if bytes[i] == 0x3C && bytes[i + 1] == 0x21 { // "<!"
+                    var matched = true
+                    for j in 2..<pattern.count {
+                        let b = bytes[i + j]
+                        let upper = (b >= 0x61 && b <= 0x7A) ? (b - 32) : b
+                        if upper != pattern[j] {
+                            matched = false
+                            break
+                        }
+                    }
+                    if matched { return true }
+                }
+                i += 1
+            }
+            return false
+        }
+    }
 
-        let fractional = ISO8601DateFormatter()
-        fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        if let date = fractional.date(from: trimmed) {
-            return date
+    /// Zero-allocation RFC 3339 / ISO 8601 parser supporting `YYYY-MM-DDTHH:MM:SS(.frac)?(Z|[+-]HH:MM)`.
+    static func parseISO8601(_ raw: String) -> Date? {
+        let utf8 = raw.utf8
+        if let parsed = utf8.withContiguousStorageIfAvailable({ parseISO8601Buffer($0) }) {
+            return parsed
+        }
+        let copy = Array(utf8)
+        return copy.withUnsafeBufferPointer { parseISO8601Buffer($0) }
+    }
+
+    private static func isASCIIWhitespace(_ byte: UInt8) -> Bool {
+        byte == 32 || byte == 9 || byte == 10 || byte == 13
+    }
+
+    private static func parseISO8601Buffer(_ buf: UnsafeBufferPointer<UInt8>) -> Date? {
+        var start = 0
+        var end = buf.count
+        while start < end && isASCIIWhitespace(buf[start]) { start += 1 }
+        while end > start && isASCIIWhitespace(buf[end - 1]) { end -= 1 }
+
+        // Minimum valid timestamp: "YYYY-MM-DDTHH:MM:SSZ" (20 bytes)
+        guard end - start >= 20 else { return nil }
+
+        func digits(_ offset: Int, _ length: Int) -> Int? {
+            let pos = start + offset
+            guard pos + length <= end else { return nil }
+            var value = 0
+            for idx in pos..<(pos + length) {
+                let c = buf[idx]
+                guard c >= 48 && c <= 57 else { return nil }
+                value = value * 10 + Int(c - 48)
+            }
+            return value
         }
 
-        let standard = ISO8601DateFormatter()
-        standard.formatOptions = [.withInternetDateTime]
-        return standard.date(from: trimmed)
+        let tSep = buf[start + 10]
+        guard buf[start + 4] == 45, // '-'
+              buf[start + 7] == 45, // '-'
+              (tSep == 84 || tSep == 116), // 'T' or 't'
+              buf[start + 13] == 58, // ':'
+              buf[start + 16] == 58, // ':'
+              let year = digits(0, 4),
+              let month = digits(5, 2),
+              let day = digits(8, 2),
+              let hour = digits(11, 2),
+              let minute = digits(14, 2),
+              let second = digits(17, 2)
+        else { return nil }
+
+        var idx = start + 19
+        var fractionalSeconds = 0.0
+
+        // Optional fractional seconds `.frac`
+        if idx < end && buf[idx] == 46 { // '.'
+            idx += 1
+            var fracDigits = 0
+            var nanos: Int64 = 0
+            var scale = 1.0
+            while idx < end {
+                let c = buf[idx]
+                guard c >= 48 && c <= 57 else { break }
+                if fracDigits < 9 {
+                    nanos = nanos * 10 + Int64(c - 48)
+                    scale *= 10.0
+                }
+                fracDigits += 1
+                idx += 1
+            }
+            guard fracDigits > 0 else { return nil }
+            fractionalSeconds = Double(nanos) / scale
+        }
+
+        // Required timezone designator: `Z`/`z` or `[+-]HH:MM` (also tolerates `[+-]HHMM`)
+        guard idx < end else { return nil }
+        let tzIndicator = buf[idx]
+        let utcOffsetSeconds: Int
+        if tzIndicator == 90 || tzIndicator == 122 { // 'Z' or 'z'
+            idx += 1
+            guard idx == end else { return nil }
+            utcOffsetSeconds = 0
+        } else if tzIndicator == 43 || tzIndicator == 45 { // '+' or '-'
+            let sign = tzIndicator == 43 ? 1 : -1
+            idx += 1
+            guard idx + 2 <= end else { return nil }
+            let h1 = buf[idx]
+            let h2 = buf[idx + 1]
+            guard h1 >= 48 && h1 <= 57, h2 >= 48 && h2 <= 57 else { return nil }
+            let tzHour = Int(h1 - 48) * 10 + Int(h2 - 48)
+            idx += 2
+            if idx < end && buf[idx] == 58 { // ':'
+                idx += 1
+            }
+            guard idx + 2 == end else { return nil }
+            let m1 = buf[idx]
+            let m2 = buf[idx + 1]
+            guard m1 >= 48 && m1 <= 57, m2 >= 48 && m2 <= 57 else { return nil }
+            let tzMin = Int(m1 - 48) * 10 + Int(m2 - 48)
+            guard (0...23).contains(tzHour), (0...59).contains(tzMin) else { return nil }
+            utcOffsetSeconds = sign * (tzHour * 3_600 + tzMin * 60)
+        } else {
+            return nil
+        }
+
+        return Photo.makeGMTDate(
+            year: year,
+            month: month,
+            day: day,
+            hour: hour,
+            minute: minute,
+            second: second,
+            fractionalSeconds: fractionalSeconds,
+            utcOffsetSeconds: utcOffsetSeconds
+        )
     }
 }
 
 private final class GPXXMLDelegate: NSObject, XMLParserDelegate {
+    private static let maxScalarBytes = 256
+    private static let maxNameBytes = 4_096
+
     var trackName: String?
     var points: [GPXTrackPoint] = []
+    var abortedForSecurity = false
 
     private var inPoint = false
     private var inTrackOrMetadata = false
@@ -139,6 +305,34 @@ private final class GPXXMLDelegate: NSObject, XMLParserDelegate {
     private var currentTime: Date?
     private var currentElement = ""
     private var textBuffer = ""
+    private var textLimit = 0
+    private var textOverflowed = false
+
+    func parser(_ parser: XMLParser, foundInternalEntityDeclarationWithName name: String, value: String?) {
+        abortedForSecurity = true
+        parser.abortParsing()
+    }
+
+    func parser(_ parser: XMLParser, foundExternalEntityDeclarationWithName name: String, publicID: String?, systemID: String?) {
+        abortedForSecurity = true
+        parser.abortParsing()
+    }
+
+    func parser(_ parser: XMLParser, foundUnparsedEntityDeclarationWithName name: String, publicID: String?, systemID: String?, notationName: String?) {
+        abortedForSecurity = true
+        parser.abortParsing()
+    }
+
+    func parser(_ parser: XMLParser, foundNotationDeclarationWithName name: String, publicID: String?, systemID: String?) {
+        abortedForSecurity = true
+        parser.abortParsing()
+    }
+
+    func parser(_ parser: XMLParser, resolveExternalEntityName name: String, systemID: String?) -> Data? {
+        abortedForSecurity = true
+        parser.abortParsing()
+        return nil
+    }
 
     func parser(
         _ parser: XMLParser,
@@ -149,21 +343,54 @@ private final class GPXXMLDelegate: NSObject, XMLParserDelegate {
     ) {
         let local = elementName.lowercased()
         currentElement = local
-        textBuffer = ""
+        textBuffer.removeAll(keepingCapacity: true)
+        textOverflowed = false
 
         if local == "trk" || local == "metadata" {
             inTrackOrMetadata = true
+            textLimit = 0
         } else if local == "trkpt" || local == "rtept" || local == "wpt" {
             inPoint = true
             currentLat = attributeDict["lat"].flatMap(Double.init)
             currentLon = attributeDict["lon"].flatMap(Double.init)
             currentEle = nil
             currentTime = nil
+            textLimit = 0
+        } else if inPoint && (local == "ele" || local == "time") {
+            textLimit = Self.maxScalarBytes
+        } else if inTrackOrMetadata && !inPoint && local == "name" && trackName == nil {
+            textLimit = Self.maxNameBytes
+        } else {
+            textLimit = 0
         }
     }
 
     func parser(_ parser: XMLParser, foundCharacters string: String) {
-        textBuffer.append(string)
+        guard textLimit > 0, !textOverflowed else { return }
+        let remaining = textLimit - textBuffer.utf8.count
+        guard remaining > 0 else {
+            if textLimit == Self.maxScalarBytes {
+                textOverflowed = true
+            }
+            return
+        }
+        if string.utf8.count <= remaining {
+            textBuffer.append(string)
+        } else if textLimit == Self.maxScalarBytes {
+            textOverflowed = true
+        } else {
+            // Bounded append for track name without reading unbounded bytes
+            var collected = ""
+            collected.reserveCapacity(remaining)
+            var used = 0
+            for ch in string {
+                let len = ch.utf8.count
+                if used + len > remaining { break }
+                collected.append(ch)
+                used += len
+            }
+            textBuffer.append(collected)
+        }
     }
 
     func parser(
@@ -173,16 +400,23 @@ private final class GPXXMLDelegate: NSObject, XMLParserDelegate {
         qualifiedName qName: String?
     ) {
         let local = elementName.lowercased()
-        let trimmed = textBuffer.trimmingCharacters(in: .whitespacesAndNewlines)
 
         if inPoint {
-            if local == "ele", let ele = Double(trimmed) {
-                currentEle = ele
-            } else if local == "time", let date = GPXParser.parseISO8601(trimmed) {
-                currentTime = date
+            if local == "ele" {
+                if !textOverflowed {
+                    let trimmed = textBuffer.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if let ele = Double(trimmed), ele.isFinite {
+                        currentEle = ele
+                    }
+                }
+            } else if local == "time" {
+                if !textOverflowed, let date = GPXParser.parseISO8601(textBuffer) {
+                    currentTime = date
+                }
             } else if local == "trkpt" || local == "rtept" || local == "wpt" {
-                if let lat = currentLat, let lon = currentLon, let time = currentTime,
-                   (-90.0...90.0).contains(lat), (-180.0...180.0).contains(lon) {
+                if points.count < GPXParser.maxTrackPoints,
+                   let lat = currentLat, let lon = currentLon, let time = currentTime,
+                   NumericGuards.isValidCoordinate(latitude: lat, longitude: lon) {
                     points.append(GPXTrackPoint(
                         latitude: lat,
                         longitude: lon,
@@ -197,15 +431,20 @@ private final class GPXXMLDelegate: NSObject, XMLParserDelegate {
                 currentTime = nil
             }
         } else if inTrackOrMetadata {
-            if local == "name", trackName == nil, !trimmed.isEmpty {
-                trackName = trimmed
+            if local == "name", trackName == nil {
+                let trimmed = textBuffer.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty {
+                    trackName = trimmed
+                }
             } else if local == "trk" || local == "metadata" {
                 inTrackOrMetadata = false
             }
         }
 
         currentElement = ""
-        textBuffer = ""
+        textLimit = 0
+        textOverflowed = false
+        textBuffer.removeAll(keepingCapacity: true)
     }
 }
 
@@ -278,30 +517,52 @@ public enum GPXMatcher {
         preferredOffsetSeconds: TimeInterval = TimeInterval(TimeZone.current.secondsFromGMT()),
         maxGapSeconds: TimeInterval = 1800
     ) -> TimeInterval? {
-        guard !track.points.isEmpty else { return nil }
-        let dated = photos.filter { $0.dateTaken != nil }
-        guard !dated.isEmpty else { return nil }
+        let pts = track.points
+        guard !pts.isEmpty, maxGapSeconds.isFinite, preferredOffsetSeconds.isFinite else { return nil }
+
+        let trackTimes = pts.map { $0.timestamp.timeIntervalSince1970 }
+        let trackStart = trackTimes[0]
+        let trackEnd = trackTimes[trackTimes.count - 1]
 
         var candidates = (-12...14).map { TimeInterval($0 * 3600) }
         if !candidates.contains(preferredOffsetSeconds) {
             candidates.append(preferredOffsetSeconds)
         }
 
+        let minOffset = min(-14 * 3600.0, candidates.min() ?? (-12 * 3600.0))
+        let maxOffset = max(14 * 3600.0, candidates.max() ?? (14 * 3600.0))
+        let windowLower = trackStart + minOffset - maxGapSeconds
+        let windowUpper = trackEnd + maxOffset + maxGapSeconds
+
+        var photoTimes: [TimeInterval] = []
+        photoTimes.reserveCapacity(min(photos.count, 256))
+        for photo in photos {
+            if let taken = photo.dateTaken {
+                let ts = taken.timeIntervalSince1970
+                if ts >= windowLower && ts <= windowUpper {
+                    photoTimes.append(ts)
+                }
+            }
+        }
+        guard !photoTimes.isEmpty else { return nil }
+
         var bestOffset: TimeInterval?
         var bestCount = 0
         var bestTotalDelta = Double.greatestFiniteMagnitude
 
         for offset in candidates {
-            let matches = match(
-                photos: dated,
-                track: track,
-                cameraUTCOffsetSeconds: offset,
-                maxGapSeconds: maxGapSeconds,
-                overwriteExisting: true
-            ).matches
-            let count = matches.count
+            var count = 0
+            var totalDelta = 0.0
+
+            for wallClock in photoTimes {
+                let utc = wallClock - offset
+                if let delta = nearestMatchDelta(utcSeconds: utc, in: trackTimes, maxGapSeconds: maxGapSeconds) {
+                    count += 1
+                    totalDelta += delta
+                }
+            }
+
             guard count > 0 else { continue }
-            let totalDelta = matches.reduce(0.0) { $0 + $1.timeDeltaSeconds }
 
             if count > bestCount {
                 bestCount = count
@@ -322,6 +583,47 @@ public enum GPXMatcher {
         }
 
         return bestOffset
+    }
+
+    private static func nearestMatchDelta(
+        utcSeconds: TimeInterval,
+        in trackTimes: [TimeInterval],
+        maxGapSeconds: TimeInterval
+    ) -> TimeInterval? {
+        var low = 0
+        var high = trackTimes.count
+        while low < high {
+            let mid = (low + high) >> 1
+            if trackTimes[mid] < utcSeconds {
+                low = mid + 1
+            } else {
+                high = mid
+            }
+        }
+
+        if low == 0 {
+            let delta = abs(trackTimes[0] - utcSeconds)
+            return delta <= maxGapSeconds ? delta : nil
+        }
+
+        if low >= trackTimes.count {
+            let delta = abs(utcSeconds - trackTimes[trackTimes.count - 1])
+            return delta <= maxGapSeconds ? delta : nil
+        }
+
+        let before = trackTimes[low - 1]
+        let after = trackTimes[low]
+        let span = after - before
+        let distBefore = abs(utcSeconds - before)
+        let distAfter = abs(after - utcSeconds)
+        if distAfter == 0 || distBefore == 0 {
+            return 0
+        }
+        let nearestDelta = min(distBefore, distAfter)
+        if (span > 0 && span <= maxGapSeconds) || nearestDelta <= maxGapSeconds {
+            return nearestDelta
+        }
+        return nil
     }
 
     private static func interpolate(

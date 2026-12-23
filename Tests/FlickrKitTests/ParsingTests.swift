@@ -18,6 +18,21 @@ struct ParsingTests {
         #expect(json["missing"].string == nil)
     }
 
+    @Test("JSONValue.int safely returns nil on NaN, Infinity, and overflowing numbers without trapping")
+    func jsonIntNonFiniteSafety() {
+        #expect(JSONValue.double(.nan).int == nil)
+        #expect(JSONValue.double(.infinity).int == nil)
+        #expect(JSONValue.double(-.infinity).int == nil)
+        #expect(JSONValue.double(1e30).int == nil)
+        #expect(JSONValue.double(Double(Int.max)).int == nil)
+        #expect(JSONValue.double(42.7).int == 42)
+        #expect(JSONValue.string("NaN").int == nil)
+        #expect(JSONValue.string("Infinity").int == nil)
+        #expect(JSONValue.string("-Infinity").int == nil)
+        #expect(JSONValue.string("1e30").int == nil)
+        #expect(JSONValue.string("123.4").int == 123)
+    }
+
     @Test("builds a photo, including the zero-means-absent geo convention")
     func photoDecoding() {
         let photo = Photo(json: JSONValue([
@@ -77,6 +92,36 @@ struct ParsingTests {
         } catch let FlickrError.api(code, message) {
             #expect(code == 5)
             #expect(message == "Filetype & format rejected")
+        }
+    }
+
+    @Test("rejects upload XML responses containing DTD entity declarations (XXE / billion laughs)")
+    func uploadResponseRejectsDTDEntities() {
+        let xxe = """
+        <?xml version="1.0"?>
+        <!DOCTYPE foo [ <!ENTITY xxe SYSTEM "file:///etc/passwd"> ]>
+        <rsp stat="ok"><photoid>&xxe;</photoid></rsp>
+        """
+        #expect(throws: FlickrError.self) {
+            _ = try FlickrClient.parseUploadResponse(xxe)
+        }
+
+        let internalEntity = """
+        <?xml version="1.0"?>
+        <!DOCTYPE lolz [ <!ENTITY lol "lol"> ]>
+        <rsp stat="ok"><photoid>&lol;</photoid></rsp>
+        """
+        #expect(throws: FlickrError.self) {
+            _ = try FlickrClient.parseUploadResponse(internalEntity)
+        }
+
+        let unparsed = """
+        <?xml version="1.0"?>
+        <!DOCTYPE foo [ <!ENTITY ext SYSTEM "https://example.com/a.gif" NDATA gif> ]>
+        <rsp stat="ok"><photoid>123</photoid></rsp>
+        """
+        #expect(throws: FlickrError.self) {
+            _ = try FlickrClient.parseUploadResponse(unparsed)
         }
     }
 
@@ -182,6 +227,15 @@ struct ParsingTests {
             PhotoSizeInfo(label: "Video Player", source: "https://flickr.com/player.swf", width: 500, height: 281, media: "video"),
         ]
         #expect(FlickrClient.selectBestVideoURL(from: onlyFlash) == nil)
+
+        // Rejects non-HTTPS, non-Flickr, and credential-bearing video URLs.
+        let untrusted = [
+            PhotoSizeInfo(label: "1080p", source: "https://evil.example/video.mp4", width: 1920, height: 1080, media: "video"),
+            PhotoSizeInfo(label: "720p", source: "http://live.staticflickr.com/video/720p.mp4", width: 1280, height: 720, media: "video"),
+            PhotoSizeInfo(label: "HD MP4", source: "https://user:pass@live.staticflickr.com/video/hd.mp4", width: 1280, height: 720, media: "video"),
+            PhotoSizeInfo(label: "Mobile MP4", source: "https://live.staticflickr.com/video/mobile.mp4", width: 480, height: 270, media: "video"),
+        ]
+        #expect(FlickrClient.selectBestVideoURL(from: untrusted)?.absoluteString == "https://live.staticflickr.com/video/mobile.mp4")
     }
 
     @Test("maps all five Flickr visibility levels cleanly")

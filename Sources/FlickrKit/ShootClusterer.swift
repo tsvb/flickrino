@@ -46,8 +46,8 @@ public enum ShootClusterer {
             maxLocationJumpKm: Double = 40.0,
             minPhotosPerShoot: Int = 3
         ) {
-            self.maxTimeGapHours = max(0.5, maxTimeGapHours)
-            self.maxLocationJumpKm = max(1.0, maxLocationJumpKm)
+            self.maxTimeGapHours = maxTimeGapHours.isFinite ? max(0.5, maxTimeGapHours) : 6.0
+            self.maxLocationJumpKm = maxLocationJumpKm.isFinite ? max(1.0, maxLocationJumpKm) : 40.0
             self.minPhotosPerShoot = max(2, minPhotosPerShoot)
         }
     }
@@ -72,7 +72,10 @@ public enum ShootClusterer {
         var clusters: [[Photo]] = []
         var current: [Photo] = [dated[0]]
         var lastGeo: (lat: Double, lon: Double)? = {
-            if let lat = dated[0].latitude, let lon = dated[0].longitude { return (lat, lon) }
+            if let lat = dated[0].latitude, let lon = dated[0].longitude,
+               NumericGuards.isValidCoordinate(latitude: lat, longitude: lon) {
+                return (lat, lon)
+            }
             return nil
         }()
 
@@ -80,11 +83,19 @@ public enum ShootClusterer {
             let prev = current[current.count - 1]
             let dt = photo.dateTaken!.timeIntervalSince(prev.dateTaken!)
 
+            let validGeo: (lat: Double, lon: Double)? = {
+                if let lat = photo.latitude, let lon = photo.longitude,
+                   NumericGuards.isValidCoordinate(latitude: lat, longitude: lon) {
+                    return (lat, lon)
+                }
+                return nil
+            }()
+
             var shouldSplit = dt > maxGapSeconds
             if !shouldSplit,
-               let lat = photo.latitude, let lon = photo.longitude,
+               let geo = validGeo,
                let prevGeo = lastGeo {
-                let km = haversineKm(lat1: prevGeo.lat, lon1: prevGeo.lon, lat2: lat, lon2: lon)
+                let km = haversineKm(lat1: prevGeo.lat, lon1: prevGeo.lon, lat2: geo.lat, lon2: geo.lon)
                 if km > options.maxLocationJumpKm {
                     shouldSplit = true
                 }
@@ -93,13 +104,11 @@ public enum ShootClusterer {
             if shouldSplit {
                 clusters.append(current)
                 current = [photo]
-                lastGeo = (photo.latitude != nil && photo.longitude != nil)
-                    ? (photo.latitude!, photo.longitude!)
-                    : nil
+                lastGeo = validGeo
             } else {
                 current.append(photo)
-                if let lat = photo.latitude, let lon = photo.longitude {
-                    lastGeo = (lat, lon)
+                if let geo = validGeo {
+                    lastGeo = geo
                 }
             }
         }
@@ -160,29 +169,38 @@ public enum ShootClusterer {
         }?.key
     }
 
-    /// Formats a GMT camera wall-clock date range concisely (`Oct 12, 2024` or `Oct 12 – 15, 2024`).
-    public static func formatDateRange(start: Date, end: Date) -> String {
+    private static let gmtCalendar: Calendar = {
         var cal = Calendar(identifier: .gregorian)
         cal.timeZone = .gmt
-        let s = cal.dateComponents([.year, .month, .day], from: start)
-        let e = cal.dateComponents([.year, .month, .day], from: end)
+        return cal
+    }()
 
-        var fullStyle = Date.FormatStyle(date: .abbreviated, time: .omitted)
-        fullStyle.timeZone = .gmt
+    private static let fullDateStyle: Date.FormatStyle = {
+        var style = Date.FormatStyle(date: .abbreviated, time: .omitted)
+        style.timeZone = .gmt
+        return style
+    }()
+
+    private static let monthDayStyle: Date.FormatStyle = {
+        var style = Date.FormatStyle().month(.abbreviated).day()
+        style.timeZone = .gmt
+        return style
+    }()
+
+    /// Formats a GMT camera wall-clock date range concisely (`Oct 12, 2024` or `Oct 12 – 15, 2024`).
+    public static func formatDateRange(start: Date, end: Date) -> String {
+        let s = gmtCalendar.dateComponents([.year, .month, .day], from: start)
+        let e = gmtCalendar.dateComponents([.year, .month, .day], from: end)
 
         if s.year == e.year && s.month == e.month && s.day == e.day {
-            return start.formatted(fullStyle)
+            return start.formatted(fullDateStyle)
         }
         if s.year == e.year && s.month == e.month, let dayEnd = e.day, let year = s.year {
-            var monthDay = Date.FormatStyle().month(.abbreviated).day()
-            monthDay.timeZone = .gmt
-            return "\(start.formatted(monthDay))–\(dayEnd), \(year)"
+            return "\(start.formatted(monthDayStyle))–\(dayEnd), \(year)"
         }
         if s.year == e.year, let year = s.year {
-            var monthDay = Date.FormatStyle().month(.abbreviated).day()
-            monthDay.timeZone = .gmt
-            return "\(start.formatted(monthDay)) – \(end.formatted(monthDay)), \(year)"
+            return "\(start.formatted(monthDayStyle)) – \(end.formatted(monthDayStyle)), \(year)"
         }
-        return "\(start.formatted(fullStyle)) – \(end.formatted(fullStyle))"
+        return "\(start.formatted(fullDateStyle)) – \(end.formatted(fullDateStyle))"
     }
 }

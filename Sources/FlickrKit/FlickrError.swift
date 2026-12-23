@@ -16,15 +16,22 @@ public enum FlickrError: LocalizedError {
         case .notAuthenticated:
             return "Connect your Flickr account first."
         case let .api(code, message):
-            return "Flickr error \(code): \(message)"
+            return "Flickr error \(code): \(Self.sanitizedExcerpt(message))"
         case let .http(status, body):
-            return "HTTP \(status): \(body.prefix(300))"
+            return "HTTP \(status): \(Self.sanitizedExcerpt(body))"
         case let .malformedResponse(detail):
-            return "Unexpected response from Flickr: \(detail)"
+            return "Unexpected response from Flickr: \(Self.sanitizedExcerpt(detail))"
         case let .oauth(detail):
-            return "Sign-in failed: \(detail)"
+            return "Sign-in failed: \(Self.sanitizedExcerpt(detail))"
         case let .permissionRequired(permission):
             return "This needs '\(permission.label)' access. Reconnect your account with a wider scope in Settings."
         }
+    }
+
+    private static func sanitizedExcerpt(_ raw: String, limit: Int = 300) -> String {
+        let redacted = HardenedSession.redactSensitiveText(raw)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard redacted.count > limit else { return redacted }
+        return String(redacted.prefix(limit)) + "…"
     }
 }

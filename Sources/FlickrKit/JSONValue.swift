@@ -90,8 +90,8 @@ public enum JSONValue: Sendable, Hashable {
     public var int: Int? {
         switch self {
         case let .int(value): return value
-        case let .double(value): return Int(value)
-        case let .string(value): return Int(value) ?? Double(value).map(Int.init)
+        case let .double(value): return NumericGuards.safeInt(value)
+        case let .string(value): return Int(value) ?? Double(value).flatMap(NumericGuards.safeInt)
         case let .bool(value): return value ? 1 : 0
         default: return nil
         }

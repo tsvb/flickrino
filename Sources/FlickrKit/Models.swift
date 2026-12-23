@@ -103,13 +103,15 @@ public struct Photo: Identifiable, Hashable, Sendable {
         license = json["license"].string ?? ""
         media = json["media"].string ?? "photo"
         dateTaken = Photo.parseDateTaken(json["datetaken"].string)
-        dateUploaded = json["dateupload"].double.map { Date(timeIntervalSince1970: $0) }
+        dateUploaded = json["dateupload"].double.flatMap { $0.isFinite ? Date(timeIntervalSince1970: $0) : nil }
 
         // Flickr signals "no location" by returning both latitude and longitude as 0.
         // Checking them together preserves valid photos taken on the equator or prime meridian.
         let rawLat = json["latitude"].double
         let rawLon = json["longitude"].double
-        if let rawLat, let rawLon, !(rawLat == 0 && rawLon == 0) {
+        if let rawLat, let rawLon,
+           NumericGuards.isValidCoordinate(latitude: rawLat, longitude: rawLon),
+           !(rawLat == 0 && rawLon == 0) {
             latitude = rawLat
             longitude = rawLon
         } else {
@@ -157,12 +159,14 @@ public struct Photo: Identifiable, Hashable, Sendable {
         license = json["license"].string ?? ""
         media = json["media"].string ?? "photo"
         dateTaken = Photo.parseDateTaken(json["dates"]["taken"].string)
-        dateUploaded = json["dates"]["posted"].double.map { Date(timeIntervalSince1970: $0) }
+        dateUploaded = json["dates"]["posted"].double.flatMap { $0.isFinite ? Date(timeIntervalSince1970: $0) : nil }
 
         let loc = json["location"]
         let rawLat = loc["latitude"].double
         let rawLon = loc["longitude"].double
-        if let rawLat, let rawLon, !(rawLat == 0 && rawLon == 0) {
+        if let rawLat, let rawLon,
+           NumericGuards.isValidCoordinate(latitude: rawLat, longitude: rawLon),
+           !(rawLat == 0 && rawLon == 0) {
             latitude = rawLat
             longitude = rawLon
         } else {
@@ -177,24 +181,87 @@ public struct Photo: Identifiable, Hashable, Sendable {
         urls = [:]
     }
 
-    /// Thread-safe parser for Flickr's `yyyy-MM-dd HH:mm:ss` zone-less wall-clock string.
-    ///
-    /// Stored in GMT so hour/day components remain identical to the camera's local clock
-    /// regardless of the viewer's current timezone.
-    public static func parseDateTaken(_ raw: String?) -> Date? {
-        guard let raw, raw.count >= 19 else { return nil }
-        let bytes = Array(raw.utf8)
+    static let gmtCalendar: Calendar = {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = .gmt
+        return calendar
+    }()
+
+    private static let gmtAbbreviatedFormatStyle: Date.FormatStyle = {
+        var style = Date.FormatStyle(date: .abbreviated, time: .shortened)
+        style.timeZone = .gmt
+        return style
+    }()
+
+    private static let posixLocale = Locale(identifier: "en_US_POSIX")
+
+    static func isLeapYear(_ year: Int) -> Bool {
+        (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0)
+    }
+
+    static func daysInMonth(year: Int, month: Int) -> Int {
+        switch month {
+        case 1, 3, 5, 7, 8, 10, 12: return 31
+        case 4, 6, 9, 11: return 30
+        case 2: return isLeapYear(year) ? 29 : 28
+        default: return 0
+        }
+    }
+
+    /// Howard Hinnant's proleptic Gregorian `days_from_civil` algorithm returning days since 1970-01-01.
+    static func daysFromCivil(year: Int, month: Int, day: Int) -> Int64 {
+        let y = Int64(year) - (month <= 2 ? 1 : 0)
+        let era = (y >= 0 ? y : y - 399) / 400
+        let yoe = y - era * 400
+        let m = Int64(month)
+        let d = Int64(day)
+        let doy = (153 * (m + (m > 2 ? -3 : 9)) + 2) / 5 + d - 1
+        let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+        return era * 146_097 + doe - 719_468
+    }
+
+    static func makeGMTDate(
+        year: Int,
+        month: Int,
+        day: Int,
+        hour: Int,
+        minute: Int,
+        second: Int,
+        fractionalSeconds: Double = 0,
+        utcOffsetSeconds: Int = 0
+    ) -> Date? {
+        guard (1...9999).contains(year),
+              (1...12).contains(month),
+              day >= 1 && day <= daysInMonth(year: year, month: month),
+              (0...23).contains(hour),
+              (0...59).contains(minute),
+              (0...59).contains(second)
+        else { return nil }
+        let days = daysFromCivil(year: year, month: month, day: day)
+        let wholeSeconds = days * 86_400
+            + Int64(hour) * 3_600
+            + Int64(minute) * 60
+            + Int64(second)
+            - Int64(utcOffsetSeconds)
+        return Date(timeIntervalSince1970: TimeInterval(wholeSeconds) + fractionalSeconds)
+    }
+
+    private static func parseDateTakenBuffer(_ buf: UnsafeBufferPointer<UInt8>) -> Date? {
+        guard buf.count >= 19,
+              buf[4] == 45, buf[7] == 45, buf[10] == 32, buf[13] == 58, buf[16] == 58
+        else { return nil }
+
         func digits(_ start: Int, _ length: Int) -> Int? {
             var value = 0
-            for index in start..<(start + length) {
-                let c = bytes[index]
+            for idx in start..<(start + length) {
+                let c = buf[idx]
                 guard c >= 48 && c <= 57 else { return nil }
                 value = value * 10 + Int(c - 48)
             }
             return value
         }
-        guard bytes[4] == 45, bytes[7] == 45, bytes[10] == 32, bytes[13] == 58, bytes[16] == 58,
-              let year = digits(0, 4),
+
+        guard let year = digits(0, 4),
               let month = digits(5, 2),
               let day = digits(8, 2),
               let hour = digits(11, 2),
@@ -202,22 +269,58 @@ public struct Photo: Identifiable, Hashable, Sendable {
               let second = digits(17, 2)
         else { return nil }
 
-        var calendar = Calendar(identifier: .gregorian)
-        calendar.timeZone = .gmt
-        return calendar.date(from: DateComponents(
-            timeZone: .gmt,
-            year: year, month: month, day: day,
-            hour: hour, minute: minute, second: second
-        ))
+        return makeGMTDate(year: year, month: month, day: day, hour: hour, minute: minute, second: second)
+    }
+
+    private static func parseDateTakenCollection(_ utf8: String.UTF8View) -> Date? {
+        var idx = utf8.startIndex
+        let end = utf8.endIndex
+
+        func readByte() -> UInt8? {
+            guard idx < end else { return nil }
+            let b = utf8[idx]
+            utf8.formIndex(after: &idx)
+            return b
+        }
+        func readDigits(_ length: Int) -> Int? {
+            var value = 0
+            for _ in 0..<length {
+                guard let c = readByte(), c >= 48 && c <= 57 else { return nil }
+                value = value * 10 + Int(c - 48)
+            }
+            return value
+        }
+
+        guard let year = readDigits(4), readByte() == 45,
+              let month = readDigits(2), readByte() == 45,
+              let day = readDigits(2), readByte() == 32,
+              let hour = readDigits(2), readByte() == 58,
+              let minute = readDigits(2), readByte() == 58,
+              let second = readDigits(2)
+        else { return nil }
+
+        return makeGMTDate(year: year, month: month, day: day, hour: hour, minute: minute, second: second)
+    }
+
+    /// Thread-safe, zero-allocation parser for Flickr's `yyyy-MM-dd HH:mm:ss` zone-less wall-clock string.
+    ///
+    /// Stored in GMT so hour/day components remain identical to the camera's local clock
+    /// regardless of the viewer's current timezone.
+    public static func parseDateTaken(_ raw: String?) -> Date? {
+        guard let raw else { return nil }
+        let utf8 = raw.utf8
+        if let result = utf8.withContiguousStorageIfAvailable({ parseDateTakenBuffer($0) }) {
+            return result
+        }
+        return parseDateTakenCollection(utf8)
     }
 
     /// Formats a GMT wall-clock `dateTaken` back to Flickr's `yyyy-MM-dd HH:mm:ss` format.
     public static func formatDateTaken(_ date: Date) -> String {
-        var calendar = Calendar(identifier: .gregorian)
-        calendar.timeZone = .gmt
-        let c = calendar.dateComponents([.year, .month, .day, .hour, .minute, .second], from: date)
+        let c = gmtCalendar.dateComponents([.year, .month, .day, .hour, .minute, .second], from: date)
         return String(
             format: "%04d-%02d-%02d %02d:%02d:%02d",
+            locale: posixLocale,
             c.year ?? 0, c.month ?? 0, c.day ?? 0,
             c.hour ?? 0, c.minute ?? 0, c.second ?? 0
         )
@@ -226,29 +329,60 @@ public struct Photo: Identifiable, Hashable, Sendable {
     /// Formats `dateTaken` without shifting the camera's wall-clock time by the local UTC offset.
     public var formattedDateTaken: String? {
         guard let dateTaken else { return nil }
-        var style = Date.FormatStyle(date: .abbreviated, time: .shortened)
-        style.timeZone = .gmt
-        return dateTaken.formatted(style)
+        return dateTaken.formatted(Self.gmtAbbreviatedFormatStyle)
     }
 
     /// Falls back to constructing a static URL when `extras` didn't include the size.
     public func url(size: PhotoSize) -> URL? {
-        if let known = urls[size.extrasKey], let url = URL(string: known) { return url }
+        if let known = urls[size.extrasKey],
+           let url = URL(string: known),
+           URLValidator.isValidFlickrMediaURL(url) {
+            return url
+        }
+
+        guard NumericGuards.isSafeFlickrPathComponent(server),
+              NumericGuards.isSafeFlickrPathComponent(id)
+        else { return nil }
 
         if size == .original {
-            guard let originalSecret, let originalFormat else { return nil }
-            return URL(string: "https://live.staticflickr.com/\(server)/\(id)_\(originalSecret)_o.\(originalFormat)")
+            guard let originalSecret,
+                  let originalFormat,
+                  NumericGuards.isSafeFlickrPathComponent(originalSecret)
+            else { return nil }
+            let trimmedFormat = originalFormat.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let cleanFormat = SecureFileIO.sanitizedExtension(trimmedFormat, fallback: "")
+            guard !cleanFormat.isEmpty, cleanFormat == trimmedFormat else { return nil }
+            var comps = URLComponents()
+            comps.scheme = "https"
+            comps.host = "live.staticflickr.com"
+            comps.path = "/\(server)/\(id)_\(originalSecret)_o.\(cleanFormat)"
+            guard let built = comps.url, URLValidator.isValidFlickrMediaURL(built) else { return nil }
+            return built
         }
-        return URL(string: "https://live.staticflickr.com/\(server)/\(id)_\(secret)_\(size.suffix).jpg")
+
+        guard NumericGuards.isSafeFlickrPathComponent(secret) else { return nil }
+        var comps = URLComponents()
+        comps.scheme = "https"
+        comps.host = "live.staticflickr.com"
+        comps.path = "/\(server)/\(id)_\(secret)_\(size.suffix).jpg"
+        guard let built = comps.url, URLValidator.isValidFlickrMediaURL(built) else { return nil }
+        return built
     }
 
     /// Canonical Flickr web page for this photo.
     public func webURL(fallbackOwner: String? = nil) -> URL? {
         let owner = !ownerID.isEmpty ? ownerID : (fallbackOwner ?? "")
         if !owner.isEmpty {
-            return URL(string: "https://www.flickr.com/photos/\(owner)/\(id)")
+            return URLValidator.buildFlickrPhotoWebURL(owner: owner, photoID: id)
         }
-        return URL(string: "https://www.flickr.com/photo.gne?id=\(id)")
+        guard NumericGuards.isNumericID(id) else { return nil }
+        var comps = URLComponents()
+        comps.scheme = "https"
+        comps.host = "www.flickr.com"
+        comps.path = "/photo.gne"
+        comps.queryItems = [URLQueryItem(name: "id", value: id)]
+        guard let url = comps.url, URLValidator.isValidFlickrWebURL(url) else { return nil }
+        return url
     }
 
     public var webURL: URL? { webURL(fallbackOwner: nil) }
@@ -467,10 +601,20 @@ public enum BulkMetadata {
             self.seconds = max(0, seconds)
         }
 
+        private static let maxOffsetSeconds: TimeInterval = 365_000.0 * 86_400.0
+
         public init(offsetSeconds: TimeInterval) {
-            let rounded = Int(offsetSeconds.rounded())
-            direction = rounded >= 0 ? .forward : .backward
-            let total = abs(rounded)
+            guard offsetSeconds.isFinite else {
+                direction = .forward
+                days = 0
+                hours = 0
+                minutes = 0
+                seconds = 0
+                return
+            }
+            let clamped = max(-Self.maxOffsetSeconds, min(Self.maxOffsetSeconds, offsetSeconds)).rounded()
+            direction = clamped >= 0 ? .forward : .backward
+            let total = Int(clamped < 0 ? -clamped : clamped)
             days = total / 86_400
             let remDays = total % 86_400
             hours = remDays / 3_600
@@ -484,7 +628,10 @@ public enum BulkMetadata {
         }
 
         public var magnitudeSeconds: TimeInterval {
-            TimeInterval(days * 86_400 + hours * 3_600 + minutes * 60 + seconds)
+            TimeInterval(days) * 86_400.0
+                + TimeInterval(hours) * 3_600.0
+                + TimeInterval(minutes) * 60.0
+                + TimeInterval(seconds)
         }
 
         public var offsetSeconds: TimeInterval {
@@ -611,8 +758,16 @@ public struct Album: Identifiable, Hashable, Sendable {
     }
 
     public var coverURL: URL? {
-        guard !primaryPhotoID.isEmpty, !secret.isEmpty, !server.isEmpty else { return nil }
-        return URL(string: "https://live.staticflickr.com/\(server)/\(primaryPhotoID)_\(secret)_q.jpg")
+        guard NumericGuards.isSafeFlickrPathComponent(server),
+              NumericGuards.isSafeFlickrPathComponent(primaryPhotoID),
+              NumericGuards.isSafeFlickrPathComponent(secret)
+        else { return nil }
+        var comps = URLComponents()
+        comps.scheme = "https"
+        comps.host = "live.staticflickr.com"
+        comps.path = "/\(server)/\(primaryPhotoID)_\(secret)_q.jpg"
+        guard let url = comps.url, URLValidator.isValidFlickrMediaURL(url) else { return nil }
+        return url
     }
 
     public var totalCount: Int { photoCount + videoCount }

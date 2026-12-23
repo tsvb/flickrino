@@ -1,4 +1,5 @@
 import Foundation
+import Security
 
 /// The API key + shared secret from https://www.flickr.com/services/apps/create/
 public struct FlickrAppCredentials: Codable, Sendable, Equatable {
@@ -156,6 +157,18 @@ public struct StoredCredentials: Codable, Sendable, Equatable {
     }
 }
 
+/// Outcome of loading stored credentials, carrying any Keychain error so callers
+/// can avoid overwriting existing secrets after a denied or failed Keychain read.
+public struct CredentialLoadResult: Sendable, Equatable {
+    public var credentials: StoredCredentials
+    public var loadError: OSStatus?
+
+    public init(credentials: StoredCredentials, loadError: OSStatus? = nil) {
+        self.credentials = credentials
+        self.loadError = loadError
+    }
+}
+
 /// Reads and writes the single keychain record.
 public enum CredentialStore {
     private static let account = "flickrino.credentials.v1"
@@ -177,15 +190,28 @@ public enum CredentialStore {
         static let defaultsKeys = [userID, username, fullName, permission]
     }
 
+    /// One keychain read per launch. Distinguishes `.notFound` (which triggers
+    /// one-time legacy migration) from Keychain read/decode errors (which never
+    /// run migration and surface `loadError` so callers do not clobber stored secrets).
+    public static func loadChecked() -> CredentialLoadResult {
+        switch Keychain.read(account) {
+        case let .found(raw):
+            guard let data = raw.data(using: .utf8),
+                  let decoded = try? JSONDecoder().decode(StoredCredentials.self, from: data) else {
+                return CredentialLoadResult(credentials: StoredCredentials(), loadError: errSecDecode)
+            }
+            return CredentialLoadResult(credentials: decoded, loadError: nil)
+        case .notFound:
+            return migrateFromLegacyLayout()
+        case let .error(status):
+            return CredentialLoadResult(credentials: StoredCredentials(), loadError: status)
+        }
+    }
+
     /// One keychain read per launch. Falls back to migrating the old layout the
     /// first time, then never touches those items again.
     public static func load() -> StoredCredentials {
-        if let raw = Keychain.get(account),
-           let data = raw.data(using: .utf8),
-           let decoded = try? JSONDecoder().decode(StoredCredentials.self, from: data) {
-            return decoded
-        }
-        return migrateFromLegacyLayout()
+        loadChecked().credentials
     }
 
     public static func save(_ credentials: StoredCredentials) throws {
@@ -194,45 +220,98 @@ public enum CredentialStore {
     }
 
     public static func anthropicKey(from stored: StoredCredentials) -> String? {
+        anthropicKey(from: stored, environment: ProcessInfo.processInfo.environment)
+    }
+
+    static func anthropicKey(from stored: StoredCredentials, environment: [String: String]) -> String? {
         let trimmed = stored.anthropicKey.trimmingCharacters(in: .whitespacesAndNewlines)
         if !trimmed.isEmpty { return trimmed }
-        return ProcessInfo.processInfo.environment["ANTHROPIC_API_KEY"]?
-            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let env = environment["ANTHROPIC_API_KEY"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !env.isEmpty else {
+            return nil
+        }
+        return env
     }
 
     public static func geminiKey(from stored: StoredCredentials) -> String? {
+        geminiKey(from: stored, environment: ProcessInfo.processInfo.environment)
+    }
+
+    static func geminiKey(from stored: StoredCredentials, environment: [String: String]) -> String? {
         let trimmed = stored.geminiKey.trimmingCharacters(in: .whitespacesAndNewlines)
         if !trimmed.isEmpty { return trimmed }
-        let env = ProcessInfo.processInfo.environment["GEMINI_API_KEY"]
-            ?? ProcessInfo.processInfo.environment["GOOGLE_API_KEY"]
-        return env?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let env = environment["GEMINI_API_KEY"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !env.isEmpty {
+            return env
+        }
+        if let env = environment["GOOGLE_API_KEY"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !env.isEmpty {
+            return env
+        }
+        return nil
     }
 
     /// Reads the pre-consolidation items once, rewrites them as one record, and
-    /// deletes the originals. Costs one final round of prompts, then it is done.
-    private static func migrateFromLegacyLayout() -> StoredCredentials {
+    /// deletes the originals ONLY after saving the consolidated record succeeds.
+    private static func migrateFromLegacyLayout() -> CredentialLoadResult {
         let defaults = UserDefaults.standard
-        guard !defaults.bool(forKey: migrationFlag) else { return StoredCredentials() }
-        defaults.set(true, forKey: migrationFlag)
+        guard !defaults.bool(forKey: migrationFlag) else {
+            return CredentialLoadResult(credentials: StoredCredentials(), loadError: nil)
+        }
+
+        func readLegacy(_ key: String) -> (String?, OSStatus?) {
+            switch Keychain.read(key) {
+            case let .found(value): return (value, nil)
+            case .notFound: return (nil, nil)
+            case let .error(status): return (nil, status)
+            }
+        }
+
+        let apiKeyRead = readLegacy(Legacy.apiKey)
+        let apiSecretRead = readLegacy(Legacy.apiSecret)
+        let oauthTokenRead = readLegacy(Legacy.oauthToken)
+        let oauthSecretRead = readLegacy(Legacy.oauthSecret)
+        let anthropicKeyRead = readLegacy(Legacy.anthropicKey)
+
+        if let readError = [
+            apiKeyRead.1,
+            apiSecretRead.1,
+            oauthTokenRead.1,
+            oauthSecretRead.1,
+            anthropicKeyRead.1,
+        ].compactMap({ $0 }).first {
+            return CredentialLoadResult(credentials: StoredCredentials(), loadError: readError)
+        }
 
         var credentials = StoredCredentials()
-        credentials.apiKey = Keychain.get(Legacy.apiKey) ?? ""
-        credentials.apiSecret = Keychain.get(Legacy.apiSecret) ?? ""
-        credentials.oauthToken = Keychain.get(Legacy.oauthToken) ?? ""
-        credentials.oauthSecret = Keychain.get(Legacy.oauthSecret) ?? ""
-        credentials.anthropicKey = Keychain.get(Legacy.anthropicKey) ?? ""
+        credentials.apiKey = apiKeyRead.0 ?? ""
+        credentials.apiSecret = apiSecretRead.0 ?? ""
+        credentials.oauthToken = oauthTokenRead.0 ?? ""
+        credentials.oauthSecret = oauthSecretRead.0 ?? ""
+        credentials.anthropicKey = anthropicKeyRead.0 ?? ""
         credentials.userID = defaults.string(forKey: Legacy.userID) ?? ""
         credentials.username = defaults.string(forKey: Legacy.username) ?? ""
         credentials.fullName = defaults.string(forKey: Legacy.fullName) ?? ""
         credentials.permission = defaults.string(forKey: Legacy.permission)
             .flatMap(FlickrPermission.init(rawValue:)) ?? .read
 
-        guard credentials != StoredCredentials() else { return credentials }
+        guard credentials != StoredCredentials() else {
+            defaults.set(true, forKey: migrationFlag)
+            return CredentialLoadResult(credentials: credentials, loadError: nil)
+        }
 
-        try? save(credentials)
+        do {
+            try save(credentials)
+        } catch let error as KeychainError {
+            return CredentialLoadResult(credentials: credentials, loadError: error.status)
+        } catch {
+            return CredentialLoadResult(credentials: credentials, loadError: errSecIO)
+        }
+
+        defaults.set(true, forKey: migrationFlag)
         Legacy.all.forEach(Keychain.delete)
         Legacy.defaultsKeys.forEach(defaults.removeObject(forKey:))
-        return credentials
+        return CredentialLoadResult(credentials: credentials, loadError: nil)
     }
 
     /// Forgets everything, including the migration marker.

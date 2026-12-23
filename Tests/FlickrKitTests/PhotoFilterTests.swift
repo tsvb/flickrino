@@ -147,4 +147,43 @@ struct PhotoFilterTests {
 
         #expect(photos.sorted(by: nil).map(\.id) == photos.map(\.id))
     }
+
+    @Test("MySQL date formatting and parsing stay exact across midnight, end-of-day, GMT, and custom timezones")
+    func mysqlDateRoundTripAcrossTimeZones() throws {
+        let gmt = TimeZone.gmt
+        let midnight = try #require(PhotoFilter.parseMySQLDate("2026-01-01 00:00:00", timeZone: gmt))
+        #expect(PhotoFilter.formatMySQLDate(midnight, timeZone: gmt) == "2026-01-01 00:00:00")
+
+        let late = try #require(PhotoFilter.parseMySQLDate("2026-12-31 23:59:59", timeZone: gmt))
+        #expect(PhotoFilter.formatMySQLDate(late, timeZone: gmt) == "2026-12-31 23:59:59")
+
+        let tokyo = try #require(TimeZone(identifier: "Asia/Tokyo"))
+        let tokyoNoon = try #require(PhotoFilter.parseMySQLDate("2026-07-15 12:34:56", timeZone: tokyo))
+        #expect(PhotoFilter.formatMySQLDate(tokyoNoon, timeZone: tokyo) == "2026-07-15 12:34:56")
+        #expect(PhotoFilter.formatMySQLDate(tokyoNoon, timeZone: gmt) == "2026-07-15 03:34:56")
+    }
+
+    @Test("SavedSmartView scopes UserDefaults keys per account and sanitizes user IDs")
+    func savedSmartViewAccountScoping() throws {
+        #expect(SavedSmartView.defaultsKey(forUserID: nil) == SavedSmartView.legacyDefaultsKey)
+        #expect(SavedSmartView.defaultsKey(forUserID: "   ") == SavedSmartView.legacyDefaultsKey)
+
+        let keyA = SavedSmartView.defaultsKey(forUserID: "42@N00")
+        let keyB = SavedSmartView.defaultsKey(forUserID: "99@N05")
+        #expect(keyA == "\(SavedSmartView.legacyDefaultsKey).42_N00")
+        #expect(keyB == "\(SavedSmartView.legacyDefaultsKey).99_N05")
+        #expect(keyA != keyB)
+
+        // Sanitizes unsafe characters while remaining backward-compatible with Codable
+        let sanitized = SavedSmartView.accountScope(userID: "../evil/user@N00")
+        #expect(!sanitized.contains("/"))
+        #expect(!sanitized.contains(".."))
+
+        var filter = PhotoFilter()
+        filter.text = "is:geotagged"
+        let view = SavedSmartView(name: "Mapped", icon: "map", filter: filter)
+        let data = try JSONEncoder().encode(view)
+        let decoded = try JSONDecoder().decode(SavedSmartView.self, from: data)
+        #expect(decoded == view)
+    }
 }

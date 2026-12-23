@@ -23,7 +23,7 @@ public enum AuthService {
         app: FlickrAppCredentials,
         permission: FlickrPermission,
         useLoopback: Bool,
-        session: URLSession = .shared
+        session: URLSession = HardenedSession.api
     ) async throws -> Pending {
         guard app.isFilled else { throw FlickrError.notConfigured }
 
@@ -55,19 +55,27 @@ public enum AuthService {
         let fields = OAuth1.parseFormEncoded(body)
         guard let token = fields["oauth_token"], let secret = fields["oauth_token_secret"] else {
             server?.stop()
-            throw FlickrError.oauth(fields["oauth_problem"] ?? body)
+            let detail = HardenedSession.redactSensitiveText(fields["oauth_problem"] ?? body)
+            throw FlickrError.oauth(detail)
         }
 
-        var components = URLComponents(string: authorizeURL)!
+        guard var components = URLComponents(string: authorizeURL) else {
+            server?.stop()
+            throw FlickrError.malformedResponse("invalid authorize URL")
+        }
         components.queryItems = [
             URLQueryItem(name: "oauth_token", value: token),
             URLQueryItem(name: "perms", value: permission.rawValue),
         ]
+        guard let builtAuthorizeURL = components.url else {
+            server?.stop()
+            throw FlickrError.malformedResponse("could not build authorize URL")
+        }
 
         return Pending(
             requestToken: token,
             requestSecret: secret,
-            authorizeURL: components.url!,
+            authorizeURL: builtAuthorizeURL,
             server: server,
             permission: permission
         )
@@ -78,7 +86,7 @@ public enum AuthService {
         app: FlickrAppCredentials,
         pending: Pending,
         verifier: String,
-        session: URLSession = .shared
+        session: URLSession = HardenedSession.api
     ) async throws -> FlickrAccessToken {
         let signed = OAuth1.sign(
             httpMethod: "GET",
@@ -95,7 +103,8 @@ public enum AuthService {
         guard let token = fields["oauth_token"],
               let secret = fields["oauth_token_secret"],
               let userID = fields["user_nsid"] else {
-            throw FlickrError.oauth(fields["oauth_problem"] ?? body)
+            let detail = HardenedSession.redactSensitiveText(fields["oauth_problem"] ?? body)
+            throw FlickrError.oauth(detail)
         }
 
         return FlickrAccessToken(
@@ -111,32 +120,40 @@ public enum AuthService {
     public static func completeViaLoopback(
         app: FlickrAppCredentials,
         pending: Pending,
-        session: URLSession = .shared
+        session: URLSession = HardenedSession.api
     ) async throws -> FlickrAccessToken {
         guard let server = pending.server else {
             throw FlickrError.oauth("no callback listener is running")
         }
         defer { server.stop() }
 
-        let params = try await server.waitForCallback()
+        let expectedToken = pending.requestToken
+        let params = try await server.waitForCallback(matching: { $0["oauth_token"] == expectedToken })
         guard let verifier = params["oauth_verifier"] else {
             throw FlickrError.oauth("Flickr did not return a verifier")
         }
-        guard params["oauth_token"] == pending.requestToken else {
+        guard params["oauth_token"] == expectedToken else {
             throw FlickrError.oauth("callback token did not match the request token")
         }
         return try await complete(app: app, pending: pending, verifier: verifier, session: session)
     }
 
     private static func get(_ url: String, params: [String: String], session: URLSession) async throws -> String {
-        let request = FlickrClient.buildRequest(url: url, httpMethod: "GET", params: params)
-        let (data, response) = try await session.data(for: request)
+        let request = try FlickrClient.buildRequest(url: url, httpMethod: "GET", params: params)
+        let (data, response) = try await HardenedSession.boundedData(
+            for: request,
+            session: session,
+            maxBytes: 1 * 1024 * 1024
+        )
         let body = String(decoding: data, as: UTF8.self)
         guard let http = response as? HTTPURLResponse else {
             throw FlickrError.malformedResponse("no HTTP response")
         }
         guard (200..<300).contains(http.statusCode) else {
-            throw FlickrError.http(status: http.statusCode, body: body)
+            throw FlickrError.http(
+                status: http.statusCode,
+                body: HardenedSession.redactSensitiveText(body)
+            )
         }
         return body
     }

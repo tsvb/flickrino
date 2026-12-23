@@ -36,16 +36,34 @@ public actor Downloader {
     private func downloadOne(_ photo: Photo, size: PhotoSize, into directory: URL) async -> DownloadResult {
         do {
             try Task.checkCancellation()
-            let url = try await resolveURL(for: photo, size: size)
-            let (temp, response) = try await client.session.download(from: url)
-            if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
-                try? FileManager.default.removeItem(at: temp)
-                return DownloadResult(photo: photo, fileURL: nil, error: "HTTP \(http.statusCode)")
+            let isVideo = photo.media.lowercased() == "video"
+            let url = try await resolveURL(for: photo, size: size, isVideo: isVideo)
+            guard Self.isAllowedDownloadURL(url, isVideo: isVideo) else {
+                return DownloadResult(photo: photo, fileURL: nil, error: "Untrusted download URL")
             }
 
-            let destination = uniqueDestination(for: photo, url: url, in: directory)
-            try FileManager.default.moveItem(at: temp, to: destination)
-            return DownloadResult(photo: photo, fileURL: destination, error: nil)
+            let (temp, response) = try await client.session.download(from: url)
+            do {
+                if let finalURL = response.url, !Self.isAllowedDownloadURL(finalURL, isVideo: isVideo) {
+                    try? FileManager.default.removeItem(at: temp)
+                    return DownloadResult(photo: photo, fileURL: nil, error: "Blocked redirect to untrusted host")
+                }
+                if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
+                    try? FileManager.default.removeItem(at: temp)
+                    return DownloadResult(photo: photo, fileURL: nil, error: "HTTP \(http.statusCode)")
+                }
+
+                let destination = try uniqueDestination(for: photo, url: url, in: directory)
+                guard !Self.isSymlink(destination), SecureFileIO.isContained(destination, inside: directory) else {
+                    try? FileManager.default.removeItem(at: temp)
+                    return DownloadResult(photo: photo, fileURL: nil, error: "Unsafe destination path")
+                }
+                try FileManager.default.moveItem(at: temp, to: destination)
+                return DownloadResult(photo: photo, fileURL: destination, error: nil)
+            } catch {
+                try? FileManager.default.removeItem(at: temp)
+                throw error
+            }
         } catch is CancellationError {
             return DownloadResult(photo: photo, fileURL: nil, error: "Cancelled")
         } catch {
@@ -53,10 +71,23 @@ public actor Downloader {
         }
     }
 
+    private static func isAllowedDownloadURL(_ url: URL, isVideo: Bool) -> Bool {
+        isVideo ? URLValidator.isValidFlickrVideoURL(url) : URLValidator.isValidFlickrMediaURL(url)
+    }
+
+    private static func isSymlink(_ url: URL) -> Bool {
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
+              let type = attrs[.type] as? FileAttributeType
+        else { return false }
+        return type == .typeSymbolicLink
+    }
+
     /// `getSizes` is the reliable path to originals — the constructed URL needs an
     /// original secret that `extras` only sometimes provides.
-    private func resolveURL(for photo: Photo, size: PhotoSize) async throws -> URL {
-        if let direct = photo.url(size: size) { return direct }
+    private func resolveURL(for photo: Photo, size: PhotoSize, isVideo: Bool) async throws -> URL {
+        if let direct = photo.url(size: size), Self.isAllowedDownloadURL(direct, isVideo: isVideo) {
+            return direct
+        }
 
         let available = try await client.sizes(for: photo.id)
         let preferred: [String]
@@ -68,32 +99,42 @@ public actor Downloader {
         case .thumbnail: preferred = ["Large Square", "Square", "Thumbnail"]
         }
         for label in preferred {
-            if let match = available.first(where: { $0.label == label }), let url = URL(string: match.url) {
+            if let match = available.first(where: { $0.label == label }),
+               let url = URL(string: match.url),
+               Self.isAllowedDownloadURL(url, isVideo: isVideo) {
                 return url
             }
         }
-        guard let fallback = available.last, let url = URL(string: fallback.url) else {
-            throw FlickrError.malformedResponse("no downloadable size for photo \(photo.id)")
+        if let fallback = available.reversed().compactMap({ URL(string: $0.url) }).first(where: {
+            Self.isAllowedDownloadURL($0, isVideo: isVideo)
+        }) {
+            return fallback
         }
-        return url
+        throw FlickrError.malformedResponse("no valid downloadable size for photo \(photo.id)")
     }
 
-    /// Names files by title where possible, falling back to the photo ID, and never
-    /// clobbers an existing file.
-    private func uniqueDestination(for photo: Photo, url: URL, in directory: URL) -> URL {
-        let ext = url.pathExtension.isEmpty ? "jpg" : url.pathExtension
+    /// Names files by title where possible, falling back to the sanitized photo ID, and never
+    /// clobbers an existing file or follows a symlink outside `directory`.
+    private func uniqueDestination(for photo: Photo, url: URL, in directory: URL) throws -> URL {
+        let ext = SecureFileIO.sanitizedExtension(url.pathExtension, fallback: "jpg")
+        let safeID = SecureFileIO.sanitizedIdentifier(photo.id, fallback: "photo")
         let sanitized = photo.title
             .replacingOccurrences(of: "/", with: "-")
             .replacingOccurrences(of: ":", with: "-")
+            .replacingOccurrences(of: "\\", with: "-")
             .replacingOccurrences(of: "\0", with: "")
             .trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: ".")))
-        let base = sanitized.isEmpty ? photo.id : "\(sanitized.prefix(80))_\(photo.id)"
+        let base = sanitized.isEmpty ? safeID : "\(sanitized.prefix(80))_\(safeID)"
 
+        let fm = FileManager.default
         var candidate = directory.appendingPathComponent("\(base).\(ext)")
         var counter = 2
-        while FileManager.default.fileExists(atPath: candidate.path) {
+        while fm.fileExists(atPath: candidate.path) || Self.isSymlink(candidate) {
             candidate = directory.appendingPathComponent("\(base)-\(counter).\(ext)")
             counter += 1
+        }
+        guard SecureFileIO.isContained(candidate, inside: directory) else {
+            throw FlickrError.malformedResponse("destination path escapes download directory")
         }
         return candidate
     }

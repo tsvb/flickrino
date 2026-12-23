@@ -154,4 +154,39 @@ struct QuickWinsBundleTests {
         #expect(shoots[1].placeLabel == "Kyoto, Japan")
         #expect(shoots[1].suggestedTitle.contains("Kyoto, Japan"))
     }
+
+    @Test("ShootClusterer handles non-finite options/coordinates and formats GMT date ranges cleanly")
+    func shootClustererGuardsAndDateRangeFormatting() throws {
+        let opts = ShootClusterer.Options(maxTimeGapHours: .nan, maxLocationJumpKm: .infinity, minPhotosPerShoot: 1)
+        #expect(opts.maxTimeGapHours == 6.0)
+        #expect(opts.maxLocationJumpKm == 40.0)
+        #expect(opts.minPhotosPerShoot == 2)
+
+        let d1 = try #require(Photo.parseDateTaken("2024-10-12 09:00:00"))
+        let d2 = try #require(Photo.parseDateTaken("2024-10-12 09:10:00"))
+        let d3 = try #require(Photo.parseDateTaken("2024-10-12 09:20:00"))
+        let dSameMonth = try #require(Photo.parseDateTaken("2024-10-15 10:00:00"))
+        let dNextMonth = try #require(Photo.parseDateTaken("2024-11-02 10:00:00"))
+        let dNextYear = try #require(Photo.parseDateTaken("2025-01-03 10:00:00"))
+
+        // Invalid NaN/out-of-range coordinates must not split or corrupt clustering
+        let photos = [
+            Photo(id: "a", dateTaken: d1, latitude: 35.0, longitude: 135.0),
+            Photo(id: "b", dateTaken: d2, latitude: .nan, longitude: 135.0),
+            Photo(id: "c", dateTaken: d3, latitude: 35.001, longitude: 135.001),
+        ]
+        let shoots = ShootClusterer.group(photos: photos, options: ShootClusterer.Options(minPhotosPerShoot: 3))
+        #expect(shoots.count == 1)
+        #expect(shoots[0].photos.map(\.id) == ["a", "b", "c"])
+
+        // Cached GMT formatters across all 4 date range shapes
+        let sameDay = ShootClusterer.formatDateRange(start: d1, end: d3)
+        let sameMonth = ShootClusterer.formatDateRange(start: d1, end: dSameMonth)
+        let sameYear = ShootClusterer.formatDateRange(start: d1, end: dNextMonth)
+        let crossYear = ShootClusterer.formatDateRange(start: d1, end: dNextYear)
+        #expect(!sameDay.contains("–"))
+        #expect(sameMonth.contains("–15, 2024"))
+        #expect(sameYear.contains(" – ") && sameYear.contains("2024"))
+        #expect(crossYear.contains(" – ") && crossYear.contains("2024") && crossYear.contains("2025"))
+    }
 }

@@ -1,4 +1,5 @@
 import Foundation
+import Synchronization
 
 public struct UploadOptions: Sendable {
     public var title: String
@@ -44,6 +45,9 @@ public extension FlickrClient {
     func upload(fileURL: URL, options: UploadOptions) async throws -> String {
         try require(.write)
         let token = try requireToken()
+        guard SecureFileIO.isRegularNonSymlinkFile(fileURL) else {
+            throw FlickrError.malformedResponse("Refusing to upload non-regular or symlinked file")
+        }
 
         var params: [String: String] = [
             "is_public": options.isPublic ? "1" : "0",
@@ -76,14 +80,17 @@ public extension FlickrClient {
             .appendingPathComponent("flickrino-upload-\(UUID().uuidString).body")
         defer { try? FileManager.default.removeItem(at: tempURL) }
 
-        try Self.writeMultipartBody(
+        try await Self.writeMultipartBodyAsync(
             to: tempURL,
             boundary: boundary,
             fields: signed,
             fileURL: fileURL
         )
 
-        var request = URLRequest(url: URL(string: Self.uploadEndpoint)!)
+        guard let uploadURL = URL(string: Self.uploadEndpoint) else {
+            throw FlickrError.malformedResponse("invalid upload URL")
+        }
+        var request = URLRequest(url: uploadURL)
         request.httpMethod = "POST"
         request.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
         request.timeoutInterval = 300
@@ -94,18 +101,81 @@ public extension FlickrClient {
         }
         let xml = String(decoding: data, as: UTF8.self)
         guard (200..<300).contains(http.statusCode) else {
-            throw FlickrError.http(status: http.statusCode, body: xml)
+            throw FlickrError.http(
+                status: http.statusCode,
+                body: HardenedSession.redactSensitiveText(xml)
+            )
         }
         return try Self.parseUploadResponse(xml)
+    }
+
+    /// Removes abandoned `flickrino-upload-*.body` staging files older than `age` seconds.
+    static func cleanupStaleUploadTempFiles(
+        in directory: URL = FileManager.default.temporaryDirectory,
+        olderThan age: TimeInterval = 3600
+    ) {
+        let fm = FileManager.default
+        guard let items = try? fm.contentsOfDirectory(
+            at: directory,
+            includingPropertiesForKeys: [.contentModificationDateKey, .isRegularFileKey, .isSymbolicLinkKey],
+            options: [.skipsHiddenFiles]
+        ) else { return }
+        let cutoff = Date().addingTimeInterval(-age)
+        for item in items {
+            let name = item.lastPathComponent
+            guard name.hasPrefix("flickrino-upload-"), name.hasSuffix(".body") else { continue }
+            guard let values = try? item.resourceValues(
+                forKeys: [.contentModificationDateKey, .isRegularFileKey, .isSymbolicLinkKey]
+            ),
+                  values.isRegularFile == true,
+                  values.isSymbolicLink != true,
+                  let modified = values.contentModificationDate,
+                  modified < cutoff else { continue }
+            try? fm.removeItem(at: item)
+        }
+    }
+
+    private static func writeMultipartBodyAsync(
+        to destination: URL,
+        boundary: String,
+        fields: [String: String],
+        fileURL: URL
+    ) async throws {
+        let cancelled = Mutex(false)
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                DispatchQueue.global(qos: .utility).async {
+                    Self.cleanupStaleUploadTempFiles()
+                    do {
+                        try Self.writeMultipartBody(
+                            to: destination,
+                            boundary: boundary,
+                            fields: fields,
+                            fileURL: fileURL,
+                            isCancelled: { cancelled.withLock { $0 } }
+                        )
+                        continuation.resume()
+                    } catch {
+                        continuation.resume(throwing: error)
+                    }
+                }
+            }
+        } onCancel: {
+            cancelled.withLock { $0 = true }
+        }
     }
 
     private static func writeMultipartBody(
         to destination: URL,
         boundary: String,
         fields: [String: String],
-        fileURL: URL
+        fileURL: URL,
+        isCancelled: () -> Bool = { false }
     ) throws {
-        FileManager.default.createFile(atPath: destination.path, contents: nil)
+        if isCancelled() { throw CancellationError() }
+        guard SecureFileIO.createPrivateFile(at: destination) else {
+            throw CocoaError(.fileWriteNoPermission)
+        }
         let output = try FileHandle(forWritingTo: destination)
         defer { try? output.close() }
 
@@ -114,12 +184,14 @@ public extension FlickrClient {
         }
 
         for (name, value) in fields.sorted(by: { $0.key < $1.key }) {
+            if isCancelled() { throw CancellationError() }
             try write("--\(boundary)\r\n")
             try write("Content-Disposition: form-data; name=\"\(name)\"\r\n\r\n")
             try write("\(value)\r\n")
         }
 
         let safeFilename = fileURL.lastPathComponent
+            .replacingOccurrences(of: "\\", with: "\\\\")
             .replacingOccurrences(of: "\"", with: "_")
             .replacingOccurrences(of: "\r", with: "")
             .replacingOccurrences(of: "\n", with: "")
@@ -132,6 +204,7 @@ public extension FlickrClient {
         defer { try? input.close() }
         let chunkSize = 256 * 1024
         while let chunk = try input.read(upToCount: chunkSize), !chunk.isEmpty {
+            if isCancelled() { throw CancellationError() }
             try output.write(contentsOf: chunk)
         }
 
@@ -166,6 +239,7 @@ private final class UploadResponseParser: NSObject, XMLParserDelegate {
     private var photoID = ""
     private var errorCode: Int?
     private var errorMessage: String?
+    private var rejectedDTD = false
 
     init(xml: String) {
         self.xml = xml
@@ -173,8 +247,14 @@ private final class UploadResponseParser: NSObject, XMLParserDelegate {
 
     func parse() throws -> String {
         let parser = XMLParser(data: Data(xml.utf8))
+        parser.shouldResolveExternalEntities = false
+        parser.externalEntityResolvingPolicy = .never
+        parser.shouldProcessNamespaces = false
         parser.delegate = self
-        guard parser.parse() else {
+        guard parser.parse(), !rejectedDTD else {
+            if rejectedDTD {
+                throw FlickrError.malformedResponse("XML DTD entity declarations are not permitted")
+            }
             throw FlickrError.malformedResponse(String(xml.prefix(300)))
         }
         let trimmed = photoID.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -185,6 +265,36 @@ private final class UploadResponseParser: NSObject, XMLParserDelegate {
             code: errorCode ?? -1,
             message: errorMessage ?? "upload rejected"
         )
+    }
+
+    func parser(
+        _ parser: XMLParser,
+        foundInternalEntityDeclarationWithName name: String,
+        value: String?
+    ) {
+        rejectedDTD = true
+        parser.abortParsing()
+    }
+
+    func parser(
+        _ parser: XMLParser,
+        foundExternalEntityDeclarationWithName name: String,
+        publicID: String?,
+        systemID: String?
+    ) {
+        rejectedDTD = true
+        parser.abortParsing()
+    }
+
+    func parser(
+        _ parser: XMLParser,
+        foundUnparsedEntityDeclarationWithName name: String,
+        publicID: String?,
+        systemID: String?,
+        notationName: String?
+    ) {
+        rejectedDTD = true
+        parser.abortParsing()
     }
 
     func parser(

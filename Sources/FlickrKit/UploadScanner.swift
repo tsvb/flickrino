@@ -52,50 +52,151 @@ public enum UploadScanner {
         return false
     }
 
-    /// Scans a mix of files and folders, recursing into directories while skipping hidden files
-    /// and macOS bundles/packages. Results are deduplicated and deterministically sorted.
+    private static func classifyExtension(_ ext: String) -> (supported: Bool, isVideo: Bool) {
+        guard !ext.isEmpty, !excludedExtensions.contains(ext) else {
+            return (false, false)
+        }
+        if supportedImageExtensions.contains(ext) {
+            return (true, false)
+        }
+        if supportedVideoExtensions.contains(ext) {
+            return (true, true)
+        }
+        if let type = UTType(filenameExtension: ext) {
+            let isVideo = type.conforms(to: .movie) || type.conforms(to: .video)
+            let isImage = type.conforms(to: .image)
+            return (isImage || isVideo, isVideo)
+        }
+        return (false, false)
+    }
+
+    /// Scans a mix of files and folders, recursing into directories while skipping hidden files,
+    /// symbolic links, non-regular files, oversized files, and macOS bundles/packages.
+    /// Results are deduplicated on canonical path / file resource identifier and deterministically sorted.
     public static func scan(
         urls: [URL],
-        excluding existingURLs: Set<URL> = []
+        excluding existingURLs: Set<URL> = [],
+        maxDepth: Int = 16,
+        maxFiles: Int = 50_000,
+        maxPhotoBytes: Int64 = 200 * 1024 * 1024,
+        maxVideoBytes: Int64 = 1_024 * 1024 * 1024
     ) -> [ScannedUploadFile] {
+        let clampedMaxDepth = max(1, maxDepth)
+        let clampedMaxFiles = max(0, maxFiles)
+        guard clampedMaxFiles > 0 else { return [] }
+
         let fm = FileManager.default
-        var seen = Set(existingURLs.map { $0.standardizedFileURL })
+        let resourceKeys: Set<URLResourceKey> = [
+            .isDirectoryKey,
+            .isPackageKey,
+            .isRegularFileKey,
+            .isSymbolicLinkKey,
+            .fileSizeKey,
+            .fileResourceIdentifierKey,
+        ]
+        let enumKeys = Array(resourceKeys)
+
+        var seenPaths = Set<String>()
+        var seenResourceIDs = Set<NSObject>()
+        seenPaths.reserveCapacity(existingURLs.count)
+
+        for existing in existingURLs where existing.isFileURL {
+            let canonical = existing.resolvingSymlinksInPath().standardizedFileURL
+            seenPaths.insert(canonical.path)
+            if let resID = (try? existing.resourceValues(forKeys: [.fileResourceIdentifierKey]))?.fileResourceIdentifier as? NSObject {
+                seenResourceIDs.insert(resID)
+            }
+        }
+
+        var extCache: [String: (supported: Bool, isVideo: Bool)] = [:]
+        func classify(_ url: URL) -> (supported: Bool, isVideo: Bool) {
+            let ext = url.pathExtension.lowercased()
+            if let cached = extCache[ext] { return cached }
+            let result = classifyExtension(ext)
+            extCache[ext] = result
+            return result
+        }
+
+        func recordUnique(canonicalPath: String, resourceID: NSObject?) -> Bool {
+            if seenPaths.contains(canonicalPath) { return false }
+            if let resourceID, seenResourceIDs.contains(resourceID) { return false }
+            seenPaths.insert(canonicalPath)
+            if let resourceID { seenResourceIDs.insert(resourceID) }
+            return true
+        }
+
         var results: [ScannedUploadFile] = []
 
         for rawURL in urls {
-            let url = rawURL.standardizedFileURL
-            let values = try? url.resourceValues(forKeys: [.isDirectoryKey, .isPackageKey, .fileSizeKey])
-            let isDirectory = values?.isDirectory ?? false
-            let isPackage = values?.isPackage ?? false
+            if Task.isCancelled || results.count >= clampedMaxFiles { break }
+            guard rawURL.isFileURL else { continue }
+
+            // Read resource values BEFORE calling `.standardizedFileURL` to preserve cached stat metadata
+            // and inspect whether the leaf entry itself is a symlink.
+            guard let values = try? rawURL.resourceValues(forKeys: resourceKeys) else { continue }
+            guard values.isSymbolicLink != true else { continue }
+
+            let isDirectory = values.isDirectory ?? false
+            let isPackage = values.isPackage ?? false
 
             if isDirectory && !isPackage {
-                let rootName = url.lastPathComponent
-                let rootPath = url.path.hasSuffix("/") ? url.path : url.path + "/"
+                let canonicalRoot = rawURL.resolvingSymlinksInPath().standardizedFileURL
+                let rootName = canonicalRoot.lastPathComponent
+                let rootPath = canonicalRoot.path.hasSuffix("/") ? canonicalRoot.path : canonicalRoot.path + "/"
 
                 guard let enumerator = fm.enumerator(
-                    at: url,
-                    includingPropertiesForKeys: [.isDirectoryKey, .isRegularFileKey, .fileSizeKey],
+                    at: canonicalRoot,
+                    includingPropertiesForKeys: enumKeys,
                     options: [.skipsHiddenFiles, .skipsPackageDescendants]
                 ) else { continue }
 
                 var folderMatches: [ScannedUploadFile] = []
                 for case let childURL as URL in enumerator {
-                    let standardized = childURL.standardizedFileURL
-                    guard let childVals = try? standardized.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
-                          childVals.isRegularFile == true,
-                          isSupportedMediaFile(standardized),
-                          seen.insert(standardized).inserted
-                    else { continue }
+                    if Task.isCancelled || (results.count + folderMatches.count) >= clampedMaxFiles {
+                        break
+                    }
+                    // Read prefetched resource values BEFORE standardizing or resolving paths.
+                    guard let childVals = try? childURL.resourceValues(forKeys: resourceKeys) else { continue }
+
+                    if childVals.isSymbolicLink == true {
+                        if childVals.isDirectory == true {
+                            enumerator.skipDescendants()
+                        }
+                        continue
+                    }
+
+                    if childVals.isDirectory == true {
+                        if childVals.isPackage == true || enumerator.level >= clampedMaxDepth {
+                            enumerator.skipDescendants()
+                        }
+                        continue
+                    }
+
+                    guard enumerator.level <= clampedMaxDepth else { continue }
+                    guard childVals.isRegularFile == true else { continue }
+
+                    let kind = classify(childURL)
+                    guard kind.supported else { continue }
+
+                    let fileSize = Int64(childVals.fileSize ?? 0)
+                    let sizeLimit = kind.isVideo ? maxVideoBytes : maxPhotoBytes
+                    guard fileSize > 0, fileSize <= sizeLimit else { continue }
+
+                    let canonicalChild = childURL.resolvingSymlinksInPath().standardizedFileURL
+                    guard SecureFileIO.isContained(canonicalChild, inside: canonicalRoot) else { continue }
+
+                    let resID = childVals.fileResourceIdentifier as? NSObject
+                    guard recordUnique(canonicalPath: canonicalChild.path, resourceID: resID) else { continue }
 
                     let relDir = relativeFolderLabel(
-                        for: standardized,
+                        for: canonicalChild,
                         rootPath: rootPath,
                         rootName: rootName
                     )
                     folderMatches.append(ScannedUploadFile(
-                        url: standardized,
-                        fileSize: Int64(childVals.fileSize ?? 0),
-                        isVideo: isVideoFile(standardized),
+                        url: canonicalChild,
+                        fileSize: fileSize,
+                        isVideo: kind.isVideo,
                         relativeFolder: relDir
                     ))
                 }
@@ -104,11 +205,23 @@ public enum UploadScanner {
                 }
                 results.append(contentsOf: folderMatches)
             } else {
-                guard isSupportedMediaFile(url), seen.insert(url).inserted else { continue }
+                guard !isDirectory, values.isRegularFile == true else { continue }
+
+                let kind = classify(rawURL)
+                guard kind.supported else { continue }
+
+                let fileSize = Int64(values.fileSize ?? 0)
+                let sizeLimit = kind.isVideo ? maxVideoBytes : maxPhotoBytes
+                guard fileSize > 0, fileSize <= sizeLimit else { continue }
+
+                let canonical = rawURL.resolvingSymlinksInPath().standardizedFileURL
+                let resID = values.fileResourceIdentifier as? NSObject
+                guard recordUnique(canonicalPath: canonical.path, resourceID: resID) else { continue }
+
                 results.append(ScannedUploadFile(
-                    url: url,
-                    fileSize: Int64(values?.fileSize ?? 0),
-                    isVideo: isVideoFile(url),
+                    url: canonical,
+                    fileSize: fileSize,
+                    isVideo: kind.isVideo,
                     relativeFolder: nil
                 ))
             }

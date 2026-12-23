@@ -12,11 +12,18 @@ public struct FlickrClient: Sendable {
 
     let session: URLSession
 
+    private static let retryableURLErrorCodes: Set<URLError.Code> = [
+        .timedOut,
+        .networkConnectionLost,
+        .cannotConnectToHost,
+        .dnsLookupFailed,
+    ]
+
     public init(
         app: FlickrAppCredentials,
         token: FlickrAccessToken? = nil,
         permission: FlickrPermission = .read,
-        session: URLSession = .shared
+        session: URLSession = HardenedSession.api
     ) {
         self.app = app
         self.token = token
@@ -78,32 +85,49 @@ public struct FlickrClient: Sendable {
                     token: token.token,
                     tokenSecret: token.secret
                 )
-                request = Self.buildRequest(url: Self.restEndpoint, httpMethod: upperMethod, params: signed)
+                request = try Self.buildRequest(url: Self.restEndpoint, httpMethod: upperMethod, params: signed)
             } else {
                 var unsigned = params
                 unsigned["api_key"] = app.key
-                request = Self.buildRequest(url: Self.restEndpoint, httpMethod: upperMethod, params: unsigned)
+                request = try Self.buildRequest(url: Self.restEndpoint, httpMethod: upperMethod, params: unsigned)
             }
 
-            let (data, response) = try await session.data(for: request)
+            let data: Data
+            let response: URLResponse
+            do {
+                (data, response) = try await HardenedSession.boundedData(
+                    for: request,
+                    session: session,
+                    maxBytes: 16 * 1024 * 1024
+                )
+            } catch let urlError as URLError
+                where Self.retryableURLErrorCodes.contains(urlError.code) && attempt + 1 < maxAttempts {
+                lastError = urlError
+                try await Task.sleep(for: RetryPolicy.backoffDelay(attempt: attempt))
+                continue
+            }
+
             guard let http = response as? HTTPURLResponse else {
                 throw FlickrError.malformedResponse("no HTTP response")
             }
 
             let isRetryable = http.statusCode == 429 || (500...504).contains(http.statusCode)
             if isRetryable, attempt + 1 < maxAttempts {
-                lastError = FlickrError.http(status: http.statusCode, body: String(decoding: data, as: UTF8.self))
+                let safeBody = HardenedSession.redactSensitiveText(String(decoding: data, as: UTF8.self))
+                lastError = FlickrError.http(status: http.statusCode, body: safeBody)
                 try await Task.sleep(for: RetryPolicy.delay(for: http, attempt: attempt))
                 continue
             }
 
             guard (200..<300).contains(http.statusCode) else {
-                throw FlickrError.http(status: http.statusCode, body: String(decoding: data, as: UTF8.self))
+                let safeBody = HardenedSession.redactSensitiveText(String(decoding: data, as: UTF8.self))
+                throw FlickrError.http(status: http.statusCode, body: safeBody)
             }
 
             let json = try JSONValue(data: data)
             guard let stat = json["stat"].string else {
-                throw FlickrError.malformedResponse(String(decoding: data.prefix(300), as: UTF8.self))
+                let safeExcerpt = HardenedSession.redactSensitiveText(String(decoding: data.prefix(300), as: UTF8.self))
+                throw FlickrError.malformedResponse(safeExcerpt)
             }
             guard stat == "ok" else {
                 throw FlickrError.api(
@@ -117,17 +141,35 @@ public struct FlickrClient: Sendable {
         throw lastError ?? FlickrError.malformedResponse("request failed")
     }
 
-    static func buildRequest(url: String, httpMethod: String, params: [String: String]) -> URLRequest {
-        let encoded = OAuth1.query(from: params)
-        if httpMethod.uppercased() == "GET" {
-            var request = URLRequest(url: URL(string: "\(url)?\(encoded)")!)
+    /// Builds a `URLRequest` sending `oauth_*` parameters in the RFC 5849 §3.5.1
+    /// `Authorization` header and non-OAuth parameters in the GET query or POST form body.
+    static func buildRequest(url: String, httpMethod: String, params: [String: String]) throws -> URLRequest {
+        let oauthParams = params.filter { $0.key.hasPrefix("oauth_") }
+        let payloadParams = params.filter { !$0.key.hasPrefix("oauth_") }
+        let upperMethod = httpMethod.uppercased()
+        let encodedPayload = OAuth1.query(from: payloadParams)
+
+        var request: URLRequest
+        if upperMethod == "GET" {
+            let target = encodedPayload.isEmpty ? url : "\(url)?\(encodedPayload)"
+            guard let requestURL = URL(string: target) else {
+                throw FlickrError.malformedResponse("invalid request URL")
+            }
+            request = URLRequest(url: requestURL)
             request.httpMethod = "GET"
-            return request
+        } else {
+            guard let requestURL = URL(string: url) else {
+                throw FlickrError.malformedResponse("invalid request URL")
+            }
+            request = URLRequest(url: requestURL)
+            request.httpMethod = upperMethod
+            request.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
+            request.httpBody = Data(encodedPayload.utf8)
         }
-        var request = URLRequest(url: URL(string: url)!)
-        request.httpMethod = httpMethod.uppercased()
-        request.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
-        request.httpBody = Data(encoded.utf8)
+
+        if !oauthParams.isEmpty {
+            request.setValue(OAuth1.authorizationHeader(params: oauthParams), forHTTPHeaderField: "Authorization")
+        }
         return request
     }
 

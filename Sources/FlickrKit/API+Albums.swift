@@ -9,6 +9,7 @@ public extension FlickrClient {
         var totalPages = 1
 
         repeat {
+            try Task.checkCancellation()
             let json = try await call("flickr.photosets.getList", [
                 "user_id": token.userID,
                 "primary_photo_extras": "url_q",
@@ -16,8 +17,10 @@ public extension FlickrClient {
                 "page": String(page),
             ])
             let container = json["photosets"]
-            all.append(contentsOf: container["photoset"].array.map(Album.init))
-            totalPages = container["pages"].int ?? 1
+            let pageAlbums = container["photoset"].array.map(Album.init)
+            all.append(contentsOf: pageAlbums)
+            totalPages = min(max(container["pages"].int ?? 1, 1), 200)
+            if pageAlbums.isEmpty { break }
             page += 1
         } while page <= totalPages
 

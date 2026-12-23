@@ -115,6 +115,36 @@ public struct PhotoFilter: Equatable, Hashable, Codable, Sendable {
         }
     }
 
+    private static let allContentTypes: Set<ContentType> = Set(ContentType.allCases)
+
+    private static let gmtCalendar: Calendar = {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = .gmt
+        return calendar
+    }()
+
+    fileprivate static let localGregorianCalendar: Calendar = {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = .autoupdatingCurrent
+        return calendar
+    }()
+
+    private static let posixLocale = Locale(identifier: "en_US_POSIX")
+
+    private static let gmtMySQLFormatStyle = Date.VerbatimFormatStyle(
+        format: "\(year: .padded(4))-\(month: .twoDigits)-\(day: .twoDigits) \(hour: .twoDigits(clock: .twentyFourHour, hourCycle: .zeroBased)):\(minute: .twoDigits):\(second: .twoDigits)",
+        locale: posixLocale,
+        timeZone: .gmt,
+        calendar: gmtCalendar
+    )
+
+    private static let localMySQLFormatStyle = Date.VerbatimFormatStyle(
+        format: "\(year: .padded(4))-\(month: .twoDigits)-\(day: .twoDigits) \(hour: .twoDigits(clock: .twentyFourHour, hourCycle: .zeroBased)):\(minute: .twoDigits):\(second: .twoDigits)",
+        locale: posixLocale,
+        timeZone: .autoupdatingCurrent,
+        calendar: localGregorianCalendar
+    )
+
     public var sort: Sort?
     public var text: String = ""
     public var tags: [String] = []
@@ -126,7 +156,7 @@ public struct PhotoFilter: Equatable, Hashable, Codable, Sendable {
     public var media: Media = .all
     public var geo: Geo = .any
     public var privacy: Privacy = .any
-    public var contentTypes: Set<ContentType> = Set(ContentType.allCases)
+    public var contentTypes: Set<ContentType> = Self.allContentTypes
 
     public init() {}
 
@@ -145,7 +175,7 @@ public struct PhotoFilter: Equatable, Hashable, Codable, Sendable {
         if media != .all { count += 1 }
         if geo != .any { count += 1 }
         if privacy != .any { count += 1 }
-        if contentTypes != Set(ContentType.allCases) { count += 1 }
+        if contentTypes != Self.allContentTypes { count += 1 }
         return count
     }
 
@@ -200,8 +230,7 @@ public struct PhotoFilter: Equatable, Hashable, Codable, Sendable {
         if overlay.geo != .any { result.geo = overlay.geo }
         if overlay.privacy != .any { result.privacy = overlay.privacy }
 
-        let allTypes = Set(ContentType.allCases)
-        if overlay.contentTypes != allTypes {
+        if overlay.contentTypes != Self.allContentTypes {
             let intersection = result.contentTypes.intersection(overlay.contentTypes)
             result.contentTypes = intersection.isEmpty ? overlay.contentTypes : intersection
         }
@@ -226,7 +255,7 @@ public struct PhotoFilter: Equatable, Hashable, Codable, Sendable {
         if media != .all { params["media"] = media.rawValue }
         if let hasGeo = geo.parameter { params["has_geo"] = hasGeo }
         if let level = privacy.parameter { params["privacy_filter"] = level }
-        if contentTypes != Set(ContentType.allCases) {
+        if contentTypes != Self.allContentTypes {
             params["content_types"] = contentTypes
                 .map(\.rawValue)
                 .sorted()
@@ -261,8 +290,14 @@ public struct PhotoFilter: Equatable, Hashable, Codable, Sendable {
         return params
     }
 
-    /// Thread-safe MySQL datetime formatter (`yyyy-MM-dd HH:mm:ss`) in the current timezone.
+    /// Thread-safe MySQL datetime formatter (`yyyy-MM-dd HH:mm:ss`) in the given timezone.
     static func formatMySQLDate(_ date: Date, timeZone: TimeZone = .current) -> String {
+        if timeZone == .gmt {
+            return gmtMySQLFormatStyle.format(date)
+        }
+        if timeZone == .current {
+            return localMySQLFormatStyle.format(date)
+        }
         var calendar = Calendar(identifier: .gregorian)
         calendar.timeZone = timeZone
         let c = calendar.dateComponents([.year, .month, .day, .hour, .minute, .second], from: date)
@@ -273,16 +308,20 @@ public struct PhotoFilter: Equatable, Hashable, Codable, Sendable {
         )
     }
 
-    /// Thread-safe parser for `yyyy-MM-dd HH:mm:ss` in the current timezone (used by tests).
+    /// Thread-safe parser for `yyyy-MM-dd HH:mm:ss` in the given timezone (used by tests).
     static func parseMySQLDate(_ string: String, timeZone: TimeZone = .current) -> Date? {
         guard let gmtDate = Photo.parseDateTaken(string) else { return nil }
-        var gmtCalendar = Calendar(identifier: .gregorian)
-        gmtCalendar.timeZone = .gmt
+        if timeZone == .gmt {
+            return gmtDate
+        }
         var comps = gmtCalendar.dateComponents([.year, .month, .day, .hour, .minute, .second], from: gmtDate)
         comps.timeZone = timeZone
-        var localCalendar = Calendar(identifier: .gregorian)
-        localCalendar.timeZone = timeZone
-        return localCalendar.date(from: comps)
+        if timeZone == .current {
+            return localGregorianCalendar.date(from: comps)
+        }
+        var customCalendar = Calendar(identifier: .gregorian)
+        customCalendar.timeZone = timeZone
+        return customCalendar.date(from: comps)
     }
 
     // MARK: - Capability reporting
@@ -302,7 +341,7 @@ public struct PhotoFilter: Equatable, Hashable, Codable, Sendable {
         if !text.trimmingCharacters(in: .whitespaces).isEmpty { ignored.append("text search") }
         if !tags.isEmpty { ignored.append("tags") }
         if geo != .any { ignored.append("location") }
-        if contentTypes != Set(ContentType.allCases) { ignored.append("content type") }
+        if contentTypes != Self.allContentTypes { ignored.append("content type") }
 
         if method == .photoset {
             if takenFrom != nil || takenTo != nil { ignored.append("capture date range") }
@@ -320,9 +359,7 @@ public struct PhotoFilter: Equatable, Hashable, Codable, Sendable {
 extension Date {
     /// Date pickers give midnight; an inclusive "to" bound needs the whole day.
     var endOfDay: Date {
-        var calendar = Calendar(identifier: .gregorian)
-        calendar.timeZone = .current
-        return calendar.date(bySettingHour: 23, minute: 59, second: 59, of: self) ?? self
+        PhotoFilter.localGregorianCalendar.date(bySettingHour: 23, minute: 59, second: 59, of: self) ?? self
     }
 }
 

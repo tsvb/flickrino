@@ -103,21 +103,35 @@ public extension FlickrClient {
         return Self.selectBestVideoURL(from: entries)
     }
 
+    /// Verifies the effective permission scope Flickr actually granted to the stored OAuth token.
+    func checkTokenPermission() async throws -> FlickrPermission? {
+        _ = try requireToken()
+        let json = try await call("flickr.auth.oauth.checkToken")
+        let raw = (json["oauth"]["perms"].content ?? json["auth"]["perms"].content)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        return raw.flatMap(FlickrPermission.init(rawValue:))
+    }
+
     static func selectBestVideoURL(from entries: [PhotoSizeInfo]) -> URL? {
-        let videoEntries = entries.filter {
-            $0.media.lowercased() == "video" && !$0.source.isEmpty
-                && !$0.source.lowercased().hasSuffix(".swf")
+        let videoEntries = entries.compactMap { entry -> (entry: PhotoSizeInfo, url: URL)? in
+            guard entry.media.lowercased() == "video",
+                  !entry.source.isEmpty,
+                  !entry.source.lowercased().hasSuffix(".swf"),
+                  let url = URL(string: entry.source),
+                  URLValidator.isValidFlickrVideoURL(url) else {
+                return nil
+            }
+            return (entry, url)
         }
         let preferredLabels = ["1080p", "720p", "HD MP4", "Site MP4", "Mobile MP4", "Video Original"]
         for label in preferredLabels {
-            if let match = videoEntries.first(where: { $0.label.caseInsensitiveCompare(label) == .orderedSame }),
-               let url = URL(string: match.source) {
-                return url
+            if let match = videoEntries.first(where: { $0.entry.label.caseInsensitiveCompare(label) == .orderedSame }) {
+                return match.url
             }
         }
-        if let largest = videoEntries.max(by: { ($0.width * $0.height) < ($1.width * $1.height) }),
-           let url = URL(string: largest.source) {
-            return url
+        if let largest = videoEntries.max(by: { ($0.entry.width * $0.entry.height) < ($1.entry.width * $1.entry.height) }) {
+            return largest.url
         }
         return nil
     }
@@ -196,11 +210,15 @@ public extension FlickrClient {
         accuracy: Int = 16
     ) async throws {
         try require(.write)
+        guard NumericGuards.isValidCoordinate(latitude: latitude, longitude: longitude) else {
+            throw FlickrError.malformedResponse("Invalid GPS coordinates")
+        }
         let clampedAccuracy = min(max(accuracy, 1), 16)
+        let posix = Locale(identifier: "en_US_POSIX")
         try await call("flickr.photos.geo.setLocation", [
             "photo_id": photoID,
-            "lat": String(format: "%.6f", latitude),
-            "lon": String(format: "%.6f", longitude),
+            "lat": String(format: "%.6f", locale: posix, latitude),
+            "lon": String(format: "%.6f", locale: posix, longitude),
             "accuracy": String(clampedAccuracy),
         ], httpMethod: "POST")
     }

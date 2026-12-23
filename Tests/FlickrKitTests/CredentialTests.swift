@@ -1,4 +1,5 @@
 import Foundation
+import Security
 import Testing
 @testable import FlickrKit
 
@@ -85,5 +86,35 @@ struct CredentialTests {
         // `with` lets the UI preview an unsaved edit without mutating the record.
         #expect(CredentialStore.anthropicKey(from: stored.with(anthropicKey: "sk-ant-typed")) == "sk-ant-typed")
         #expect(stored.anthropicKey == "sk-ant-explicit")
+    }
+
+    @Test("empty or whitespace-only environment variables yield nil rather than empty string")
+    func emptyEnvReturnsNil() {
+        let empty = StoredCredentials()
+
+        #expect(CredentialStore.anthropicKey(from: empty, environment: [:]) == nil)
+        #expect(CredentialStore.anthropicKey(from: empty, environment: ["ANTHROPIC_API_KEY": ""]) == nil)
+        #expect(CredentialStore.anthropicKey(from: empty, environment: ["ANTHROPIC_API_KEY": "   \n\t "]) == nil)
+        #expect(CredentialStore.anthropicKey(from: empty, environment: ["ANTHROPIC_API_KEY": "  sk-ant-env  "]) == "sk-ant-env")
+
+        #expect(CredentialStore.geminiKey(from: empty, environment: [:]) == nil)
+        #expect(CredentialStore.geminiKey(from: empty, environment: ["GEMINI_API_KEY": ""]) == nil)
+        #expect(CredentialStore.geminiKey(from: empty, environment: ["GEMINI_API_KEY": "  ", "GOOGLE_API_KEY": "\n"]) == nil)
+        #expect(CredentialStore.geminiKey(from: empty, environment: ["GEMINI_API_KEY": "   ", "GOOGLE_API_KEY": " AIzaFallback "]) == "AIzaFallback")
+        #expect(CredentialStore.geminiKey(from: empty, environment: ["GEMINI_API_KEY": "AIzaPrimary", "GOOGLE_API_KEY": "AIzaFallback"]) == "AIzaPrimary")
+    }
+
+    @Test("KeychainReadResult and CredentialLoadResult distinguish missing items from errors")
+    func keychainAndLoadResultTypes() {
+        let found: KeychainReadResult = .found("secret")
+        let missing: KeychainReadResult = .notFound
+        let denied: KeychainReadResult = .error(errSecAuthFailed)
+        #expect(found != missing)
+        #expect(denied == .error(errSecAuthFailed))
+
+        let okResult = CredentialLoadResult(credentials: StoredCredentials(), loadError: nil)
+        let errResult = CredentialLoadResult(credentials: StoredCredentials(), loadError: errSecUserCanceled)
+        #expect(okResult.loadError == nil)
+        #expect(errResult.loadError == errSecUserCanceled)
     }
 }

@@ -67,15 +67,48 @@ public enum FlickrTags {
     }
 }
 
-/// Computes retry delay from `Retry-After` header or exponential backoff.
+/// Computes retry delay from `Retry-After` header (delta-seconds or HTTP-date)
+/// or jittered exponential backoff.
 enum RetryPolicy {
     static func delay(for response: HTTPURLResponse, attempt: Int, baseSeconds: Double = 0.75) -> Duration {
         if let header = response.value(forHTTPHeaderField: "Retry-After"),
-           let seconds = Double(header.trimmingCharacters(in: .whitespaces)),
+           let seconds = parseRetryAfter(header),
            seconds > 0 {
             return .seconds(min(seconds, 30))
         }
-        let backoff = baseSeconds * pow(2.0, Double(attempt))
-        return .seconds(min(backoff, 30))
+        return backoffDelay(attempt: attempt, baseSeconds: baseSeconds)
+    }
+
+    static func backoffDelay(attempt: Int, baseSeconds: Double = 0.75) -> Duration {
+        let clampedAttempt = max(0, min(attempt, 10))
+        let backoff = baseSeconds * pow(2.0, Double(clampedAttempt))
+        let jitter = Double.random(in: 0.75...1.25)
+        return .seconds(min(backoff * jitter, 30))
+    }
+
+    /// Parses RFC 9110 §10.2.3 `Retry-After` values (delta-seconds or HTTP-date).
+    static func parseRetryAfter(_ raw: String, now: Date = Date()) -> TimeInterval? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        if let seconds = Double(trimmed), seconds.isFinite {
+            return seconds > 0 ? seconds : nil
+        }
+
+        let formats = [
+            "EEE, dd MMM yyyy HH:mm:ss zzz",
+            "EEEE, dd-MMM-yy HH:mm:ss zzz",
+            "EEE MMM d HH:mm:ss yyyy",
+        ]
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = TimeZone(secondsFromGMT: 0)
+        for format in formats {
+            formatter.dateFormat = format
+            if let date = formatter.date(from: trimmed) {
+                let delta = date.timeIntervalSince(now)
+                return delta > 0 ? delta : nil
+            }
+        }
+        return nil
     }
 }

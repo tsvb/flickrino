@@ -246,4 +246,118 @@ struct GeoAndGPXTests {
         #expect(try await index.placeInfo(for: "p1") == nil)
         #expect(try await index.stats().geotaggedCount == 1)
     }
+
+    @Test("GPXParser blocks XXE/DTD entity declarations, rejects symlinks, and bounds element buffers")
+    func gpxSecurityHardening() throws {
+        let xxeExternal = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <!DOCTYPE gpx [
+          <!ENTITY xxe SYSTEM "file:///etc/passwd">
+        ]>
+        <gpx version="1.1"><trk><name>&xxe;</name><trkseg>
+          <trkpt lat="35.0" lon="135.0"><time>2024-06-15T01:00:00Z</time></trkpt>
+        </trkseg></trk></gpx>
+        """
+        #expect(throws: GPXError.invalidXML) {
+            _ = try GPXParser.parse(data: Data(xxeExternal.utf8))
+        }
+
+        let billionLaughs = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <!DOCTYPE gpx [
+          <!ENTITY lol "lol">
+          <!ENTITY lol2 "&lol;&lol;&lol;&lol;&lol;">
+        ]>
+        <gpx version="1.1"><trk><name>&lol2;</name><trkseg>
+          <trkpt lat="35.0" lon="135.0"><time>2024-06-15T01:00:00Z</time></trkpt>
+        </trkseg></trk></gpx>
+        """
+        #expect(throws: GPXError.invalidXML) {
+            _ = try GPXParser.parse(data: Data(billionLaughs.utf8))
+        }
+
+        // Regular file succeeds; symlink to the same file is rejected
+        let fm = FileManager.default
+        let tempDir = fm.temporaryDirectory.appendingPathComponent("flickrino-gpx-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tempDir) }
+
+        let hugeName = String(repeating: "A", count: 10_000)
+        let validGPX = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <gpx version="1.1">
+          <trk>
+            <name>\(hugeName)</name>
+            <trkseg>
+              <trkpt lat="NaN" lon="135.0"><time>2024-06-15T01:00:00Z</time></trkpt>
+              <trkpt lat="95.0" lon="135.0"><time>2024-06-15T01:01:00Z</time></trkpt>
+              <trkpt lat="35.0" lon="135.0"><ele>12.5</ele><time>2024-06-15T01:02:00+02:00</time></trkpt>
+            </trkseg>
+          </trk>
+        </gpx>
+        """
+        let realFile = tempDir.appendingPathComponent("track.gpx")
+        try Data(validGPX.utf8).write(to: realFile)
+
+        let parsed = try GPXParser.parse(url: realFile)
+        #expect(parsed.points.count == 1)
+        #expect((parsed.name?.utf8.count ?? 0) <= 4_096)
+
+        let symlink = tempDir.appendingPathComponent("link.gpx")
+        try fm.createSymbolicLink(at: symlink, withDestinationURL: realFile)
+        #expect(throws: GPXError.unsupportedFile) {
+            _ = try GPXParser.parse(url: symlink)
+        }
+    }
+
+    @Test("GPXParser.parseISO8601 matches RFC 3339 offsets/fractional seconds and suggestCameraUTCOffset handles UTC+14")
+    func rfc3339ParserAndOffsetEdgeCases() throws {
+        let fracFmt = ISO8601DateFormatter()
+        fracFmt.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        let stdFmt = ISO8601DateFormatter()
+        stdFmt.formatOptions = [.withInternetDateTime]
+
+        let samples = [
+            "2024-06-15T01:00:00Z",
+            "2024-06-15T01:20:00.500Z",
+            "2024-06-15T10:00:00+09:00",
+            "2024-06-15T01:00:00-04:30",
+            "2024-02-29T23:59:59.250Z",
+            "  2024-06-15t01:00:00z  ",
+        ]
+        for sample in samples {
+            let fast = try #require(GPXParser.parseISO8601(sample), "Failed to parse \(sample)")
+            let canonical = sample.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+            let ref = try #require(fracFmt.date(from: canonical) ?? stdFmt.date(from: canonical))
+            #expect(abs(fast.timeIntervalSince1970 - ref.timeIntervalSince1970) < 0.0001)
+        }
+
+        // Invalid calendar dates & malformed RFC 3339 strings return nil
+        #expect(GPXParser.parseISO8601("2023-02-29T12:00:00Z") == nil)
+        #expect(GPXParser.parseISO8601("2024-13-01T00:00:00Z") == nil)
+        #expect(GPXParser.parseISO8601("2024-06-15T24:00:00Z") == nil)
+        #expect(GPXParser.parseISO8601("2024-06-15T01:00:00.Z") == nil)
+        #expect(GPXParser.parseISO8601("2024-06-15T01:00:00") == nil)
+        #expect(GPXParser.parseISO8601("not-a-date") == nil)
+
+        // UTC+14 offset detection alongside many out-of-window photos
+        let t0 = try #require(GPXParser.parseISO8601("2024-06-15T01:00:00Z"))
+        let t1 = try #require(GPXParser.parseISO8601("2024-06-15T01:30:00Z"))
+        let track = GPXTrack(name: "Kiribati", points: [
+            GPXTrackPoint(latitude: 1.87, longitude: -157.36, timestamp: t0),
+            GPXTrackPoint(latitude: 1.88, longitude: -157.35, timestamp: t1),
+        ])
+        var photos: [Photo] = (0..<500).map { i in
+            Photo(id: "old-\(i)", dateTaken: Photo.parseDateTaken("2020-01-01 12:00:00"))
+        }
+        // Camera set to UTC+14: 01:15 UTC == 15:15 local
+        photos.append(Photo(id: "k1", dateTaken: Photo.parseDateTaken("2024-06-15 15:10:00")))
+        photos.append(Photo(id: "k2", dateTaken: Photo.parseDateTaken("2024-06-15 15:20:00")))
+        let suggested = GPXMatcher.suggestCameraUTCOffset(
+            for: photos,
+            track: track,
+            preferredOffsetSeconds: 0
+        )
+        #expect(suggested == TimeInterval(14 * 3600))
+    }
 }

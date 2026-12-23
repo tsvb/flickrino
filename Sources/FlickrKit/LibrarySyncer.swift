@@ -1,4 +1,5 @@
 import Foundation
+import Synchronization
 
 public extension FlickrClient {
     /// Fetches photos created or modified since `minDate` (`flickr.photos.recentlyUpdated`).
@@ -26,6 +27,7 @@ public extension FlickrClient {
         var totalPages = 1
 
         repeat {
+            try Task.checkCancellation()
             let json = try await call("flickr.photosets.getPhotos", [
                 "photoset_id": albumID,
                 "per_page": "500",
@@ -33,8 +35,9 @@ public extension FlickrClient {
             ])
             let container = json["photoset"]
             let pageIDs = container["photo"].array.compactMap { $0["id"].string }
+            if pageIDs.isEmpty { break }
             ids.append(contentsOf: pageIDs)
-            totalPages = container["pages"].int ?? 1
+            totalPages = min(container["pages"].int ?? 1, LibrarySyncer.maxRemotePages)
             page += 1
         } while page <= totalPages
 
@@ -87,10 +90,14 @@ public struct SyncProgress: Sendable {
 /// Synchronizes a Flickr account into the local SQLite FTS5 `LibraryIndex`.
 ///
 /// - **First run / Rebuild:** Fetches all photos at `per_page=500` (3 pages concurrently),
-///   syncs album memberships without heavy extras, and ingests cached EXIF.
-/// - **Subsequent runs:** Uses `flickr.photos.recentlyUpdated` (usually 1 API call) and only
-///   re-syncs albums whose item counts changed.
+///   streams each page straight into SQLite without pinning pages in RAM, syncs album memberships,
+///   and ingests cached EXIF.
+/// - **Subsequent runs:** Uses `flickr.photos.recentlyUpdated` (usually 1 API call), only
+///   re-syncs albums whose item counts changed, and only ingests unchecked EXIF records.
 public enum LibrarySyncer {
+    /// Hard safety ceiling on remote pagination counts to guard against malformed or adversarial responses.
+    public static let maxRemotePages = 10_000
+
     public static func sync(
         client: FlickrClient,
         index: LibraryIndex,
@@ -102,14 +109,16 @@ public enum LibrarySyncer {
         let token = try client.requireToken()
         var stats = try await index.stats()
 
-        // If the user switched Flickr accounts, wipe the old index cleanly first.
+        // If the user switched Flickr accounts, wipe both the SQLite index and EXIF cache cleanly first.
         if let existingUser = stats.userID, existingUser != token.userID {
             try await index.clear()
+            await exifCache?.clear()
             stats = try await index.stats()
         }
 
         let needsFull = forceFull || stats.lastFullSync == nil
         let syncStartedAt = Date()
+        let didChange: Bool
 
         if needsFull {
             try await fullSync(
@@ -121,10 +130,11 @@ public enum LibrarySyncer {
                 onPageIndexed: onPageIndexed,
                 onProgress: onProgress
             )
+            didChange = true
         } else {
             let since = (stats.lastIncrementalSync ?? stats.lastFullSync ?? Date.distantPast)
                 .addingTimeInterval(-60) // 60s overlap buffer against clock skew
-            try await incrementalSync(
+            didChange = try await incrementalSync(
                 client: client,
                 userID: token.userID,
                 since: since,
@@ -135,7 +145,8 @@ public enum LibrarySyncer {
             )
         }
 
-        let finalStats = try await index.stats()
+        var finalStats = try await index.stats()
+        finalStats.lastSyncHadChanges = didChange
         onProgress(SyncProgress(phase: .completed(finalStats)))
         return finalStats
     }
@@ -165,24 +176,37 @@ public enum LibrarySyncer {
         onProgress(SyncProgress(phase: .fetchingPhotos(loaded: loadedCount, total: totalExpected)))
         if let onPageIndexed { await onPageIndexed() }
 
-        if firstPage.pages > 1 {
-            let remainingPages = Array(2...firstPage.pages)
-            let outcomes = await runConcurrent(remainingPages, maxConcurrent: 3) { page -> Result<PhotoPage, Error> in
+        let cappedPages = min(firstPage.pages, maxRemotePages)
+        if cappedPages > 1, !firstPage.photos.isEmpty {
+            let remainingPages = Array(2...cappedPages)
+            let firstEmptyPage = Mutex<Int?>(nil)
+            let outcomes = await runConcurrent(remainingPages, maxConcurrent: 3) { page -> Result<[String], Error> in
+                if let emptyAt = firstEmptyPage.withLock({ $0 }), page >= emptyAt {
+                    return .success([])
+                }
                 do {
-                    return .success(try await client.myPhotos(page: page, perPage: 500))
+                    try Task.checkCancellation()
+                    let pageResult = try await client.myPhotos(page: page, perPage: 500)
+                    if pageResult.photos.isEmpty {
+                        firstEmptyPage.withLock { current in
+                            if current == nil || page < current! { current = page }
+                        }
+                        return .success([])
+                    }
+                    try await index.upsertPhotos(pageResult.photos)
+                    return .success(pageResult.photos.map(\.id))
                 } catch {
                     return .failure(error)
                 }
             } onResult: { outcome, _, _ in
-                if case let .success(pageResult) = outcome {
-                    try? await index.upsertPhotos(pageResult.photos)
-                    for p in pageResult.photos { seenIDs.insert(p.id) }
-                    loadedCount += pageResult.photos.count
+                if case let .success(ids) = outcome, !ids.isEmpty {
+                    for id in ids { seenIDs.insert(id) }
+                    loadedCount += ids.count
                     onProgress(SyncProgress(phase: .fetchingPhotos(loaded: loadedCount, total: totalExpected)))
                 }
             }
 
-            // Propagate the first error if any page failed (so we don't mistakenly prune valid photos).
+            // Propagate the first error if any fetch or SQLite upsert failed so we never prune valid photos.
             for outcome in outcomes {
                 if case let .failure(error) = outcome {
                     throw error
@@ -203,10 +227,13 @@ public enum LibrarySyncer {
         }
 
         if let exifCache {
-            let cachedExif = await exifCache.allEntries()
-            if !cachedExif.isEmpty {
-                onProgress(SyncProgress(phase: .indexingExif))
-                try await index.updateExif(cachedExif)
+            let uncheckedIDs = try await index.uncheckedExifPhotoIDs()
+            if !uncheckedIDs.isEmpty {
+                let cachedExif = await exifCache.allEntries(for: uncheckedIDs)
+                if !cachedExif.isEmpty {
+                    onProgress(SyncProgress(phase: .indexingExif))
+                    try await index.updateExif(cachedExif)
+                }
             }
         }
 
@@ -214,6 +241,7 @@ public enum LibrarySyncer {
         try await index.setMetaValue(userID, for: "user_id")
         try await index.setMetaValue(ts, for: "last_full_sync")
         try await index.setMetaValue(ts, for: "last_incremental_sync")
+        try? await index.optimize()
     }
 
     private static func incrementalSync(
@@ -224,7 +252,7 @@ public enum LibrarySyncer {
         exifCache: ExifCache?,
         syncStartedAt: Date,
         onProgress: @Sendable @escaping (SyncProgress) -> Void
-    ) async throws {
+    ) async throws -> Bool {
         onProgress(SyncProgress(phase: .checking))
 
         async let albumsTask = client.albums()
@@ -232,23 +260,54 @@ public enum LibrarySyncer {
         let (albums, firstUpdates) = try await (albumsTask, firstUpdatesTask)
 
         var updatedCount = firstUpdates.photos.count
+        let totalExpected = max(firstUpdates.total, updatedCount)
         if !firstUpdates.photos.isEmpty {
             try await index.upsertPhotos(firstUpdates.photos)
-            onProgress(SyncProgress(phase: .fetchingPhotos(loaded: updatedCount, total: firstUpdates.total)))
+            onProgress(SyncProgress(phase: .fetchingPhotos(loaded: updatedCount, total: totalExpected)))
         }
 
-        if firstUpdates.pages > 1 {
-            for page in 2...firstUpdates.pages {
-                try Task.checkCancellation()
-                let next = try await client.recentlyUpdatedPhotos(minDate: since, page: page, perPage: 500)
-                try await index.upsertPhotos(next.photos)
-                updatedCount += next.photos.count
-                onProgress(SyncProgress(phase: .fetchingPhotos(loaded: updatedCount, total: next.total)))
+        let cappedPages = min(firstUpdates.pages, maxRemotePages)
+        if cappedPages > 1, !firstUpdates.photos.isEmpty {
+            let remainingPages = Array(2...cappedPages)
+            let firstEmptyPage = Mutex<Int?>(nil)
+            let outcomes = await runConcurrent(remainingPages, maxConcurrent: 3) { page -> Result<Int, Error> in
+                if let emptyAt = firstEmptyPage.withLock({ $0 }), page >= emptyAt {
+                    return .success(0)
+                }
+                do {
+                    try Task.checkCancellation()
+                    let next = try await client.recentlyUpdatedPhotos(minDate: since, page: page, perPage: 500)
+                    if next.photos.isEmpty {
+                        firstEmptyPage.withLock { current in
+                            if current == nil || page < current! { current = page }
+                        }
+                        return .success(0)
+                    }
+                    try await index.upsertPhotos(next.photos)
+                    return .success(next.photos.count)
+                } catch {
+                    return .failure(error)
+                }
+            } onResult: { outcome, _, _ in
+                if case let .success(count) = outcome, count > 0 {
+                    updatedCount += count
+                    onProgress(SyncProgress(phase: .fetchingPhotos(loaded: updatedCount, total: max(totalExpected, updatedCount))))
+                }
+            }
+
+            for outcome in outcomes {
+                if case let .failure(error) = outcome {
+                    throw error
+                }
             }
         }
 
+        let previousAlbums = try await index.loadAlbums()
+        let albumsChanged = previousAlbums != albums
         let existingCounts = try await index.indexedAlbumCounts()
-        try await index.replaceAlbums(albums)
+        if albumsChanged {
+            try await index.replaceAlbums(albums)
+        }
 
         // Only re-fetch memberships for albums that are new or whose item count changed.
         let changedAlbums = albums.filter { album in
@@ -263,19 +322,23 @@ public enum LibrarySyncer {
             )
         }
 
+        var exifUpdated = false
         if let exifCache {
-            let stats = try await index.stats()
-            let cachedCount = await exifCache.count
-            if cachedCount > stats.exifIndexedCount {
-                onProgress(SyncProgress(phase: .indexingExif))
-                let entries = await exifCache.allEntries()
-                try await index.updateExif(entries)
+            let uncheckedIDs = try await index.uncheckedExifPhotoIDs()
+            if !uncheckedIDs.isEmpty {
+                let toIngest = await exifCache.allEntries(for: uncheckedIDs)
+                if !toIngest.isEmpty {
+                    onProgress(SyncProgress(phase: .indexingExif))
+                    try await index.updateExif(toIngest)
+                    exifUpdated = true
+                }
             }
         }
 
         let ts = String(syncStartedAt.timeIntervalSince1970)
         try await index.setMetaValue(userID, for: "user_id")
         try await index.setMetaValue(ts, for: "last_incremental_sync")
+        return updatedCount > 0 || !changedAlbums.isEmpty || albumsChanged || exifUpdated
     }
 
     private static func syncAlbumMemberships(
@@ -286,14 +349,23 @@ public enum LibrarySyncer {
     ) async throws {
         let total = albums.count
         onProgress(SyncProgress(phase: .syncingAlbums(done: 0, total: total)))
-        _ = await runConcurrent(albums, maxConcurrent: 4) { album -> (String, [String]?) in
-            let ids = try? await client.albumPhotoIDs(inAlbum: album.id)
-            return (album.id, ids)
-        } onResult: { outcome, done, _ in
-            if let ids = outcome.1 {
-                try? await index.replaceAlbumMembership(albumID: outcome.0, photoIDs: ids)
+        let outcomes = await runConcurrent(albums, maxConcurrent: 4) { album -> Result<Void, Error> in
+            do {
+                try Task.checkCancellation()
+                let ids = try await client.albumPhotoIDs(inAlbum: album.id)
+                try await index.replaceAlbumMembership(albumID: album.id, photoIDs: ids)
+                return .success(())
+            } catch {
+                return .failure(error)
             }
+        } onResult: { _, done, _ in
             onProgress(SyncProgress(phase: .syncingAlbums(done: done, total: total)))
+        }
+
+        for outcome in outcomes {
+            if case let .failure(error) = outcome {
+                throw error
+            }
         }
     }
 }

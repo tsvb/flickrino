@@ -2,6 +2,7 @@ import Accelerate
 import CoreGraphics
 import Foundation
 import ImageIO
+import Synchronization
 import Vision
 
 /// Classification of a detected duplicate or burst cluster.
@@ -85,7 +86,7 @@ public struct DuplicateGroup: Identifiable, Equatable, Sendable {
 
     /// Human-readable similarity percentage derived from normalized L2 distance (`0...sqrt(2)`).
     public var similarityPercent: Int? {
-        guard let d = minVisualDistance else { return nil }
+        guard let d = minVisualDistance, d.isFinite else { return nil }
         // For L2-normalized vectors, cosine similarity = 1 - d^2 / 2.
         let cosSim = max(0, min(1, 1.0 - (d * d) / 2.0))
         return Int((cosSim * 100.0).rounded())
@@ -142,11 +143,38 @@ public enum VisualFeatureExtractor {
         }
     }
 
-    /// Extracts an L2-normalized feature vector from raw encoded image bytes (JPEG/PNG/HEIC/etc.).
+    private static let maxAllowedPixels: Int64 = 100_000_000
+    private static let maxAllowedDimension: Int = 20_000
+    private static let featureThumbnailMaxPixelSize: Int = 512
+
+    /// Extracts an L2-normalized feature vector from raw encoded image bytes (JPEG/PNG/HEIC/etc.),
+    /// rejecting decompression bombs and downsampling directly to 512px via ImageIO thumbnail decoding.
     public static func extract(from imageData: Data) throws -> Embedding {
-        guard let source = CGImageSourceCreateWithData(imageData as CFData, nil),
-              let cgImage = CGImageSourceCreateImageAtIndex(source, 0, nil)
-        else {
+        let sourceOptions: [CFString: Any] = [
+            kCGImageSourceShouldCache: false,
+        ]
+        guard let source = CGImageSourceCreateWithData(imageData as CFData, sourceOptions as CFDictionary) else {
+            throw VisionError.imageUnreadable
+        }
+        if let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+           let width = (props[kCGImagePropertyPixelWidth] as? NSNumber)?.intValue,
+           let height = (props[kCGImagePropertyPixelHeight] as? NSNumber)?.intValue {
+            guard width > 0,
+                  height > 0,
+                  width <= maxAllowedDimension,
+                  height <= maxAllowedDimension,
+                  Int64(width) * Int64(height) <= maxAllowedPixels
+            else {
+                throw VisionError.imageUnreadable
+            }
+        }
+        let thumbOptions: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: featureThumbnailMaxPixelSize,
+            kCGImageSourceShouldCacheImmediately: false,
+        ]
+        guard let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, thumbOptions as CFDictionary) else {
             throw VisionError.imageUnreadable
         }
         return try extract(from: cgImage)
@@ -212,15 +240,17 @@ public enum VisualFeatureExtractor {
 
     /// L2-normalizes a vector using Accelerate so Euclidean and cosine distances are scale-invariant.
     public static func normalizeL2(_ vector: [Float]) -> [Float] {
-        guard !vector.isEmpty else { return [] }
+        guard !vector.isEmpty, vector.allSatisfy(\.isFinite) else { return [] }
         var sumSq: Float = 0
         vDSP_svesq(vector, 1, &sumSq, vDSP_Length(vector.count))
+        guard sumSq.isFinite else { return [] }
         let norm = sqrt(sumSq)
+        guard norm.isFinite else { return [] }
         guard norm > 1e-8 else { return vector }
         var inv = 1.0 / norm
         var out = [Float](repeating: 0, count: vector.count)
         vDSP_vsmul(vector, 1, &inv, &out, 1, vDSP_Length(vector.count))
-        return out
+        return out.allSatisfy(\.isFinite) ? out : []
     }
 
     /// Fast SIMD Euclidean distance between two equal-length embeddings via Accelerate.
@@ -229,6 +259,8 @@ public enum VisualFeatureExtractor {
         guard n > 0, n == b.count else { return .greatestFiniteMagnitude }
         var distSq: Float = 0
         vDSP_distancesq(a, 1, b, 1, &distSq, vDSP_Length(n))
+        guard distSq.isFinite else { return .greatestFiniteMagnitude }
+        if distSq < -1e-5 { return .greatestFiniteMagnitude }
         return sqrt(max(0, distSq))
     }
 
@@ -239,14 +271,16 @@ public enum VisualFeatureExtractor {
         }
     }
 
-    /// Decodes a SQLite BLOB back into a `[Float]` embedding.
+    /// Decodes a SQLite BLOB back into a `[Float]` embedding, rejecting malformed or non-finite payloads.
     public static func decodeVector(_ data: Data) -> [Float] {
-        let count = data.count / MemoryLayout<Float>.size
-        guard count > 0 else { return [] }
+        let stride = MemoryLayout<Float>.size
+        guard data.count > 0, data.count % stride == 0 else { return [] }
+        let count = data.count / stride
         var out = [Float](repeating: 0, count: count)
         _ = out.withUnsafeMutableBytes { dst in
-            data.copyBytes(to: dst, count: count * MemoryLayout<Float>.size)
+            data.copyBytes(to: dst, count: count * stride)
         }
+        guard out.allSatisfy(\.isFinite) else { return [] }
         return out
     }
 }
@@ -325,11 +359,51 @@ public enum DuplicateFinder {
             }
         }
 
+        let maxTakenSecondBucket = 100
+        let maxDenseTitleSubBucket = 25
+
         for (_, indices) in byTakenSecond where indices.count >= 2 {
+            if indices.count > maxTakenSecondBucket {
+                // Dense timestamp bucket (e.g. bulk-imported/stripped clock): sub-bucket by normalized title
+                // to catch true duplicates without O(K^2) fan-out.
+                var subByTitle: [String: [Int]] = [:]
+                for idx in indices {
+                    let t = normalizedTitles[idx]
+                    if !t.isEmpty {
+                        subByTitle[t, default: []].append(idx)
+                    }
+                }
+                for (_, subIndices) in subByTitle where subIndices.count >= 2 && subIndices.count <= maxDenseTitleSubBucket {
+                    for aIdx in 0..<subIndices.count {
+                        for bIdx in (aIdx + 1)..<subIndices.count {
+                            let i = subIndices[aIdx]
+                            let j = subIndices[bIdx]
+                            if find(i) == find(j) { continue }
+                            let p1 = photos[i]
+                            let p2 = photos[j]
+                            let sameDims = hasMatchingDimensions(p1, p2)
+                            let embDist = embeddingDistance(p1.id, p2.id, in: embeddings)
+                            if let d = embDist, d > 0.72 { continue }
+                            union(i, j)
+                            pairEdges.append((i, j, PairEvidence(
+                                isExactMetadata: true,
+                                distance: embDist,
+                                reason: sameDims
+                                    ? "Identical capture time, title & resolution"
+                                    : "Identical capture time & title"
+                            )))
+                        }
+                    }
+                }
+                continue
+            }
+
+            let skipMerged = indices.count > 24
             for aIdx in 0..<indices.count {
                 for bIdx in (aIdx + 1)..<indices.count {
                     let i = indices[aIdx]
                     let j = indices[bIdx]
+                    if skipMerged && find(i) == find(j) { continue }
                     let p1 = photos[i]
                     let p2 = photos[j]
 
@@ -385,16 +459,18 @@ public enum DuplicateFinder {
         }
 
         // 2. Burst pass (tight chronological window, visually verified when embeddings are present)
-        if options.includeBursts && options.burstWindowSeconds > 0 {
+        if options.includeBursts && options.burstWindowSeconds.isFinite && options.burstWindowSeconds > 0 {
             let datedIndices = (0..<count)
                 .filter { photos[$0].dateTaken != nil }
                 .sorted { photos[$0].dateTaken! < photos[$1].dateTaken! }
 
+            let maxBurstFanOut = 32
             for idx in 0..<datedIndices.count {
                 let i = datedIndices[idx]
                 let t1 = photos[i].dateTaken!
                 var nextIdx = idx + 1
-                while nextIdx < datedIndices.count {
+                let maxNext = min(datedIndices.count, idx + 1 + maxBurstFanOut)
+                while nextIdx < maxNext {
                     let j = datedIndices[nextIdx]
                     let t2 = photos[j].dateTaken!
                     let dt = t2.timeIntervalSince(t1)
@@ -433,28 +509,47 @@ public enum DuplicateFinder {
         }
 
         // 3. Visual similarity pass across all embedded photos (catches re-uploads with different names/dates/resolutions)
-        let embeddedIndices = (0..<count).filter { embeddings[photos[$0].id] != nil }
-        if embeddedIndices.count >= 2 {
-            let vecs = embeddedIndices.map { embeddings[photos[$0].id]! }
-            let dupThreshold = options.sensitivity.visualDuplicateMaxDistance
+        var embeddedByDim: [Int: [Int]] = [:]
+        for idx in 0..<count {
+            if let vec = embeddings[photos[idx].id], !vec.isEmpty, vec.allSatisfy(\.isFinite) {
+                embeddedByDim[vec.count, default: []].append(idx)
+            }
+        }
+        let dupThreshold = options.sensitivity.visualDuplicateMaxDistance
 
-            for a in 0..<embeddedIndices.count {
-                let i = embeddedIndices[a]
-                let va = vecs[a]
-                for b in (a + 1)..<embeddedIndices.count {
-                    let vb = vecs[b]
-                    guard va.count == vb.count else { continue }
-                    let dist = VisualFeatureExtractor.distance(va, vb)
-                    if dist <= dupThreshold {
-                        let j = embeddedIndices[b]
-                        union(i, j)
-                        pairEdges.append((i, j, PairEvidence(
-                            isVisualDuplicate: true,
-                            distance: dist,
-                            reason: "Visually identical (\(Int(((1.0 - (dist * dist) / 2.0) * 100).rounded()))% match)"
-                        )))
+        for (dim, groupIndices) in embeddedByDim.sorted(by: { $0.key < $1.key }) where groupIndices.count >= 2 {
+            let visualHits: [(Int, Int, Float)]
+            if groupIndices.count < 64 {
+                var hits: [(Int, Int, Float)] = []
+                let vecs = groupIndices.map { embeddings[photos[$0].id]! }
+                for a in 0..<groupIndices.count {
+                    let va = vecs[a]
+                    for b in (a + 1)..<groupIndices.count {
+                        let dist = VisualFeatureExtractor.distance(va, vecs[b])
+                        if dist <= dupThreshold {
+                            hits.append((groupIndices[a], groupIndices[b], dist))
+                        }
                     }
                 }
+                visualHits = hits
+            } else {
+                visualHits = findVisualPairsBLAS(
+                    photoIndices: groupIndices,
+                    dim: dim,
+                    photos: photos,
+                    embeddings: embeddings,
+                    dupThreshold: dupThreshold
+                )
+            }
+
+            for (i, j, dist) in visualHits {
+                union(i, j)
+                let pct = Int((max(0, min(1, 1.0 - (dist * dist) / 2.0)) * 100).rounded())
+                pairEdges.append((i, j, PairEvidence(
+                    isVisualDuplicate: true,
+                    distance: dist,
+                    reason: "Visually identical (\(pct)% match)"
+                )))
             }
         }
 
@@ -527,53 +622,274 @@ public enum DuplicateFinder {
         return groups
     }
 
+    /// Tiled parallel `cblas_sgemm` visual similarity search over a contiguous `N × D` row-major matrix.
+    private static func findVisualPairsBLAS(
+        photoIndices: [Int],
+        dim: Int,
+        photos: [Photo],
+        embeddings: [String: [Float]],
+        dupThreshold: Float
+    ) -> [(Int, Int, Float)] {
+        let n = photoIndices.count
+        var matrix = [Float](repeating: 0, count: n * dim)
+        var normsSq = [Float](repeating: 0, count: n)
+        var allUnit = true
+
+        matrix.withUnsafeMutableBufferPointer { dst in
+            let base = dst.baseAddress!
+            for row in 0..<n {
+                let vec = embeddings[photos[photoIndices[row]].id]!
+                var sumSq: Float = 0
+                vDSP_svesq(vec, 1, &sumSq, vDSP_Length(dim))
+                normsSq[row] = sumSq
+                if abs(sumSq - 1.0) > 1e-3 {
+                    allUnit = false
+                }
+                vec.withUnsafeBufferPointer { src in
+                    base.advanced(by: row * dim).update(from: src.baseAddress!, count: dim)
+                }
+            }
+        }
+
+        let tileSize = 512
+        let numTiles = (n + tileSize - 1) / tileSize
+        var tiles: [(ti: Int, tj: Int)] = []
+        tiles.reserveCapacity((numTiles * (numTiles + 1)) / 2)
+        for ti in 0..<numTiles {
+            for tj in ti..<numTiles {
+                tiles.append((ti, tj))
+            }
+        }
+
+        let dupThresholdSq = dupThreshold * dupThreshold
+        let dotScreen = 1.0 - dupThresholdSq / 2.0 - 1e-4
+        let distSqScreen = dupThresholdSq + 2e-4
+        let sharedMatrix = matrix
+        let sharedNormsSq = normsSq
+        let sharedAllUnit = allUnit
+        let sharedTiles = tiles
+        let collected = Mutex<[(Int, Int, Float)]>([])
+
+        DispatchQueue.concurrentPerform(iterations: sharedTiles.count) { tileIdx in
+            let (ti, tj) = sharedTiles[tileIdx]
+            let rowStart = ti * tileSize
+            let rowEnd = min(rowStart + tileSize, n)
+            let rowsA = rowEnd - rowStart
+            let colStart = tj * tileSize
+            let colEnd = min(colStart + tileSize, n)
+            let rowsB = colEnd - colStart
+
+            var cBuf = [Float](repeating: 0, count: rowsA * rowsB)
+            var localHits: [(Int, Int, Float)] = []
+
+            sharedMatrix.withUnsafeBufferPointer { matPtr in
+                let aPtr = matPtr.baseAddress!.advanced(by: rowStart * dim)
+                let bPtr = matPtr.baseAddress!.advanced(by: colStart * dim)
+
+                cBuf.withUnsafeMutableBufferPointer { cPtr in
+                    cblas_sgemm(
+                        CblasRowMajor,
+                        CblasNoTrans,
+                        CblasTrans,
+                        Int32(rowsA),
+                        Int32(rowsB),
+                        Int32(dim),
+                        1.0,
+                        aPtr,
+                        Int32(dim),
+                        bPtr,
+                        Int32(dim),
+                        0.0,
+                        cPtr.baseAddress!,
+                        Int32(rowsB)
+                    )
+                }
+
+                for r in 0..<rowsA {
+                    let globalA = rowStart + r
+                    let cStart = (ti == tj) ? (r + 1) : 0
+                    let rowOffset = r * rowsB
+                    let normA = sharedNormsSq[globalA]
+                    for c in cStart..<rowsB {
+                        let dot = cBuf[rowOffset + c]
+                        guard dot.isFinite else { continue }
+                        let globalB = colStart + c
+                        let passesScreen: Bool
+                        if sharedAllUnit {
+                            passesScreen = dot >= dotScreen
+                        } else {
+                            passesScreen = (normA + sharedNormsSq[globalB] - 2.0 * dot) <= distSqScreen
+                        }
+                        if passesScreen {
+                            var distSq: Float = 0
+                            vDSP_distancesq(
+                                aPtr.advanced(by: r * dim), 1,
+                                bPtr.advanced(by: c * dim), 1,
+                                &distSq,
+                                vDSP_Length(dim)
+                            )
+                            guard distSq.isFinite, distSq >= -1e-5 else { continue }
+                            let dist = sqrt(max(0, distSq))
+                            if dist <= dupThreshold {
+                                localHits.append((photoIndices[globalA], photoIndices[globalB], dist))
+                            }
+                        }
+                    }
+                }
+            }
+
+            if !localHits.isEmpty {
+                collected.withLock { $0.append(contentsOf: localHits) }
+            }
+        }
+
+        var hits = collected.withLock { $0 }
+        hits.sort { lhs, rhs in
+            if lhs.0 != rhs.0 { return lhs.0 < rhs.0 }
+            return lhs.1 < rhs.1
+        }
+        return hits
+    }
+
     /// Scores candidates in a duplicate group so the highest-quality, most-curated copy comes first.
     public static func rankKeepers(_ photos: [Photo], albumCounts: [String: Int] = [:]) -> [Photo] {
-        photos.sorted { lhs, rhs in
-            let lScore = keeperScore(for: lhs, albumCount: albumCounts[lhs.id] ?? 0)
-            let rScore = keeperScore(for: rhs, albumCount: albumCounts[rhs.id] ?? 0)
-            if lScore != rScore { return lScore > rScore }
-            let lUp = lhs.dateUploaded ?? .distantFuture
-            let rUp = rhs.dateUploaded ?? .distantFuture
-            if lUp != rUp { return lUp < rUp }
-            return lhs.id < rhs.id
+        let scored = photos.map { photo in
+            (photo: photo, score: keeperScore(for: photo, albumCount: albumCounts[photo.id] ?? 0))
         }
+        return scored.sorted { lhs, rhs in
+            if lhs.score != rhs.score { return lhs.score > rhs.score }
+            let lUp = lhs.photo.dateUploaded ?? .distantFuture
+            let rUp = rhs.photo.dateUploaded ?? .distantFuture
+            if lUp != rUp { return lUp < rUp }
+            return lhs.photo.id < rhs.photo.id
+        }.map(\.photo)
     }
 
     public static func keeperScore(for photo: Photo, albumCount: Int) -> Double {
-        let megapixels = Double((photo.originalWidth ?? 0) * (photo.originalHeight ?? 0)) / 1_000_000.0
+        let width = max(0, photo.originalWidth ?? 0)
+        let height = max(0, photo.originalHeight ?? 0)
+        let megapixels = (Double(width) * Double(height)) / 1_000_000.0
         var score = megapixels * 20.0
         score += Double(albumCount) * 45.0
         score += Double(photo.faves) * 12.0
         score += Double(photo.comments) * 8.0
         score += min(50.0, Double(photo.views) * 0.25)
         score += Double(photo.tags.count) * 3.0
-        if !photo.description.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { score += 12.0 }
-        if !photo.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { score += 4.0 }
+        if !photo.description.allSatisfy(\.isWhitespace) { score += 12.0 }
+        if !photo.title.allSatisfy(\.isWhitespace) { score += 4.0 }
         if photo.hasLocation { score += 8.0 }
         return score
     }
 
-    /// Normalizes a photo title or filename stem for duplicate comparison, ignoring common
-    /// extensions and copy suffixes like `" (1)"` or `"_copy"`.
-    public static func normalizeTitle(_ raw: String) -> String {
-        var s = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard !s.isEmpty, s != "untitled" else { return "" }
+    private static let knownTitleExtensions = [
+        ".jpg", ".jpeg", ".png", ".heic", ".heif", ".gif", ".tif", ".tiff", ".webp", ".mov", ".mp4", ".m4v",
+    ]
 
-        let knownExtensions = [".jpg", ".jpeg", ".png", ".heic", ".heif", ".gif", ".tif", ".tiff", ".webp", ".mov", ".mp4", ".m4v"]
-        for ext in knownExtensions where s.hasSuffix(ext) {
-            s = String(s.dropLast(ext.count))
+    /// Normalizes a photo title or filename stem for duplicate comparison, ignoring common
+    /// extensions and copy suffixes like `" (1)"` or `"_copy"` in linear time without regex backtracking.
+    public static func normalizeTitle(_ raw: String) -> String {
+        let lower = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !lower.isEmpty, lower != "untitled" else { return "" }
+
+        var sub: Substring = lower[...]
+        for ext in knownTitleExtensions where sub.hasSuffix(ext) {
+            sub = sub.dropLast(ext.count)
             break
         }
 
-        // Strip trailing copy indicators like " (1)", " - copy", "_copy"
-        if let regex = try? NSRegularExpression(pattern: #"(\s*\(\d+\)|\s*[-_ ]copy(\s*\d+)?)$"#, options: .caseInsensitive) {
-            let range = NSRange(s.startIndex..., in: s)
-            s = regex.stringByReplacingMatches(in: s, range: range, withTemplate: "")
+        // Linear-time trailing-suffix strip equivalent to `(\s*\(\d+\)|\s*[-_ ]copy(\s*\d+)?)$`.
+        sub = stripTrailingCopySuffix(sub)
+
+        while let first = sub.first, first.isWhitespace {
+            sub = sub.dropFirst()
+        }
+        while let last = sub.last, last.isWhitespace {
+            sub = sub.dropLast()
+        }
+        return sub.count >= 3 ? String(sub) : ""
+    }
+
+    private static func stripTrailingCopySuffix(_ sub: Substring) -> Substring {
+        guard !sub.isEmpty else { return sub }
+        let start = sub.startIndex
+
+        // Pattern 1: `\s*\(\d+\)$`
+        if sub.last == ")" {
+            var idx = sub.index(before: sub.endIndex)
+            var digitCount = 0
+            while idx > start {
+                let prev = sub.index(before: idx)
+                let ch = sub[prev]
+                if ch.isASCII && ch.isNumber {
+                    digitCount += 1
+                    idx = prev
+                } else {
+                    break
+                }
+            }
+            if digitCount > 0 && idx > start {
+                let parenIdx = sub.index(before: idx)
+                if sub[parenIdx] == "(" {
+                    var wsIdx = parenIdx
+                    while wsIdx > start {
+                        let prev = sub.index(before: wsIdx)
+                        if sub[prev].isWhitespace {
+                            wsIdx = prev
+                        } else {
+                            break
+                        }
+                    }
+                    return sub[start..<wsIdx]
+                }
+            }
         }
 
-        s = s.trimmingCharacters(in: .whitespacesAndNewlines)
-        return s.count >= 3 ? s : ""
+        // Pattern 2: `\s*[-_ ]copy(\s*\d+)?$`
+        var idx = sub.endIndex
+        var trailingDigits = 0
+        while idx > start {
+            let prev = sub.index(before: idx)
+            let ch = sub[prev]
+            if ch.isASCII && ch.isNumber {
+                trailingDigits += 1
+                idx = prev
+            } else {
+                break
+            }
+        }
+        if trailingDigits > 0 {
+            while idx > start {
+                let prev = sub.index(before: idx)
+                if sub[prev].isWhitespace {
+                    idx = prev
+                } else {
+                    break
+                }
+            }
+        }
+
+        let beforeCopy = sub[start..<idx]
+        if beforeCopy.hasSuffix("copy") {
+            let copyStart = sub.index(idx, offsetBy: -4)
+            if copyStart > start {
+                let sepIdx = sub.index(before: copyStart)
+                let sep = sub[sepIdx]
+                if sep == "-" || sep == "_" || sep == " " {
+                    var wsIdx = sepIdx
+                    while wsIdx > start {
+                        let prev = sub.index(before: wsIdx)
+                        if sub[prev].isWhitespace {
+                            wsIdx = prev
+                        } else {
+                            break
+                        }
+                    }
+                    return sub[start..<wsIdx]
+                }
+            }
+        }
+
+        return sub
     }
 
     private static func hasMatchingDimensions(_ a: Photo, _ b: Photo) -> Bool {
@@ -585,8 +901,15 @@ public enum DuplicateFinder {
     }
 
     private static func embeddingDistance(_ id1: String, _ id2: String, in embeddings: [String: [Float]]) -> Float? {
-        guard let v1 = embeddings[id1], let v2 = embeddings[id2], v1.count == v2.count else { return nil }
-        return VisualFeatureExtractor.distance(v1, v2)
+        guard let v1 = embeddings[id1],
+              let v2 = embeddings[id2],
+              !v1.isEmpty,
+              v1.count == v2.count,
+              v1.allSatisfy(\.isFinite),
+              v2.allSatisfy(\.isFinite)
+        else { return nil }
+        let d = VisualFeatureExtractor.distance(v1, v2)
+        return d.isFinite ? d : nil
     }
 
     private static func kindPriority(_ kind: DuplicateKind) -> Int {
@@ -604,7 +927,8 @@ public enum UploadDuplicateChecker {
     /// Reads lightweight EXIF date taken + pixel dimensions from a local media URL.
     public static func fingerprint(for url: URL) -> LocalUploadFingerprint {
         let stem = url.deletingPathExtension().lastPathComponent
-        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+        guard SecureFileIO.isRegularNonSymlinkFile(url),
+              let source = CGImageSourceCreateWithURL(url as CFURL, nil),
               let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any]
         else {
             return LocalUploadFingerprint(url: url, titleStem: stem)

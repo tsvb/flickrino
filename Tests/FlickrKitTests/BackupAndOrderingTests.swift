@@ -245,4 +245,114 @@ struct BackupAndOrderingTests {
         #expect(all["alb1"] == ["p3", "p1"])
         #expect(all["alb2"] == ["p2"])
     }
+
+    @Test("Downloader and BackupExporter block SSRF URLs, sanitize filenames, and refuse symlink/traversal escapes")
+    func downloaderAndBackupSecurityGuards() async throws {
+        let fm = FileManager.default
+        let tempRoot = fm.temporaryDirectory
+            .appendingPathComponent("flickrino-sec-backup-\(UUID().uuidString)", isDirectory: true)
+        let outsideTarget = fm.temporaryDirectory
+            .appendingPathComponent("flickrino-outside-\(UUID().uuidString).txt")
+        try fm.createDirectory(at: tempRoot, withIntermediateDirectories: true)
+        try Data("precious".utf8).write(to: outsideTarget)
+        defer {
+            try? fm.removeItem(at: tempRoot)
+            try? fm.removeItem(at: outsideTarget)
+        }
+
+        let networkHits = Mutex(0)
+        let session = BackupMockURLProtocol.makeSession { request in
+            networkHits.withLock { $0 += 1 }
+            let url = request.url!
+            if url.absoluteString.contains("flickr.photos.getSizes") {
+                // Return an untrusted host from getSizes to verify SSRF blocking
+                let body = #"{"stat":"ok","sizes":{"size":[{"label":"Original","source":"https://evil.example/ssrf.jpg","width":100,"height":100}]}}"#
+                let resp = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!
+                return (resp, Data(body.utf8))
+            }
+            let resp = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!
+            return (resp, Data([0xFF, 0xD8, 0xFF, 0xE0]))
+        }
+
+        let client = FlickrClient(
+            app: FlickrAppCredentials(key: "k", secret: "s"),
+            token: FlickrAccessToken(token: "t", secret: "ts", userID: "u1", username: "tim", fullName: "Tim"),
+            permission: .read,
+            session: session
+        )
+
+        // 1. Untrusted URL in `urls` AND untrusted `getSizes` fallback must both be rejected by Downloader & BackupExporter
+        let ssrfPhoto = Photo(
+            id: "999",
+            title: "Evil",
+            urls: ["o": "https://evil.example/steal.jpg"]
+        )
+        let downloader = Downloader(client: client)
+        let dlResults = await downloader.download(photos: [ssrfPhoto], size: .original, into: tempRoot) { _, _, _ in }
+        #expect(dlResults.count == 1)
+        #expect(dlResults[0].succeeded == false)
+
+        // 2. Downloader sanitizes malicious photo ID/title and never follows an existing destination symlink
+        let symlinkDest = tempRoot.appendingPathComponent("Safe_escape.jpg")
+        try fm.createSymbolicLink(at: symlinkDest, withDestinationURL: outsideTarget)
+
+        let traversalPhoto = Photo(
+            id: "../../escape",
+            title: "Safe",
+            urls: ["o": "https://live.staticflickr.com/1/101_o.jpg"]
+        )
+        let safeDl = await downloader.download(photos: [traversalPhoto], size: .original, into: tempRoot) { _, _, _ in }
+        #expect(safeDl[0].succeeded == true)
+        if let savedURL = safeDl[0].fileURL {
+            #expect(SecureFileIO.isContained(savedURL, inside: tempRoot))
+            #expect(savedURL.lastPathComponent == "Safe_escape-2.jpg")
+        }
+        // Outside file pointed to by symlink must remain completely untouched
+        #expect(try String(contentsOf: outsideTarget, encoding: .utf8) == "precious")
+
+        // 3. BackupExporter rejects path traversal folder names & symlink destinations
+        let exporter = BackupExporter(client: client)
+        let validPhoto = Photo(
+            id: "500",
+            title: "Bridge",
+            urls: ["o": "https://live.staticflickr.com/1/500_o.jpg"]
+        )
+        let traversalPlan = [BackupPlanItem(photo: validPhoto, folders: ["../../escape"], albumNames: ["Escape"])]
+        let traversalSummary = await exporter.export(
+            plan: traversalPlan,
+            into: tempRoot,
+            options: BackupOptions(size: .original, skipExisting: true, writeJSONSidecars: false, writeManifest: false)
+        ) { _ in }
+        #expect(traversalSummary.downloaded == 0)
+        #expect(traversalSummary.failures.count == 1)
+
+        // Pre-plant a symlink at BackupExporter's exact destination path: must refuse to overwrite!
+        let albumDir = tempRoot.appendingPathComponent("AlbumA", isDirectory: true)
+        try fm.createDirectory(at: albumDir, withIntermediateDirectories: true)
+        let poisonedDest = albumDir.appendingPathComponent("Bridge_500.jpg")
+        try fm.createSymbolicLink(at: poisonedDest, withDestinationURL: outsideTarget)
+
+        // existingPhotoFile must ignore symlinks
+        #expect(BackupExporter.existingPhotoFile(photoID: "500", in: albumDir) == nil)
+
+        let symlinkPlan = [BackupPlanItem(photo: validPhoto, folders: ["AlbumA"], albumNames: ["AlbumA"])]
+        let symlinkSummary = await exporter.export(
+            plan: symlinkPlan,
+            into: tempRoot,
+            options: BackupOptions(size: .original, skipExisting: true, writeJSONSidecars: false, writeManifest: false)
+        ) { _ in }
+        #expect(symlinkSummary.downloaded == 0)
+        #expect(symlinkSummary.skipped == 0)
+        #expect(symlinkSummary.failures.count == 1)
+        #expect(try String(contentsOf: outsideTarget, encoding: .utf8) == "precious")
+
+        // 4. canonicalFilename sanitizes hostile IDs & extensions
+        let cleanName = BackupExporter.canonicalFilename(
+            for: Photo(id: "../../123?x=1", title: "../My:Photo"),
+            extension: "jpg/../../sh"
+        )
+        #expect(!cleanName.contains("/"))
+        #expect(!cleanName.contains(".."))
+        #expect(!cleanName.contains("?"))
+    }
 }

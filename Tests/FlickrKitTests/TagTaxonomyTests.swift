@@ -122,4 +122,55 @@ struct TagTaxonomyTests {
         let unicodeHits = try await index.photos(withAnyTag: ["café"])
         #expect(unicodeHits.map(\.id) == ["cafe"])
     }
+
+    @Test("Banded damerauLevenshtein, SymSpell distance-1 index, and long-tag distance-2 clustering match exact OSA semantics")
+    func bandedEditDistanceAndLongTagVariants() throws {
+        // Direct OSA Damerau-Levenshtein checks across maxDistance = 0, 1, 2
+        #expect(TagTaxonomy.damerauLevenshtein(Array("portrait"), Array("portrait"), maxDistance: 1) == 0)
+        #expect(TagTaxonomy.damerauLevenshtein(Array("portrait"), Array("portait"), maxDistance: 1) == 1)
+        #expect(TagTaxonomy.damerauLevenshtein(Array("mountain"), Array("mountian"), maxDistance: 1) == 1)
+        #expect(TagTaxonomy.damerauLevenshtein(Array("sunset"), Array("sunsat"), maxDistance: 1) == 1)
+        #expect(TagTaxonomy.damerauLevenshtein(Array("sunset"), Array("sunxxx"), maxDistance: 1) == 2) // exceeds maxDistance=1
+
+        #expect(TagTaxonomy.damerauLevenshtein(Array("photography"), Array("photogarpy"), maxDistance: 2) == 2)
+        #expect(TagTaxonomy.damerauLevenshtein(Array("architecture"), Array("architecure"), maxDistance: 2) == 1)
+        #expect(TagTaxonomy.damerauLevenshtein(Array("architecture"), Array("arhciteture"), maxDistance: 2) == 2)
+        #expect(TagTaxonomy.damerauLevenshtein(Array("architecture"), Array("xxxxxxxxxxxx"), maxDistance: 2) == 3)
+        #expect(TagTaxonomy.damerauLevenshtein(Array("abcdefghi"), Array("bacdefghi"), maxDistance: 2) == 1)
+
+        // Long tags (>= 9 chars, maxDist=2), (8, 9) boundary, and leading-char transposition
+        let counts = [
+            TagCount(tag: "photography", count: 80),
+            TagCount(tag: "photogarpy", count: 3),   // distance 2 (len >= 9)
+            TagCount(tag: "landscape", count: 40),   // len 9
+            TagCount(tag: "landscap", count: 2),     // len 8 -> (8,9) boundary distance 1
+            TagCount(tag: "abxxxxxxx", count: 15),   // len 9 leading transposition
+            TagCount(tag: "baxxxxxxx", count: 4),
+            TagCount(tag: "day2023trip", count: 10), // differs only by digits -> NOT grouped
+            TagCount(tag: "day2024trip", count: 12),
+        ]
+
+        let groups = TagTaxonomy.findVariantGroups(in: counts)
+        let byCanonical = Dictionary(uniqueKeysWithValues: groups.map { ($0.suggestedCanonical, $0) })
+
+        let photoGrp = try #require(byCanonical["photography"])
+        #expect(photoGrp.kind == .typo)
+        #expect(Set(photoGrp.tags.map(\.tag)) == ["photography", "photogarpy"])
+
+        let landGrp = try #require(byCanonical["landscape"])
+        #expect(landGrp.kind == .typo)
+        #expect(Set(landGrp.tags.map(\.tag)) == ["landscape", "landscap"])
+
+        let swapGrp = try #require(byCanonical["abxxxxxxx"])
+        #expect(swapGrp.kind == .typo)
+        #expect(Set(swapGrp.tags.map(\.tag)) == ["abxxxxxxx", "baxxxxxxx"])
+
+        let allGrouped = Set(groups.flatMap { $0.tags.map(\.tag) })
+        #expect(!allGrouped.contains("day2023trip"))
+        #expect(!allGrouped.contains("day2024trip"))
+
+        // Groups sorted descending by variantAssignmentCount
+        let impacts = groups.map(\.variantAssignmentCount)
+        #expect(impacts == impacts.sorted(by: >))
+    }
 }

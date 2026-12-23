@@ -1,5 +1,6 @@
 import CryptoKit
 import Foundation
+import Synchronization
 
 /// Authentication credential for the Google Gemini Developer API.
 public enum GeminiCredential: Sendable {
@@ -25,6 +26,14 @@ public struct GeminiVision: Sendable {
         ("gemma-3-12b-it", "Gemma 3 12B — open-weight on AI Studio (fast free quota)"),
     ]
 
+    /// Models that have rejected `thinkingConfig` with HTTP 400 in this session, cached so
+    /// subsequent photos in a batch skip the wasted upload attempt.
+    private static let unsupportedThinkingModels = Mutex<Set<String>>([])
+
+    static func clearUnsupportedThinkingModelsCache() {
+        unsupportedThinkingModels.withLock { $0.removeAll() }
+    }
+
     public var credential: GeminiCredential
     public var model: String
     public var settings: VisionSettings
@@ -34,7 +43,7 @@ public struct GeminiVision: Sendable {
         credential: GeminiCredential,
         model: String = "gemini-helium",
         settings: VisionSettings = VisionSettings(),
-        session: URLSession = .shared
+        session: URLSession = HardenedSession.vision
     ) {
         self.credential = credential
         self.model = model.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -45,7 +54,7 @@ public struct GeminiVision: Sendable {
     /// Lists Gemini models available to the supplied credential that support `generateContent`.
     public static func listModels(
         credential: GeminiCredential,
-        session: URLSession = .shared
+        session: URLSession = HardenedSession.api
     ) async throws -> [String] {
         guard let url = URL(string: "\(baseURL)/models?pageSize=100") else {
             throw VisionError.malformed("invalid Gemini models URL")
@@ -54,14 +63,18 @@ public struct GeminiVision: Sendable {
         request.timeoutInterval = 15
         applyAuth(credential, to: &request)
 
-        let (data, response) = try await session.data(for: request)
+        let (data, response) = try await HardenedSession.boundedData(
+            for: request,
+            session: session,
+            maxBytes: 4 * 1024 * 1024
+        )
         guard let http = response as? HTTPURLResponse else {
             throw VisionError.malformed("no HTTP response from Gemini")
         }
         guard (200..<300).contains(http.statusCode) else {
             let json = try? JSONValue(data: data)
             let msg = json?["error"]["message"].string ?? String(decoding: data.prefix(300), as: UTF8.self)
-            throw VisionError.api(status: http.statusCode, message: msg)
+            throw VisionError.api(status: http.statusCode, message: HardenedSession.redactSensitiveText(msg))
         }
 
         let json = try JSONValue(data: data)
@@ -81,13 +94,14 @@ public struct GeminiVision: Sendable {
     public static func testModel(
         credential: GeminiCredential,
         model: String,
-        session: URLSession = .shared
+        session: URLSession = HardenedSession.api
     ) async throws -> String {
-        let trimmed = model.trimmingCharacters(in: .whitespacesAndNewlines)
-        let modelName = trimmed.hasPrefix("models/") ? String(trimmed.dropFirst(7)) : trimmed
-        guard !modelName.isEmpty,
-              let url = URL(string: "\(baseURL)/models/\(modelName):generateContent") else {
+        guard !model.isEmpty else {
             throw VisionError.providerUnavailable("Select a Gemini model first.")
+        }
+        guard let modelName = URLValidator.validatedGeminiModelName(model),
+              let url = URL(string: "\(baseURL)/models/\(modelName):generateContent") else {
+            throw VisionError.providerUnavailable("Invalid Gemini model name.")
         }
 
         let payload = GeminiGenerateRequest(
@@ -106,10 +120,14 @@ public struct GeminiVision: Sendable {
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         applyAuth(credential, to: &request)
-        request.httpBody = try JSONEncoder().encode(payload)
+        request.httpBody = try ClaudeVision.encodeJSON(payload)
         request.timeoutInterval = 20
 
-        let (data, response) = try await session.data(for: request)
+        let (data, response) = try await HardenedSession.boundedData(
+            for: request,
+            session: session,
+            maxBytes: 4 * 1024 * 1024
+        )
         guard let http = response as? HTTPURLResponse else {
             throw VisionError.malformed("no HTTP response from Gemini")
         }
@@ -124,33 +142,43 @@ public struct GeminiVision: Sendable {
         mediaType: String = "image/jpeg",
         context: String = ""
     ) async throws -> (VisionAnalysis, Int, Int) {
-        let modelName = model.hasPrefix("models/") ? String(model.dropFirst(7)) : model
-        guard !modelName.isEmpty,
-              let url = URL(string: "\(Self.baseURL)/models/\(modelName):generateContent") else {
+        guard !model.isEmpty else {
             throw VisionError.providerUnavailable("Select a Gemini model in Settings → AI.")
         }
+        guard let modelName = URLValidator.validatedGeminiModelName(model),
+              let url = URL(string: "\(Self.baseURL)/models/\(modelName):generateContent") else {
+            throw VisionError.providerUnavailable("Invalid Gemini model name.")
+        }
 
-        let isGemma = modelName.lowercased().hasPrefix("gemma-")
-        let thinking = isGemma ? nil : Self.thinkingConfig(for: modelName, level: settings.geminiThinkingLevel)
+        let normalizedModel = modelName.lowercased()
+        let isGemma = normalizedModel.hasPrefix("gemma-")
+        let thinkingUnsupported = Self.unsupportedThinkingModels.withLock { $0.contains(normalizedModel) }
+        let thinking = (isGemma || thinkingUnsupported)
+            ? nil
+            : Self.thinkingConfig(for: modelName, level: settings.geminiThinkingLevel)
+        // Encode image base64 once so fallback retries do not double-encode.
+        let base64Image = imageData.base64EncodedString()
+
         do {
             return try await performAnalyze(
                 url: url,
                 modelName: modelName,
                 isGemma: isGemma,
                 thinkingConfig: thinking,
-                imageData: imageData,
+                base64Image: base64Image,
                 mediaType: mediaType,
                 context: context
             )
         } catch let VisionError.api(status, message)
             where status == 400 && thinking != nil && message.lowercased().contains("thinking") {
-            // Automatic fallback for legacy/non-thinking models that reject `thinkingConfig`.
+            // Cache this model as non-thinking so subsequent photos skip the rejected upload.
+            Self.unsupportedThinkingModels.withLock { _ = $0.insert(normalizedModel) }
             return try await performAnalyze(
                 url: url,
                 modelName: modelName,
                 isGemma: isGemma,
                 thinkingConfig: nil,
-                imageData: imageData,
+                base64Image: base64Image,
                 mediaType: mediaType,
                 context: context
             )
@@ -162,7 +190,7 @@ public struct GeminiVision: Sendable {
         modelName: String,
         isGemma: Bool,
         thinkingConfig: GeminiGenerateRequest.GenerationConfig.ThinkingConfig?,
-        imageData: Data,
+        base64Image: String,
         mediaType: String,
         context: String
     ) async throws -> (VisionAnalysis, Int, Int) {
@@ -186,34 +214,39 @@ public struct GeminiVision: Sendable {
                     .init(
                         role: "user",
                         parts: [
-                            .inlineData(mimeType: mediaType, base64: imageData.base64EncodedString()),
+                            .inlineData(mimeType: mediaType, base64: base64Image),
                             .text(combinedPrompt),
                         ]
                     ),
                 ],
                 generationConfig: .init(
                     temperature: 0.2,
-                    maxOutputTokens: nil,
+                    maxOutputTokens: 2048,
                     responseMimeType: nil,
                     responseSchema: nil,
                     thinkingConfig: nil
                 )
             )
         } else {
+            let maxOutputTokens = Self.maxOutputTokens(
+                for: modelName,
+                level: settings.geminiThinkingLevel,
+                thinkingConfig: thinkingConfig
+            )
             payload = GeminiGenerateRequest(
                 systemInstruction: .init(parts: [.text(ClaudeVision.sharedSystemPrompt)]),
                 contents: [
                     .init(
                         role: "user",
                         parts: [
-                            .inlineData(mimeType: mediaType, base64: imageData.base64EncodedString()),
+                            .inlineData(mimeType: mediaType, base64: base64Image),
                             .text(userPrompt),
                         ]
                     ),
                 ],
                 generationConfig: .init(
                     temperature: 0.2,
-                    maxOutputTokens: nil,
+                    maxOutputTokens: maxOutputTokens,
                     responseMimeType: "application/json",
                     responseSchema: .visionAnalysis(for: settings),
                     thinkingConfig: thinkingConfig
@@ -225,13 +258,17 @@ public struct GeminiVision: Sendable {
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         Self.applyAuth(credential, to: &request)
-        request.httpBody = try JSONEncoder().encode(payload)
+        request.httpBody = try ClaudeVision.encodeJSON(payload)
         request.timeoutInterval = 180
 
         let maxAttempts = 3
         for attempt in 0..<maxAttempts {
             try Task.checkCancellation()
-            let (data, response) = try await session.data(for: request)
+            let (data, response) = try await HardenedSession.boundedData(
+                for: request,
+                session: session,
+                maxBytes: 4 * 1024 * 1024
+            )
             guard let http = response as? HTTPURLResponse else {
                 throw VisionError.malformed("no HTTP response from Gemini")
             }
@@ -291,7 +328,7 @@ public struct GeminiVision: Sendable {
 
             let analysis: VisionAnalysis
             do {
-                analysis = try JSONDecoder().decode(VisionAnalysis.self, from: responseData)
+                analysis = try ClaudeVision.decodeJSON(VisionAnalysis.self, from: responseData).sanitized()
             } catch {
                 if candidate["finishReason"].string == "MAX_TOKENS" {
                     throw VisionError.malformed("Gemini response was truncated (MAX_TOKENS).")
@@ -309,15 +346,39 @@ public struct GeminiVision: Sendable {
         throw VisionError.malformed("Gemini request failed after retries")
     }
 
+    private static func isLegacyNonThinkingModel(_ modelName: String) -> Bool {
+        let lower = modelName.lowercased()
+        return lower.hasPrefix("gemma-") || lower.hasPrefix("gemini-1.") || lower.hasPrefix("gemini-2.0")
+    }
+
+    private static func maxOutputTokens(
+        for modelName: String,
+        level: GeminiThinkingLevel,
+        thinkingConfig: GeminiGenerateRequest.GenerationConfig.ThinkingConfig?
+    ) -> Int {
+        if let thinkingConfig {
+            if let budget = thinkingConfig.thinkingBudget {
+                if budget == 0 { return 2048 }
+                return budget >= 4096 ? budget + 2048 : 4096
+            }
+            return 4096
+        }
+        if level == .auto, !isLegacyNonThinkingModel(modelName),
+           !unsupportedThinkingModels.withLock({ $0.contains(modelName.lowercased()) }) {
+            return 4096
+        }
+        return 2048
+    }
+
     private static func thinkingConfig(
         for modelName: String,
         level: GeminiThinkingLevel
     ) -> GeminiGenerateRequest.GenerationConfig.ThinkingConfig? {
         guard level != .auto else { return nil }
-        let lower = modelName.lowercased()
-        if lower.hasPrefix("gemma-") || lower.hasPrefix("gemini-1.") || lower.hasPrefix("gemini-2.0") {
+        if isLegacyNonThinkingModel(modelName) {
             return nil
         }
+        let lower = modelName.lowercased()
         if lower.hasPrefix("gemini-2.5") {
             let isPro = lower.contains("pro")
             let budget: Int
@@ -361,7 +422,9 @@ public struct GeminiVision: Sendable {
 
     private static func parseAPIError(status: Int, data: Data, modelName: String) -> VisionError {
         let json = try? JSONValue(data: data)
-        let rawMessage = json?["error"]["message"].string ?? String(decoding: data.prefix(400), as: UTF8.self)
+        let rawMessage = HardenedSession.redactSensitiveText(
+            json?["error"]["message"].string ?? String(decoding: data.prefix(400), as: UTF8.self)
+        )
 
         if status == 429 {
             let quota = inspectQuotaError(data: data)
@@ -414,12 +477,12 @@ public enum GoogleOAuthService {
             throw VisionError.providerUnavailable("Enter your Google Cloud OAuth Client ID first.")
         }
 
+        let verifier = try randomURLSafeString(byteCount: 32)
+        let challenge = pkceChallenge(for: verifier)
+        let state = try randomURLSafeString(byteCount: 16)
+
         let server = LoopbackServer()
         try await server.start()
-
-        let verifier = randomURLSafeString(byteCount: 32)
-        let challenge = pkceChallenge(for: verifier)
-        let state = randomURLSafeString(byteCount: 16)
         let redirectURI = server.callbackURL
 
         var components = URLComponents(string: authorizeEndpoint)!
@@ -448,20 +511,12 @@ public enum GoogleOAuthService {
         clientID: String,
         clientSecret: String,
         pending: Pending,
-        session: URLSession = .shared
+        session: URLSession = HardenedSession.api
     ) async throws -> GoogleOAuthToken {
         defer { pending.server.stop() }
-        let params = try await pending.server.waitForCallback()
-
-        if let error = params["error"] {
-            throw VisionError.providerUnavailable("Google sign-in declined: \(error)")
-        }
-        guard params["state"] == pending.state else {
-            throw VisionError.providerUnavailable("Google sign-in state mismatch.")
-        }
-        guard let code = params["code"], !code.isEmpty else {
-            throw VisionError.providerUnavailable("Google did not return an authorization code.")
-        }
+        let expectedState = pending.state
+        let params = try await pending.server.waitForCallback(matching: { $0["state"] == expectedState })
+        let code = try validateCallbackParams(params, expectedState: expectedState)
 
         var bodyParams: [String: String] = [
             "client_id": clientID.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -482,12 +537,26 @@ public enum GoogleOAuthService {
         return token
     }
 
+    /// Validates OAuth loopback callback query parameters, checking CSRF `state` BEFORE inspecting `error`.
+    static func validateCallbackParams(_ params: [String: String], expectedState: String) throws -> String {
+        guard !expectedState.isEmpty, params["state"] == expectedState else {
+            throw VisionError.providerUnavailable("Google sign-in state mismatch.")
+        }
+        if let error = params["error"] {
+            throw VisionError.providerUnavailable("Google sign-in declined: \(error)")
+        }
+        guard let code = params["code"], !code.isEmpty else {
+            throw VisionError.providerUnavailable("Google did not return an authorization code.")
+        }
+        return code
+    }
+
     /// Renews an expired Google OAuth access token using its stored refresh token.
     public static func refresh(
         clientID: String,
         clientSecret: String,
         token: GoogleOAuthToken,
-        session: URLSession = .shared
+        session: URLSession = HardenedSession.api
     ) async throws -> GoogleOAuthToken {
         guard !token.refreshToken.isEmpty else {
             throw VisionError.providerUnavailable("Google session expired; sign in again in Settings → AI.")
@@ -516,19 +585,31 @@ public enum GoogleOAuthService {
         request.httpMethod = "POST"
         request.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
         request.httpBody = Data(OAuth1.query(from: params).utf8)
+        request.timeoutInterval = 20
 
-        let (data, response) = try await session.data(for: request)
+        let (data, response) = try await HardenedSession.boundedData(
+            for: request,
+            session: session,
+            maxBytes: 4 * 1024 * 1024
+        )
         guard let http = response as? HTTPURLResponse else {
             throw VisionError.malformed("no HTTP response from Google OAuth")
         }
-        let json = try JSONValue(data: data)
-        guard (200..<300).contains(http.statusCode),
-              let accessToken = json["access_token"].string, !accessToken.isEmpty else {
-            let msg = json["error_description"].string ?? json["error"].string ?? "OAuth token exchange failed"
+        let parsedJSON = try? JSONValue(data: data)
+        guard (200..<300).contains(http.statusCode) else {
+            let rawMsg = parsedJSON?["error_description"].string
+                ?? parsedJSON?["error"].string
+                ?? String(decoding: data.prefix(300), as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+            let msg = rawMsg.isEmpty ? "OAuth token exchange failed" : HardenedSession.redactSensitiveText(rawMsg)
             throw VisionError.api(status: http.statusCode, message: msg)
         }
+        guard let json = parsedJSON,
+              let accessToken = json["access_token"].string, !accessToken.isEmpty else {
+            throw VisionError.malformed("Google OAuth returned an unexpected response without an access token.")
+        }
 
-        let expiresIn = json["expires_in"].double ?? 3600
+        let rawExpires = json["expires_in"].double ?? 3600
+        let expiresIn = (rawExpires.isFinite && rawExpires > 0) ? min(rawExpires, 86400 * 30) : 3600
         let refresh = json["refresh_token"].string ?? existingRefresh
         return GoogleOAuthToken(
             accessToken: accessToken,
@@ -540,7 +621,12 @@ public enum GoogleOAuthService {
     private static func fetchEmail(accessToken: String, session: URLSession) async throws -> String? {
         var request = URLRequest(url: URL(string: userInfoEndpoint)!)
         request.setValue("Bearer \(accessToken)", forHTTPHeaderField: "Authorization")
-        let (data, response) = try await session.data(for: request)
+        request.timeoutInterval = 20
+        let (data, response) = try await HardenedSession.boundedData(
+            for: request,
+            session: session,
+            maxBytes: 4 * 1024 * 1024
+        )
         guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else { return nil }
         return try JSONValue(data: data)["email"].string
     }
@@ -550,9 +636,12 @@ public enum GoogleOAuthService {
         return base64URLEncode(Data(digest))
     }
 
-    private static func randomURLSafeString(byteCount: Int) -> String {
+    static func randomURLSafeString(byteCount: Int) throws -> String {
         var bytes = [UInt8](repeating: 0, count: byteCount)
-        _ = SecRandomCopyBytes(kSecRandomDefault, byteCount, &bytes)
+        let status = SecRandomCopyBytes(kSecRandomDefault, byteCount, &bytes)
+        guard status == errSecSuccess else {
+            throw VisionError.providerUnavailable("CSPRNG failure (\(status))")
+        }
         return base64URLEncode(Data(bytes))
     }
 

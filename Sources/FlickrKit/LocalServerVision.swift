@@ -1,4 +1,5 @@
 import Foundation
+import Synchronization
 
 /// Speaks the OpenAI-compatible `/chat/completions` vision protocol used by open-weight
 /// local macOS model runners (Ollama, LM Studio, mlx-vlm, llama.cpp server).
@@ -47,30 +48,46 @@ public struct LocalServerVision: Sendable {
         ModelPreset(id: "minicpm-v", label: "MiniCPM-V (compact & fast)", family: "MiniCPM", ollamaPullCommand: "ollama pull minicpm-v"),
     ]
 
+    /// Targets (`"<normalizedBaseURL>|<model>"`) that rejected `response_format` with HTTP 400/422,
+    /// cached so subsequent photos in a batch skip the wasted upload attempt.
+    private static let unsupportedResponseFormatTargets = Mutex<Set<String>>([])
+
+    static func clearUnsupportedResponseFormatCache() {
+        unsupportedResponseFormatTargets.withLock { $0.removeAll() }
+    }
+
     public var baseURL: String
     public var model: String
     public var settings: VisionSettings
+    private let rawBaseURL: String
+    private let allowRemoteHTTPSOverride: Bool?
     private let session: URLSession
 
     public init(
         baseURL: String,
         model: String,
         settings: VisionSettings = VisionSettings(),
-        session: URLSession = .shared
+        allowRemoteHTTPS: Bool? = nil,
+        session: URLSession = HardenedSession.vision
     ) {
-        self.baseURL = Self.normalizeBaseURL(baseURL)
+        let remoteAllowed = allowRemoteHTTPS ?? settings.allowRemoteLocalServerHTTPS
+        self.rawBaseURL = baseURL
+        self.allowRemoteHTTPSOverride = allowRemoteHTTPS
+        self.baseURL = Self.normalizeBaseURL(baseURL, allowRemoteHTTPS: remoteAllowed)
         self.model = model.trimmingCharacters(in: .whitespacesAndNewlines)
         self.settings = settings
         self.session = session
     }
 
-    /// Normalizes user-entered URLs (e.g. `http://127.0.0.1:11434` -> `http://127.0.0.1:11434/v1`).
-    public static func normalizeBaseURL(_ raw: String) -> String {
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-            .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+    /// Validates and normalizes user-entered URLs (e.g. `http://127.0.0.1:11434` -> `http://127.0.0.1:11434/v1`).
+    /// Returns an empty string if the URL fails `URLValidator.validateLocalServerURL`.
+    public static func normalizeBaseURL(_ raw: String, allowRemoteHTTPS: Bool = false) -> String {
+        let validation = URLValidator.validateLocalServerURL(raw, allowRemoteHTTPS: allowRemoteHTTPS)
+        guard let validURL = validation.url else { return "" }
+        let trimmed = validURL.absoluteString.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
         guard !trimmed.isEmpty else { return "" }
         if trimmed.hasSuffix("/v1") { return trimmed }
-        if let url = URL(string: trimmed), url.path.isEmpty || url.path == "/" {
+        if validURL.path.isEmpty || validURL.path == "/" {
             return "\(trimmed)/v1"
         }
         return trimmed
@@ -78,15 +95,27 @@ public struct LocalServerVision: Sendable {
 
     /// Queries `GET <baseURL>/models` (with automatic fallback to Ollama's `/api/tags`)
     /// to auto-discover open-weight models installed on the local runner.
-    public static func listModels(baseURL: String, session: URLSession = .shared) async throws -> [String] {
-        let normalized = normalizeBaseURL(baseURL)
+    public static func listModels(
+        baseURL: String,
+        allowRemoteHTTPS: Bool = false,
+        session: URLSession = HardenedSession.api
+    ) async throws -> [String] {
+        let validation = URLValidator.validateLocalServerURL(baseURL, allowRemoteHTTPS: allowRemoteHTTPS)
+        if case let .invalid(reason) = validation {
+            throw VisionError.providerUnavailable(reason)
+        }
+        let normalized = normalizeBaseURL(baseURL, allowRemoteHTTPS: allowRemoteHTTPS)
         guard !normalized.isEmpty, let openAIURL = URL(string: "\(normalized)/models") else {
             throw VisionError.providerUnavailable("Invalid local server URL.")
         }
 
         var request = URLRequest(url: openAIURL)
         request.timeoutInterval = 8
-        if let (data, response) = try? await session.data(for: request),
+        if let (data, response) = try? await HardenedSession.boundedData(
+               for: request,
+               session: session,
+               maxBytes: 4 * 1024 * 1024
+           ),
            let http = response as? HTTPURLResponse,
            (200..<300).contains(http.statusCode),
            let json = try? JSONValue(data: data) {
@@ -99,7 +128,11 @@ public struct LocalServerVision: Sendable {
         if let tagsURL = URL(string: "\(ollamaRoot)/api/tags") {
             var tagsReq = URLRequest(url: tagsURL)
             tagsReq.timeoutInterval = 8
-            if let (data, response) = try? await session.data(for: tagsReq),
+            if let (data, response) = try? await HardenedSession.boundedData(
+                   for: tagsReq,
+                   session: session,
+                   maxBytes: 4 * 1024 * 1024
+               ),
                let http = response as? HTTPURLResponse,
                (200..<300).contains(http.statusCode),
                let json = try? JSONValue(data: data) {
@@ -115,8 +148,15 @@ public struct LocalServerVision: Sendable {
         mediaType: String = "image/jpeg",
         context: String = ""
     ) async throws -> (VisionAnalysis, Int, Int) {
-        guard !baseURL.isEmpty, !model.isEmpty,
-              let url = URL(string: "\(baseURL)/chat/completions") else {
+        let effectiveRemoteHTTPS = allowRemoteHTTPSOverride ?? settings.allowRemoteLocalServerHTTPS
+        let candidateURL = baseURL.isEmpty ? rawBaseURL : baseURL
+        let validation = URLValidator.validateLocalServerURL(candidateURL, allowRemoteHTTPS: effectiveRemoteHTTPS)
+        if case let .invalid(reason) = validation {
+            throw VisionError.providerUnavailable(reason)
+        }
+        let normalizedBase = Self.normalizeBaseURL(candidateURL, allowRemoteHTTPS: effectiveRemoteHTTPS)
+        guard !normalizedBase.isEmpty, !model.isEmpty,
+              let url = URL(string: "\(normalizedBase)/chat/completions") else {
             throw VisionError.providerUnavailable("Configure a local server URL and open-weight model name in Settings → AI.")
         }
 
@@ -127,8 +167,19 @@ public struct LocalServerVision: Sendable {
         let userText = "\(ClaudeVision.buildUserPrompt(settings: settings, context: context))\n\n\(schemaHint)"
         let dataURL = "data:\(mediaType);base64,\(imageData.base64EncodedString())"
 
-        // Try with json_object response_format first; if a local runner rejects it (HTTP 400),
-        // retry automatically without response_format and parse the JSON block cleanly.
+        let targetKey = "\(normalizedBase)|\(model)"
+        let skipResponseFormat = Self.unsupportedResponseFormatTargets.withLock { $0.contains(targetKey) }
+        if skipResponseFormat {
+            return try await sendRequest(
+                url: url,
+                dataURL: dataURL,
+                userText: userText,
+                includeResponseFormat: false
+            )
+        }
+
+        // Try with json_object response_format first; if a local runner rejects it (HTTP 400/422),
+        // cache the target and retry automatically without response_format.
         do {
             return try await sendRequest(
                 url: url,
@@ -137,6 +188,7 @@ public struct LocalServerVision: Sendable {
                 includeResponseFormat: true
             )
         } catch let VisionError.api(status, _) where status == 400 || status == 422 {
+            Self.unsupportedResponseFormatTargets.withLock { _ = $0.insert(targetKey) }
             return try await sendRequest(
                 url: url,
                 dataURL: dataURL,
@@ -165,23 +217,28 @@ public struct LocalServerVision: Sendable {
                 ),
             ],
             temperature: 0.2,
+            max_tokens: 2048,
             response_format: includeResponseFormat ? .init(type: "json_object") : nil
         )
 
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.httpBody = try JSONEncoder().encode(payload)
+        request.httpBody = try ClaudeVision.encodeJSON(payload)
         request.timeoutInterval = 240
 
-        let (data, response) = try await session.data(for: request)
+        let (data, response) = try await HardenedSession.boundedData(
+            for: request,
+            session: session,
+            maxBytes: 4 * 1024 * 1024
+        )
         guard let http = response as? HTTPURLResponse else {
             throw VisionError.malformed("no HTTP response from local server")
         }
         guard (200..<300).contains(http.statusCode) else {
             let json = try? JSONValue(data: data)
             let msg = json?["error"]["message"].string ?? String(decoding: data.prefix(300), as: UTF8.self)
-            throw VisionError.api(status: http.statusCode, message: msg)
+            throw VisionError.api(status: http.statusCode, message: HardenedSession.redactSensitiveText(msg))
         }
 
         let json = try JSONValue(data: data)
@@ -193,7 +250,7 @@ public struct LocalServerVision: Sendable {
         guard let payloadData = cleanedJSON.data(using: .utf8) else {
             throw VisionError.malformed("could not decode local model JSON")
         }
-        let analysis = try JSONDecoder().decode(VisionAnalysis.self, from: payloadData)
+        let analysis = try ClaudeVision.decodeJSON(VisionAnalysis.self, from: payloadData).sanitized()
         return (
             analysis,
             json["usage"]["prompt_tokens"].int ?? 0,
@@ -255,5 +312,6 @@ private struct OpenAIChatRequest: Encodable, Sendable {
     let model: String
     let messages: [Message]
     let temperature: Double
+    let max_tokens: Int
     let response_format: ResponseFormat?
 }

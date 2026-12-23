@@ -33,7 +33,14 @@ cp Resources/AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"
 printf 'APPL????' > "$APP/Contents/PkgInfo"
 
 echo "==> Signing (identity: $IDENTITY)"
-codesign --force --sign "$IDENTITY" --timestamp=none "$APP"
+if [ "$IDENTITY" = "-" ]; then
+  # Ad-hoc local builds cannot use a secure timestamp server.
+  codesign --force --sign - --timestamp=none "$APP"
+else
+  # Signed releases enable Hardened Runtime (mitigating DYLD injection, task
+  # debugging, and unsigned executable memory) and include a secure timestamp.
+  codesign --force --sign "$IDENTITY" --options runtime --timestamp "$APP"
+fi
 
 echo
 echo "Built $APP"

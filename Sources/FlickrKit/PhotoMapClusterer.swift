@@ -19,8 +19,8 @@ public struct GeoRegion: Equatable, Sendable {
 
     public init(center: GeoCoordinate, latitudeDelta: Double, longitudeDelta: Double) {
         self.center = center
-        self.latitudeDelta = max(0.0001, latitudeDelta)
-        self.longitudeDelta = max(0.0001, longitudeDelta)
+        self.latitudeDelta = latitudeDelta.isFinite ? max(0.0001, latitudeDelta) : 0.0001
+        self.longitudeDelta = longitudeDelta.isFinite ? max(0.0001, longitudeDelta) : 0.0001
     }
 
     public static let world = GeoRegion(
@@ -60,6 +60,29 @@ public enum PhotoMapClusterer {
         let lonBucket: Int
     }
 
+    private struct Bucket {
+        var photos: [Photo]
+        var sumLat: Double
+        var sumLon: Double
+        var isOrdered: Bool
+        var lastDate: Date
+        var lastID: String
+        var bestIndex: Int
+        var bestDate: Date
+        var bestID: String
+    }
+
+    @inline(__always)
+    private static func sortDate(of photo: Photo) -> Date {
+        photo.dateTaken ?? photo.dateUploaded ?? .distantPast
+    }
+
+    @inline(__always)
+    private static func isBefore(dateA: Date, idA: String, dateB: Date, idB: String) -> Bool {
+        if dateA != dateB { return dateA > dateB }
+        return idA < idB
+    }
+
     /// Clusters `photos` visible within `visibleRegion` (plus an overscan margin) into spatial cells.
     public static func cluster(
         photos: [Photo],
@@ -67,11 +90,21 @@ public enum PhotoMapClusterer {
         gridColumns: Int = 12,
         gridRows: Int = 9
     ) -> [PhotoMapCluster] {
-        let cols = max(2, gridColumns)
-        let rows = max(2, gridRows)
+        let cols = min(256, max(2, gridColumns))
+        let rows = min(256, max(2, gridRows))
 
-        let latDelta = max(0.0002, visibleRegion.latitudeDelta)
-        let lonDelta = max(0.0002, visibleRegion.longitudeDelta)
+        let centerLat = visibleRegion.center.latitude.isFinite
+            ? max(-90.0, min(90.0, visibleRegion.center.latitude))
+            : 0.0
+        let centerLon = visibleRegion.center.longitude.isFinite
+            ? max(-180.0, min(180.0, visibleRegion.center.longitude))
+            : 0.0
+        let latDelta = visibleRegion.latitudeDelta.isFinite
+            ? max(0.0002, min(180.0, visibleRegion.latitudeDelta))
+            : 120.0
+        let lonDelta = visibleRegion.longitudeDelta.isFinite
+            ? max(0.0002, min(360.0, visibleRegion.longitudeDelta))
+            : 180.0
 
         // When zoomed in to street level (~80m), shrink cell size so distinct photos separate,
         // while keeping truly co-located shots (~10m) grouped cleanly.
@@ -81,17 +114,20 @@ public enum PhotoMapClusterer {
         // Overscan the viewport slightly so pins don't pop in/out abruptly along the map edges.
         let halfLat = latDelta * 0.75
         let halfLon = lonDelta * 0.75
-        let minLat = max(-90.0, visibleRegion.center.latitude - halfLat)
-        let maxLat = min(90.0, visibleRegion.center.latitude + halfLat)
+        let minLat = max(-90.0, centerLat - halfLat)
+        let maxLat = min(90.0, centerLat + halfLat)
         let wrapsLongitude = lonDelta >= 170.0
-        let minLon = visibleRegion.center.longitude - halfLon
-        let maxLon = visibleRegion.center.longitude + halfLon
+        let minLon = centerLon - halfLon
+        let maxLon = centerLon + halfLon
 
-        var buckets: [CellKey: [Photo]] = [:]
-        buckets.reserveCapacity(cols * rows)
+        var buckets: [CellKey: Bucket] = [:]
+        buckets.reserveCapacity(min(photos.count, cols * rows))
 
         for photo in photos {
-            guard let lat = photo.latitude, let lon = photo.longitude else { continue }
+            guard let lat = photo.latitude,
+                  let lon = photo.longitude,
+                  NumericGuards.isValidCoordinate(latitude: lat, longitude: lon)
+            else { continue }
             guard lat >= minLat && lat <= maxLat else { continue }
             if !wrapsLongitude {
                 // Handle antimeridian wrap when center +/- halfLon crosses +-180.
@@ -110,48 +146,75 @@ public enum PhotoMapClusterer {
                 latBucket: Int(floor((lat + 90.0) / cellLat)),
                 lonBucket: Int(floor((lon + 180.0) / cellLon))
             )
-            buckets[key, default: []].append(photo)
+            let pDate = sortDate(of: photo)
+            let pID = photo.id
+
+            if var bucket = buckets[key] {
+                let newIndex = bucket.photos.count
+                if bucket.isOrdered && !isBefore(dateA: bucket.lastDate, idA: bucket.lastID, dateB: pDate, idB: pID) {
+                    bucket.isOrdered = false
+                }
+                if isBefore(dateA: pDate, idA: pID, dateB: bucket.bestDate, idB: bucket.bestID) {
+                    bucket.bestIndex = newIndex
+                    bucket.bestDate = pDate
+                    bucket.bestID = pID
+                }
+                bucket.lastDate = pDate
+                bucket.lastID = pID
+                bucket.sumLat += lat
+                bucket.sumLon += lon
+                bucket.photos.append(photo)
+                buckets[key] = bucket
+            } else {
+                buckets[key] = Bucket(
+                    photos: [photo],
+                    sumLat: lat,
+                    sumLon: lon,
+                    isOrdered: true,
+                    lastDate: pDate,
+                    lastID: pID,
+                    bestIndex: 0,
+                    bestDate: pDate,
+                    bestID: pID
+                )
+            }
         }
 
         var clusters: [PhotoMapCluster] = []
         clusters.reserveCapacity(buckets.count)
 
-        for (_, bucketPhotos) in buckets {
-            guard !bucketPhotos.isEmpty else { continue }
-            let sorted = bucketPhotos.sorted { lhs, rhs in
-                let lDate = lhs.dateTaken ?? lhs.dateUploaded ?? .distantPast
-                let rDate = rhs.dateTaken ?? rhs.dateUploaded ?? .distantPast
-                if lDate != rDate { return lDate > rDate }
-                return lhs.id < rhs.id
-            }
+        for (_, var bucket) in buckets {
+            guard !bucket.photos.isEmpty else { continue }
 
-            if sorted.count == 1, let only = sorted.first,
+            if bucket.photos.count == 1, let only = bucket.photos.first,
                let lat = only.latitude, let lon = only.longitude {
                 clusters.append(PhotoMapCluster(
                     id: "photo-\(only.id)",
                     coordinate: GeoCoordinate(latitude: lat, longitude: lon),
-                    photos: sorted
+                    photos: bucket.photos
                 ))
             } else {
-                var sumLat = 0.0
-                var sumLon = 0.0
-                var count = 0.0
-                for p in sorted {
-                    if let lat = p.latitude, let lon = p.longitude {
-                        sumLat += lat
-                        sumLon += lon
-                        count += 1
+                if !bucket.isOrdered {
+                    if bucket.photos.count <= 256 {
+                        bucket.photos.sort { lhs, rhs in
+                            isBefore(dateA: sortDate(of: lhs), idA: lhs.id, dateB: sortDate(of: rhs), idB: rhs.id)
+                        }
+                    } else if bucket.bestIndex != 0 {
+                        // Avoid O(N log N) re-sort on huge unsorted buckets during pan/zoom while keeping
+                        // `representativePhoto` (`photos[0]`) and cluster ID deterministically newest-first.
+                        bucket.photos.swapAt(0, bucket.bestIndex)
                     }
                 }
+                let count = Double(bucket.photos.count)
                 let center = GeoCoordinate(
-                    latitude: sumLat / max(1, count),
-                    longitude: sumLon / max(1, count)
+                    latitude: bucket.sumLat / count,
+                    longitude: bucket.sumLon / count
                 )
-                let repID = sorted[0].id
+                let repID = bucket.photos[0].id
                 clusters.append(PhotoMapCluster(
-                    id: "cluster-\(repID)-\(sorted.count)",
+                    id: "cluster-\(repID)-\(bucket.photos.count)",
                     coordinate: center,
-                    photos: sorted
+                    photos: bucket.photos
                 ))
             }
         }
@@ -170,7 +233,10 @@ public enum PhotoMapClusterer {
         var found = false
 
         for photo in photos {
-            guard let lat = photo.latitude, let lon = photo.longitude else { continue }
+            guard let lat = photo.latitude,
+                  let lon = photo.longitude,
+                  NumericGuards.isValidCoordinate(latitude: lat, longitude: lon)
+            else { continue }
             minLat = min(minLat, lat)
             maxLat = max(maxLat, lat)
             minLon = min(minLon, lon)

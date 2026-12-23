@@ -76,9 +76,13 @@ public struct ParsedSearchQuery: Sendable, Equatable {
         !includeTerms.isEmpty || !excludeTerms.isEmpty
     }
 
+    public static let maxInputLength = 4_096
+    public static let maxTokenCount = 64
+
     public static func parse(_ input: String) -> ParsedSearchQuery {
+        let sanitized = String(input.prefix(maxInputLength)).replacingOccurrences(of: "\0", with: "")
         var query = ParsedSearchQuery()
-        for rawToken in tokenize(input) {
+        for rawToken in tokenize(sanitized) {
             let negated = rawToken.hasPrefix("-") && rawToken.count > 1
             let token = negated ? String(rawToken.dropFirst()) : rawToken
 
@@ -258,20 +262,21 @@ public struct ParsedSearchQuery: Sendable, Equatable {
         if let dots = s.range(of: "..") {
             let lhs = s[..<dots.lowerBound].trimmingCharacters(in: .whitespaces)
             let rhs = s[dots.upperBound...].trimmingCharacters(in: .whitespaces)
-            if let a = Double(lhs), let b = Double(rhs) {
+            if let a = Double(lhs), let b = Double(rhs), a.isFinite, b.isFinite {
                 return .range(min(a, b), max(a, b))
             }
+            return nil
         }
-        if s.hasPrefix(">="), let v = Double(s.dropFirst(2)) { return .greaterOrEqual(v) }
-        if s.hasPrefix("<="), let v = Double(s.dropFirst(2)) { return .lessOrEqual(v) }
-        if s.hasPrefix(">"), let v = Double(s.dropFirst(1)) { return .greaterThan(v) }
-        if s.hasPrefix("<"), let v = Double(s.dropFirst(1)) { return .lessThan(v) }
-        if let v = Double(s) { return .equal(v) }
+        if s.hasPrefix(">="), let v = Double(s.dropFirst(2)), v.isFinite { return .greaterOrEqual(v) }
+        if s.hasPrefix("<="), let v = Double(s.dropFirst(2)), v.isFinite { return .lessOrEqual(v) }
+        if s.hasPrefix(">"), let v = Double(s.dropFirst(1)), v.isFinite { return .greaterThan(v) }
+        if s.hasPrefix("<"), let v = Double(s.dropFirst(1)), v.isFinite { return .lessThan(v) }
+        if let v = Double(s), v.isFinite { return .equal(v) }
         return nil
     }
 
     /// Splits a query string into whitespace-delimited tokens while preserving quoted segments
-    /// (including `camera:"Nikon Z 7"` and `"golden gate"`).
+    /// (including `camera:"Nikon Z 7"` and `"golden gate"`), bounded by `maxTokenCount`.
     private static func tokenize(_ input: String) -> [String] {
         var tokens: [String] = []
         var current = ""
@@ -285,21 +290,23 @@ public struct ParsedSearchQuery: Sendable, Equatable {
                 if !current.isEmpty {
                     tokens.append(current)
                     current = ""
+                    if tokens.count >= maxTokenCount {
+                        return tokens
+                    }
                 }
             } else {
                 current.append(ch)
             }
         }
-        if !current.isEmpty {
+        if !current.isEmpty && tokens.count < maxTokenCount {
             tokens.append(current)
         }
         return tokens
     }
 
     private static func unquote(_ value: String) -> String {
-        if value.hasPrefix("\""), value.hasSuffix("\""), value.count >= 2 {
-            return String(value.dropFirst().dropLast())
-        }
-        return value.replacingOccurrences(of: "\"", with: "")
+        value
+            .replacingOccurrences(of: "\"", with: "")
+            .replacingOccurrences(of: "\0", with: "")
     }
 }

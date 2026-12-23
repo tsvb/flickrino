@@ -211,4 +211,327 @@ struct ClientAndCacheTests {
             // Expected! Continuation resumed cleanly with no leak.
         }
     }
+
+    @Test("buildRequest separates oauth_* into Authorization header and excludes them from query/body")
+    func oauthHeaderSeparation() throws {
+        let signed = OAuth1.sign(
+            httpMethod: "GET",
+            url: FlickrClient.restEndpoint,
+            params: ["method": "flickr.test.login", "format": "json", "nojsoncallback": "1"],
+            consumerKey: creds.key,
+            consumerSecret: creds.secret,
+            token: token.token,
+            tokenSecret: token.secret
+        )
+
+        let getReq = try FlickrClient.buildRequest(url: FlickrClient.restEndpoint, httpMethod: "GET", params: signed)
+        let authHeader = try #require(getReq.value(forHTTPHeaderField: "Authorization"))
+        #expect(authHeader.hasPrefix("OAuth "))
+        #expect(authHeader.contains("oauth_consumer_key="))
+        #expect(authHeader.contains("oauth_signature="))
+        #expect(authHeader.contains("oauth_token="))
+        let query = getReq.url?.query ?? ""
+        #expect(!query.contains("oauth_"))
+        #expect(query.contains("method=flickr.test.login"))
+
+        let postReq = try FlickrClient.buildRequest(url: FlickrClient.restEndpoint, httpMethod: "POST", params: signed)
+        let postAuth = try #require(postReq.value(forHTTPHeaderField: "Authorization"))
+        #expect(postAuth.hasPrefix("OAuth "))
+        let body = readBody(of: postReq)
+        #expect(!body.contains("oauth_"))
+        #expect(body.contains("method=flickr.test.login"))
+
+        // Unsigned request omits Authorization header and keeps api_key in query.
+        let unsignedReq = try FlickrClient.buildRequest(
+            url: FlickrClient.restEndpoint,
+            httpMethod: "GET",
+            params: ["api_key": creds.key, "method": "flickr.test.echo"]
+        )
+        #expect(unsignedReq.value(forHTTPHeaderField: "Authorization") == nil)
+        #expect(unsignedReq.url?.query?.contains("api_key=") == true)
+    }
+
+    @Test("retries transient URLErrors on GET, never retries TLS failures or POST")
+    func urlErrorRetryPolicy() async throws {
+        // GET retries transient .timedOut and succeeds.
+        let getAttempts = Mutex(0)
+        let retrySession = MockURLProtocol.makeSession { request in
+            let count = getAttempts.withLock { v -> Int in v += 1; return v }
+            if count == 1 {
+                throw URLError(.timedOut)
+            }
+            let resp = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+            return (resp, Data(#"{"stat":"ok","user":{"id":"42@N00","username":{"_content":"tim"}}}"#.utf8))
+        }
+        let getClient = FlickrClient(app: creds, token: token, permission: .read, session: retrySession)
+        let login = try await getClient.verifyLogin()
+        #expect(login.userID == "42@N00")
+        #expect(getAttempts.withLock { $0 } == 2)
+
+        // TLS error (.secureConnectionFailed) must NEVER be retried.
+        let tlsAttempts = Mutex(0)
+        let tlsSession = MockURLProtocol.makeSession { _ in
+            tlsAttempts.withLock { $0 += 1 }
+            throw URLError(.secureConnectionFailed)
+        }
+        let tlsClient = FlickrClient(app: creds, token: token, permission: .read, session: tlsSession)
+        do {
+            _ = try await tlsClient.verifyLogin()
+            Issue.record("expected TLS error")
+        } catch let error as URLError {
+            #expect(error.code == .secureConnectionFailed)
+        }
+        #expect(tlsAttempts.withLock { $0 } == 1)
+
+        // POST must NEVER be retried even on transient .timedOut.
+        let postAttempts = Mutex(0)
+        let postSession = MockURLProtocol.makeSession { _ in
+            postAttempts.withLock { $0 += 1 }
+            throw URLError(.timedOut)
+        }
+        let postClient = FlickrClient(app: creds, token: token, permission: .write, session: postSession)
+        do {
+            try await postClient.setMeta(photoID: "1", title: "T", description: "D")
+            Issue.record("expected timeout error")
+        } catch let error as URLError {
+            #expect(error.code == .timedOut)
+        }
+        #expect(postAttempts.withLock { $0 } == 1)
+    }
+
+    @Test("checkTokenPermission parses effective scope from flickr.auth.oauth.checkToken")
+    func checkTokenPermission() async throws {
+        let session = MockURLProtocol.makeSession { request in
+            let query = OAuth1.parseFormEncoded(request.url?.query ?? "")
+            #expect(query["method"] == "flickr.auth.oauth.checkToken")
+            #expect(request.value(forHTTPHeaderField: "Authorization")?.contains("oauth_token=") == true)
+            let resp = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+            return (resp, Data(#"{"stat":"ok","oauth":{"perms":{"_content":"write"}}}"#.utf8))
+        }
+        let client = FlickrClient(app: creds, token: token, permission: .read, session: session)
+        let perm = try await client.checkTokenPermission()
+        #expect(perm == .write)
+    }
+
+    @Test("setLocation rejects invalid GPS coordinates and formats valid ones in POSIX locale")
+    func setLocationValidation() async throws {
+        let captured = Mutex<[String: String]>([:])
+        let session = MockURLProtocol.makeSession { request in
+            captured.withLock { $0 = OAuth1.parseFormEncoded(readBody(of: request)) }
+            let resp = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+            return (resp, Data(#"{"stat":"ok"}"#.utf8))
+        }
+        let client = FlickrClient(app: creds, token: token, permission: .write, session: session)
+
+        for (lat, lon) in [(Double.nan, 0.0), (0.0, Double.infinity), (91.0, 0.0), (0.0, -181.0)] {
+            do {
+                try await client.setLocation(photoID: "1", latitude: lat, longitude: lon)
+                Issue.record("expected invalid coordinates error for (\(lat), \(lon))")
+            } catch let FlickrError.malformedResponse(msg) {
+                #expect(msg.contains("Invalid GPS coordinates"))
+            }
+        }
+
+        try await client.setLocation(photoID: "1", latitude: 35.6762, longitude: 139.6503)
+        let params = captured.withLock { $0 }
+        #expect(params["lat"] == "35.676200")
+        #expect(params["lon"] == "139.650300")
+    }
+
+    @Test("upload rejects symlinks and cleanupStaleUploadTempFiles removes only stale staging files")
+    func uploadSymlinkAndTempCleanup() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("flickrino-upload-test-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let target = tempDir.appendingPathComponent("real.jpg")
+        try Data("jpeg".utf8).write(to: target)
+        let symlink = tempDir.appendingPathComponent("link.jpg")
+        try FileManager.default.createSymbolicLink(at: symlink, withDestinationURL: target)
+
+        let session = MockURLProtocol.makeSession { request in
+            let resp = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+            return (resp, Data("<rsp stat='ok'><photoid>1</photoid></rsp>".utf8))
+        }
+        let client = FlickrClient(app: creds, token: token, permission: .write, session: session)
+
+        do {
+            _ = try await client.upload(fileURL: symlink, options: UploadOptions())
+            Issue.record("expected symlink rejection")
+        } catch let FlickrError.malformedResponse(detail) {
+            #expect(detail.contains("symlink"))
+        }
+
+        // Verify stale temp file cleanup
+        let stale = tempDir.appendingPathComponent("flickrino-upload-old.body")
+        let fresh = tempDir.appendingPathComponent("flickrino-upload-new.body")
+        let unrelated = tempDir.appendingPathComponent("other.body")
+        try Data("old".utf8).write(to: stale)
+        try Data("new".utf8).write(to: fresh)
+        try Data("keep".utf8).write(to: unrelated)
+        let twoHoursAgo = Date().addingTimeInterval(-7200)
+        try FileManager.default.setAttributes([.modificationDate: twoHoursAgo], ofItemAtPath: stale.path)
+        try FileManager.default.setAttributes([.modificationDate: twoHoursAgo], ofItemAtPath: unrelated.path)
+
+        FlickrClient.cleanupStaleUploadTempFiles(in: tempDir, olderThan: 3600)
+        #expect(!FileManager.default.fileExists(atPath: stale.path))
+        #expect(FileManager.default.fileExists(atPath: fresh.path))
+        #expect(FileManager.default.fileExists(atPath: unrelated.path))
+    }
+
+    @Test("FlickrError redacts sensitive tokens and API keys in errorDescription")
+    func errorRedaction() {
+        let httpErr = FlickrError.http(
+            status: 401,
+            body: "oauth_token_secret=supersecret&oauth_token=tok123 Authorization: Bearer eyJhbGciOiJIUzI1NiJ9 sk-ant-secretkey123456"
+        )
+        let desc = httpErr.errorDescription ?? ""
+        #expect(!desc.contains("supersecret"))
+        #expect(!desc.contains("tok123"))
+        #expect(!desc.contains("eyJhbGciOiJIUzI1NiJ9"))
+        #expect(!desc.contains("sk-ant-secretkey123456"))
+        #expect(desc.contains("[REDACTED]"))
+    }
+
+    @Test("RetryPolicy parses numeric and HTTP-date Retry-After headers and jitters backoff")
+    func retryPolicyParsingAndJitter() {
+        let now = Date(timeIntervalSince1970: 1_700_000_000)
+        #expect(RetryPolicy.parseRetryAfter("2.5", now: now) == 2.5)
+        #expect(RetryPolicy.parseRetryAfter("-5", now: now) == nil)
+
+        let future = now.addingTimeInterval(12)
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = TimeZone(secondsFromGMT: 0)
+        formatter.dateFormat = "EEE, dd MMM yyyy HH:mm:ss 'GMT'"
+        let parsed = RetryPolicy.parseRetryAfter(formatter.string(from: future), now: now)
+        #expect(parsed != nil && abs((parsed ?? 0) - 12) < 1.5)
+
+        for _ in 0..<20 {
+            let d = RetryPolicy.backoffDelay(attempt: 1, baseSeconds: 1.0)
+            let secs = Double(d.components.seconds) + Double(d.components.attoseconds) / 1e18
+            #expect(secs >= 1.5 && secs <= 2.5)
+        }
+    }
+
+    @Test("AuthService sends OAuth params in Authorization header and redacts error bodies")
+    func authServiceHeaderAndRedaction() async throws {
+        let capturedRequest = Mutex<URLRequest?>(nil)
+        let session = MockURLProtocol.makeSession { request in
+            capturedRequest.withLock { $0 = request }
+            let resp = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+            return (resp, Data("oauth_token=reqtok&oauth_token_secret=reqsec&oauth_callback_confirmed=true".utf8))
+        }
+        let pending = try await AuthService.begin(
+            app: creds,
+            permission: .write,
+            useLoopback: false,
+            session: session
+        )
+        #expect(pending.requestToken == "reqtok")
+        #expect(pending.requestSecret == "reqsec")
+
+        let req = try #require(capturedRequest.withLock { $0 })
+        #expect(req.url?.query == nil)
+        let authHeader = try #require(req.value(forHTTPHeaderField: "Authorization"))
+        #expect(authHeader.hasPrefix("OAuth "))
+        #expect(authHeader.contains(#"oauth_callback="oob""#))
+
+        // Error response body containing secrets must be redacted.
+        let failSession = MockURLProtocol.makeSession { request in
+            let resp = HTTPURLResponse(url: request.url!, statusCode: 401, httpVersion: nil, headerFields: nil)!
+            return (resp, Data("oauth_problem=signature_invalid&oauth_token_secret=leakedSecret".utf8))
+        }
+        do {
+            _ = try await AuthService.complete(app: creds, pending: pending, verifier: "123", session: failSession)
+            Issue.record("expected HTTP error")
+        } catch let error as FlickrError {
+            #expect(!(error.errorDescription ?? "").contains("leakedSecret"))
+        }
+    }
+
+    @Test("LoopbackServer validates Host headers, HTTP method, security headers, and callback matcher")
+    func loopbackHardening() async throws {
+        // Static Host & method validation unit checks
+        #expect(LoopbackServer.requestMethod(fromRequestLine: "GET /callback HTTP/1.1\r\n") == "GET")
+        #expect(LoopbackServer.requestMethod(fromRequestLine: "POST /callback HTTP/1.1\r\n") == "POST")
+        #expect(LoopbackServer.isValidHostHeader("GET /callback HTTP/1.1\r\nHost: 127.0.0.1:54321\r\n\r\n", port: 54321))
+        #expect(LoopbackServer.isValidHostHeader("GET /callback HTTP/1.1\r\nHost: localhost:54321\r\n\r\n", port: 54321))
+        #expect(LoopbackServer.isValidHostHeader("GET /callback HTTP/1.1\r\nHost: [::1]:54321\r\n\r\n", port: 54321))
+        #expect(LoopbackServer.isValidHostHeader("GET /callback HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n", port: 54321))
+        #expect(LoopbackServer.isValidHostHeader("GET /callback HTTP/1.1\r\n\r\n", port: 54321))
+        #expect(!LoopbackServer.isValidHostHeader("GET /callback HTTP/1.1\r\nHost: evil.com:54321\r\n\r\n", port: 54321))
+        #expect(!LoopbackServer.isValidHostHeader("GET /callback HTTP/1.1\r\nHost: localhost.evil.com:54321\r\n\r\n", port: 54321))
+        #expect(!LoopbackServer.isValidHostHeader("GET /callback HTTP/1.1\r\nHost: 127.0.0.1:9999\r\n\r\n", port: 54321))
+        #expect(!LoopbackServer.isValidHostHeader("GET /callback HTTP/1.1\r\nHost: 127.0.0.1\r\nHost: evil.com\r\n\r\n", port: 54321))
+
+        // End-to-end LoopbackServer state machine & HTTP response verification (works in sandboxed environments).
+        let server = LoopbackServer()
+        defer { server.stop() }
+        let testPort: UInt16 = 54321
+
+        let waitTask = Task {
+            try await server.waitForCallback(timeout: 10, matching: { $0["oauth_token"] == "expected-tok" })
+        }
+        try await Task.sleep(for: .milliseconds(30))
+
+        // 1. Non-GET method -> 405 Method Not Allowed
+        let postResp = server.processRequest(
+            "POST /callback?oauth_token=expected-tok&oauth_verifier=v1 HTTP/1.1\r\nHost: 127.0.0.1:54321\r\n\r\n",
+            port: testPort
+        )
+        #expect(postResp.statusCode == 405)
+        #expect(postResp.headers["Allow"] == "GET")
+
+        // 2. DNS-rebinding Host header -> 403 Forbidden
+        let rebindResp = server.processRequest(
+            "GET /callback?oauth_token=expected-tok&oauth_verifier=v1 HTTP/1.1\r\nHost: evil.com:54321\r\n\r\n",
+            port: testPort
+        )
+        #expect(rebindResp.statusCode == 403)
+
+        // 3. Non-callback path -> 404 Not Found
+        let notFoundResp = server.processRequest(
+            "GET /favicon.ico HTTP/1.1\r\nHost: 127.0.0.1:54321\r\n\r\n",
+            port: testPort
+        )
+        #expect(notFoundResp.statusCode == 404)
+
+        // 4. Mismatched oauth_token -> 400 Bad Request, must NOT abort active auth wait!
+        let badMatchResp = server.processRequest(
+            "GET /callback?oauth_token=wrong&oauth_verifier=evil HTTP/1.1\r\nHost: 127.0.0.1:54321\r\n\r\n",
+            port: testPort
+        )
+        #expect(badMatchResp.statusCode == 400)
+        #expect(badMatchResp.matchedParams == nil)
+
+        // 5. Genuine matching callback -> 200 OK with security headers and resolved params
+        let okResp = server.processRequest(
+            "GET /callback?oauth_token=expected-tok&oauth_verifier=good-verifier HTTP/1.1\r\nHost: 127.0.0.1:54321\r\n\r\n",
+            port: testPort
+        )
+        #expect(okResp.statusCode == 200)
+        #expect(okResp.headers["Cache-Control"] == "no-store")
+        #expect(okResp.headers["Pragma"] == "no-cache")
+        #expect(okResp.headers["Referrer-Policy"] == "no-referrer")
+        #expect(okResp.headers["X-Frame-Options"] == "DENY")
+        #expect(okResp.headers["Content-Security-Policy"] == "default-src 'none'; style-src 'unsafe-inline'")
+        #expect(okResp.body.contains("You're signed in"))
+
+        let received = try await waitTask.value
+        #expect(received["oauth_token"] == "expected-tok")
+        #expect(received["oauth_verifier"] == "good-verifier")
+
+        // 6. Google OAuth `code` parameter is also treated as a successful sign-in page
+        let googleServer = LoopbackServer()
+        defer { googleServer.stop() }
+        let googleResp = googleServer.evaluateRequest(
+            "GET /callback?code=4%2F0AfJoh&state=abc HTTP/1.1\r\nHost: localhost:54321\r\n\r\n",
+            port: testPort
+        )
+        #expect(googleResp.statusCode == 200)
+        #expect(googleResp.body.contains("You're signed in"))
+        #expect(googleResp.matchedParams?["code"] == "4/0AfJoh")
+    }
 }

@@ -1,4 +1,5 @@
 import Foundation
+import SQLite3
 import Synchronization
 import Testing
 @testable import FlickrKit
@@ -71,6 +72,62 @@ struct SearchQueryTests {
         #expect(negated.isPublic == true)
         #expect(negated.hasGeo == true)
     }
+
+    @Test("hardens against oversized inputs, excessive tokens, NUL bytes, non-finite numbers, and malformed quotes")
+    func securityHardening() {
+        // 1. Non-finite numeric inputs are rejected cleanly (never parsed into NumericFilter).
+        #expect(ParsedSearchQuery.parseNumeric("nan") == nil)
+        #expect(ParsedSearchQuery.parseNumeric("inf") == nil)
+        #expect(ParsedSearchQuery.parseNumeric("-infinity") == nil)
+        #expect(ParsedSearchQuery.parseNumeric(">=inf") == nil)
+        #expect(ParsedSearchQuery.parseNumeric("<=nan") == nil)
+        #expect(ParsedSearchQuery.parseNumeric(">1e999") == nil)
+        #expect(ParsedSearchQuery.parseNumeric("nan..2024") == nil)
+        #expect(ParsedSearchQuery.parseNumeric("2020..inf") == nil)
+
+        let nonFiniteQuery = ParsedSearchQuery.parse("iso:nan views:>=inf year:2020..inf f:<=nan")
+        #expect(nonFiniteQuery.iso == nil)
+        #expect(nonFiniteQuery.views == nil)
+        #expect(nonFiniteQuery.year == nil)
+        #expect(nonFiniteQuery.aperture == nil)
+
+        // 2. NUL bytes are stripped from query terms and values.
+        let nulQuery = ParsedSearchQuery.parse("sun\0set tag:str\0eet camera:\"Nik\0on Z\"")
+        #expect(nulQuery.includeTerms == ["sunset"])
+        #expect(nulQuery.includeTags == ["street"])
+        #expect(nulQuery.camera == "Nikon Z")
+
+        // 3. Malformed / embedded quotes are normalized cleanly.
+        let quoteQuery = ParsedSearchQuery.parse(#"camera:"Nikon "Z" 7" "" "unclosed"#)
+        #expect(quoteQuery.camera == "Nikon Z 7")
+        #expect(!quoteQuery.includeTerms.contains { $0.contains("\"") })
+
+        // 4. Token count is bounded to maxTokenCount (64).
+        let manyTokens = (1...200).map { "word\($0)" }.joined(separator: " ")
+        let cappedTokens = ParsedSearchQuery.parse(manyTokens)
+        #expect(cappedTokens.includeTerms.count == ParsedSearchQuery.maxTokenCount)
+
+        // 5. Input length is bounded to maxInputLength (4,096 chars).
+        let hugeInput = String(repeating: "a", count: 10_000) + " tailtoken"
+        let cappedInput = ParsedSearchQuery.parse(hugeInput)
+        #expect(cappedInput.includeTerms.count == 1)
+        #expect(cappedInput.includeTerms.first?.count == ParsedSearchQuery.maxInputLength)
+    }
+
+    @Test("PlaceCount.searchToken strips embedded quotes and NUL bytes")
+    func placeCountSearchTokenSanitization() {
+        let malicious = PlaceCount(
+            city: "Paris\" is:private\0",
+            country: "France",
+            count: 3,
+            sampleCoordinate: GeoCoordinate(latitude: 48.85, longitude: 2.35)
+        )
+        let token = malicious.searchToken
+        #expect(token == #"city:"Paris is:private""#)
+        let parsed = ParsedSearchQuery.parse(token)
+        #expect(parsed.includeCities == ["Paris is:private"])
+        #expect(parsed.isPublic == nil)
+    }
 }
 
 @Suite("SQLite FTS5 LibraryIndex and Sync")
@@ -139,10 +196,15 @@ struct LibraryIndexTests {
         let photos = samplePhotos()
         try await index.upsertPhotos(photos)
 
-        let album = Album(json: JSONValue([
-            "id": "alb1", "title": "Paris Trip", "photos": 1, "videos": 0,
-            "primary": "p1", "secret": "s1", "server": "1",
-        ] as [String: Any]))
+        let album = Album(
+            id: "alb1",
+            title: "Paris Trip",
+            photoCount: 1,
+            videoCount: 0,
+            primaryPhotoID: "p1",
+            secret: "s1",
+            server: "1"
+        )
         try await index.replaceAlbums([album])
         try await index.replaceAlbumMembership(albumID: "alb1", photoIDs: ["p1"])
 
@@ -183,6 +245,12 @@ struct LibraryIndexTests {
         let cafeHits = try await index.search(scope: .all, filter: f)
         #expect(cafeHits.photos.map(\.id) == ["p1"])
 
+        // 1b. Combined include + multiple exclude terms (`-wedding -night`)
+        f = PhotoFilter()
+        f.text = "-wedding -harbour"
+        let exclHits = try await index.search(scope: .all, filter: f)
+        #expect(exclHits.photos.map(\.id) == ["p3"])
+
         // 2. Vision full-text search finds "red kayak" even though Flickr metadata never mentions it!
         f = PhotoFilter()
         f.text = "\"red kayak\" is:analyzed"
@@ -221,25 +289,434 @@ struct LibraryIndexTests {
         let noWedding = try await index.search(scope: .all, filter: f)
         #expect(Set(noWedding.photos.map(\.id)) == ["p1", "p3"])
 
-        // 7. Album membership lookup & persisted Vision reload
+        // 7. Album membership lookup (single & batched) & persisted Vision reload
         let memberships = try await index.albumsContaining(photoID: "p1")
         #expect(memberships.map(\.id) == ["alb1"])
+        let batchMemberships = try await index.albumsContaining(photoIDs: ["p1", "p2", "p3"])
+        #expect(batchMemberships["p1"]?.map(\.id) == ["alb1"])
+        #expect(batchMemberships["p2"] == nil)
 
         let loadedVision = try await index.loadVisionResults()
         #expect(loadedVision["p1"]?.analysis?.suggestedTitle == "Twilight Quay")
         #expect(loadedVision["p1"]?.model == "claude-opus-5")
 
-        // 8. Popularity-sorted tag counts
+        // 8. Popularity-sorted tag counts from photo_tags
         let tagCounts = try await index.tagCounts()
         #expect(tagCounts.count == 5)
+
+        // 9. includeTotal: false skips count query and still returns accurate results
+        let noCountResult = try await index.search(scope: .all, filter: PhotoFilter(), limit: 2, offset: 0, includeTotal: false)
+        #expect(noCountResult.photos.count == 2)
+        #expect(noCountResult.total == 2)
     }
 
-    @Test("LibrarySyncer runs full sync, incremental recentlyUpdated sync, and prunes deletions")
+    @Test("Schema v4 query plans use rowid FTS5, composite sort indexes, photo_tags, and title_norm range index")
+    func schemaV4ExplainQueryPlans() async throws {
+        let index = LibraryIndex(inMemory: true)
+        try await index.upsertPhotos(samplePhotos())
+        #expect(try await index.schemaVersionValue() == 4)
+
+        // 1. FTS5 search joins on INTEGER PRIMARY KEY (rowid=?) instead of scanning photo_id
+        var ftsFilter = PhotoFilter()
+        ftsFilter.text = "harbour"
+        let ftsPlan = try await index.explainSearchPlan(scope: .all, filter: ftsFilter)
+        let ftsJoined = ftsPlan.joined(separator: "\n")
+        #expect(ftsJoined.contains("VIRTUAL TABLE INDEX"))
+        #expect(ftsJoined.contains("INTEGER PRIMARY KEY (rowid=?)"))
+
+        // 2. FTS5 delete uses rowid lookup (`VIRTUAL TABLE INDEX 0:=`), never O(N) scan
+        let delPlan = try await index.explainQueryPlan(
+            "DELETE FROM photos_fts WHERE rowid = (SELECT rowid FROM photos WHERE id = ?);",
+            textBindings: ["p1"]
+        )
+        #expect(delPlan.joined(separator: "\n").contains("VIRTUAL TABLE INDEX 0:="))
+
+        // 3. Default upload-date sort uses idx_photos_uploaded_id with NO temp B-tree
+        let defaultPlan = try await index.explainSearchPlan(scope: .all, filter: PhotoFilter())
+        let defaultJoined = defaultPlan.joined(separator: "\n")
+        #expect(defaultJoined.contains("idx_photos_uploaded_id"))
+        #expect(!defaultJoined.contains("USE TEMP B-TREE FOR ORDER BY"))
+
+        // 4. Capture-date DESC sort uses idx_photos_taken_id with NO temp B-tree
+        var takenFilter = PhotoFilter()
+        takenFilter.sort = .dateTakenDesc
+        let takenPlan = try await index.explainSearchPlan(scope: .all, filter: takenFilter)
+        let takenJoined = takenPlan.joined(separator: "\n")
+        #expect(takenJoined.contains("idx_photos_taken_id"))
+        #expect(!takenJoined.contains("USE TEMP B-TREE FOR ORDER BY"))
+
+        // 5. Tag filter uses indexed photo_tags covering index
+        var tagFilter = PhotoFilter()
+        tagFilter.text = "tag:street"
+        let tagPlan = try await index.explainSearchPlan(scope: .all, filter: tagFilter)
+        #expect(tagPlan.joined(separator: "\n").contains("photo_tags"))
+
+        // 6. title_norm range scan uses idx_photos_title_norm
+        let dupPlan = try await index.explainQueryPlan(
+            "SELECT id FROM photos WHERE title_norm >= ? AND title_norm < ? LIMIT 12;",
+            textBindings: ["harbour", "harbous"]
+        )
+        #expect(dupPlan.joined(separator: "\n").contains("idx_photos_title_norm"))
+
+        // 7. NULL date_taken sorts last in both DESC and ASC
+        try await index.upsertPhotos([Photo(id: "p_nodate", title: "Undated", dateTaken: nil)])
+        var ascFilter = PhotoFilter()
+        ascFilter.sort = .dateTakenAsc
+        let ascIDs = try await index.search(scope: .all, filter: ascFilter).photos.map(\.id)
+        #expect(ascIDs.last == "p_nodate")
+        let descIDs = try await index.search(scope: .all, filter: takenFilter).photos.map(\.id)
+        #expect(descIDs.last == "p_nodate")
+    }
+
+    @Test("Migrates an existing schema v3 database on disk to v4, backfilling FTS5 rowid, photo_tags, title_norm, and exif_checked")
+    func migratesV3DatabaseToV4() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("flickrino-v3-mig-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let dbURL = tempDir.appendingPathComponent("library.sqlite")
+
+        // Build a real schema v3 database using raw SQLite3 APIs.
+        var rawDB: OpaquePointer?
+        #expect(sqlite3_open(dbURL.path, &rawDB) == SQLITE_OK)
+        let db = try #require(rawDB)
+        let v3SQL = """
+            CREATE TABLE sync_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+            CREATE TABLE photos (
+                id TEXT PRIMARY KEY,
+                owner_id TEXT NOT NULL DEFAULT '',
+                secret TEXT NOT NULL DEFAULT '',
+                server TEXT NOT NULL DEFAULT '',
+                farm INTEGER NOT NULL DEFAULT 0,
+                title TEXT NOT NULL DEFAULT '',
+                description TEXT NOT NULL DEFAULT '',
+                is_public INTEGER NOT NULL DEFAULT 1,
+                is_friend INTEGER NOT NULL DEFAULT 0,
+                is_family INTEGER NOT NULL DEFAULT 0,
+                tags_json TEXT NOT NULL DEFAULT '[]',
+                tags_text TEXT NOT NULL DEFAULT '',
+                tag_count INTEGER NOT NULL DEFAULT 0,
+                views INTEGER NOT NULL DEFAULT 0,
+                faves INTEGER NOT NULL DEFAULT 0,
+                comments INTEGER NOT NULL DEFAULT 0,
+                license TEXT NOT NULL DEFAULT '',
+                media TEXT NOT NULL DEFAULT 'photo',
+                date_taken REAL,
+                date_taken_year INTEGER,
+                date_uploaded REAL,
+                latitude REAL,
+                longitude REAL,
+                has_geo INTEGER NOT NULL DEFAULT 0,
+                original_secret TEXT,
+                original_format TEXT,
+                original_width INTEGER,
+                original_height INTEGER,
+                urls_json TEXT NOT NULL DEFAULT '{}',
+                exif_camera TEXT NOT NULL DEFAULT '',
+                exif_lens TEXT NOT NULL DEFAULT '',
+                exif_focal REAL,
+                exif_aperture REAL,
+                exif_iso INTEGER,
+                exif_has INTEGER NOT NULL DEFAULT 0,
+                vision_summary TEXT NOT NULL DEFAULT '',
+                vision_title TEXT NOT NULL DEFAULT '',
+                vision_tags_json TEXT NOT NULL DEFAULT '[]',
+                vision_subjects_json TEXT NOT NULL DEFAULT '[]',
+                vision_quality TEXT NOT NULL DEFAULT '',
+                vision_notes TEXT NOT NULL DEFAULT '',
+                vision_model TEXT NOT NULL DEFAULT '',
+                vision_input_tokens INTEGER NOT NULL DEFAULT 0,
+                vision_output_tokens INTEGER NOT NULL DEFAULT 0,
+                vision_has INTEGER NOT NULL DEFAULT 0,
+                updated_at REAL NOT NULL DEFAULT 0,
+                place_name TEXT NOT NULL DEFAULT '',
+                place_city TEXT NOT NULL DEFAULT '',
+                place_region TEXT NOT NULL DEFAULT '',
+                place_country TEXT NOT NULL DEFAULT ''
+            );
+            CREATE TABLE albums (
+                id TEXT PRIMARY KEY, title TEXT NOT NULL DEFAULT '', description TEXT NOT NULL DEFAULT '',
+                photo_count INTEGER NOT NULL DEFAULT 0, video_count INTEGER NOT NULL DEFAULT 0,
+                primary_photo_id TEXT NOT NULL DEFAULT '', secret TEXT NOT NULL DEFAULT '',
+                server TEXT NOT NULL DEFAULT '', sort_order INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE TABLE album_photos (
+                album_id TEXT NOT NULL, photo_id TEXT NOT NULL, position INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (album_id, photo_id), FOREIGN KEY (album_id) REFERENCES albums(id) ON DELETE CASCADE
+            );
+            CREATE TABLE photo_embeddings (
+                photo_id TEXT PRIMARY KEY, revision INTEGER NOT NULL DEFAULT 2, dims INTEGER NOT NULL,
+                vector BLOB NOT NULL, updated_at REAL NOT NULL DEFAULT 0
+            );
+            CREATE VIRTUAL TABLE photos_fts USING fts5(
+                photo_id UNINDEXED, title, description, tags, exif_camera, exif_lens, vision_text,
+                tokenize='unicode61 remove_diacritics 2'
+            );
+            INSERT INTO photos (id, title, description, tags_json, tags_text, tag_count, exif_camera, exif_has)
+            VALUES ('legacy-1', 'IMG_2048.JPG', 'Sunset on the canal', '["New York","Café"]', 'New York Café', 2, 'Nikon Z 7', 1);
+            INSERT INTO photos (id, title, description, tags_json, tags_text, tag_count, exif_has)
+            VALUES ('legacy-2', 'No Exif Shot', '', '["canal"]', 'canal', 1, 0);
+            INSERT INTO photos_fts (photo_id, title, description, tags, exif_camera, exif_lens, vision_text)
+            VALUES ('legacy-1', 'IMG_2048.JPG', 'Sunset on the canal', 'New York Café', 'Nikon Z 7', '', '');
+            PRAGMA user_version = 3;
+        """
+        #expect(sqlite3_exec(db, v3SQL, nil, nil, nil) == SQLITE_OK)
+        sqlite3_close_v2(db)
+
+        // Open with LibraryIndex -> triggers transactional v3 -> v4 migration.
+        let index = LibraryIndex(fileURL: dbURL)
+        #expect(try await index.schemaVersionValue() == 4)
+
+        // 1. Rebuilt rowid FTS5 finds both migrated photos with prefix & diacritic matching
+        var f = PhotoFilter()
+        f.text = "cana"
+        #expect(Set(try await index.search(scope: .all, filter: f).photos.map(\.id)) == ["legacy-1", "legacy-2"])
+        f.text = "suns"
+        #expect(try await index.search(scope: .all, filter: f).photos.map(\.id) == ["legacy-1"])
+
+        // 2. Backfilled photo_tags supports exact multi-word, Unicode, and >500 chunked tag lookups
+        let nyHits = try await index.photos(withAnyTag: ["new york"])
+        #expect(nyHits.map(\.id) == ["legacy-1"])
+        let cafeHits = try await index.photos(withAnyTag: ["café"])
+        #expect(cafeHits.map(\.id) == ["legacy-1"])
+        let largeTagQuery = (0..<600).map { "synthetic_\($0)" } + ["café"]
+        let chunkedTagHits = try await index.photos(withAnyTag: largeTagQuery)
+        #expect(chunkedTagHits.map(\.id) == ["legacy-1"])
+        #expect(Set(try await index.tagCounts().map(\.tag)) == ["New York", "Café", "canal"])
+
+        // 3. Backfilled exif_checked marks legacy-1 checked and legacy-2 unchecked
+        #expect(try await index.exifCheckedPhotoIDs() == ["legacy-1"])
+        #expect(try await index.uncheckedExifPhotoIDs() == ["legacy-2"])
+
+        // 4. Backfilled title_norm finds duplicate for IMG_2048_copy.jpg via indexed range query
+        let dupMatches = try await index.findPotentialUploadDuplicates(for: [
+            LocalUploadFingerprint(url: tempDir.appendingPathComponent("IMG_2048_copy.jpg"), titleStem: "IMG_2048_copy"),
+        ])
+        #expect(dupMatches.values.first?.first?.photo.id == "legacy-1")
+
+        // 5. File permissions hardened to 0o600 on sqlite, -wal, -shm and 0o700 on directory
+        let fm = FileManager.default
+        let dirPerms = (try fm.attributesOfItem(atPath: tempDir.path)[.posixPermissions] as? NSNumber)?.intValue
+        #expect(dirPerms == 0o700)
+        let dbPerms = (try fm.attributesOfItem(atPath: dbURL.path)[.posixPermissions] as? NSNumber)?.intValue
+        #expect(dbPerms == 0o600)
+        for suffix in ["-wal", "-shm"] {
+            let path = dbURL.path + suffix
+            if fm.fileExists(atPath: path) {
+                let perms = (try fm.attributesOfItem(atPath: path)[.posixPermissions] as? NSNumber)?.intValue
+                #expect(perms == 0o600)
+            }
+        }
+
+        // 6. clear() wipes all tables including photo_tags & photo_exif and preserves 0o600 permissions
+        try await index.saveExifEntries([ExifEntry(tag: "ISO", raw: "100")], for: "legacy-1")
+        try await index.clear()
+        #expect(try await index.stats().photoCount == 0)
+        #expect(try await index.tagCounts().isEmpty)
+        #expect(try await index.exifEntryCount() == 0)
+        let postClearPerms = (try fm.attributesOfItem(atPath: dbURL.path)[.posixPermissions] as? NSNumber)?.intValue
+        #expect(postClearPerms == 0o600)
+    }
+
+    @Test("Field-level write-through updates preserve unrelated columns and keep FTS5, photo_tags, and places in sync")
+    func fieldLevelUpdatesAndBatchOperations() async throws {
+        let index = LibraryIndex(inMemory: true)
+        let originalDateTaken = try #require(Photo.parseDateTaken("2024-05-01 10:00:00"))
+        let originalUpload = Date(timeIntervalSince1970: 1_714_600_000)
+
+        let p1 = Photo(
+            id: "f1",
+            title: "Original Title",
+            description: "Original Description",
+            isPublic: true,
+            isFriend: false,
+            isFamily: false,
+            tags: ["oldtag"],
+            license: "0",
+            dateTaken: originalDateTaken,
+            dateUploaded: originalUpload,
+            latitude: 35.0116,
+            longitude: 135.7681
+        )
+        try await index.upsertPhotos([p1])
+        try await index.updateExif(["f1": [ExifEntry(tag: "Make", raw: "Leica"), ExifEntry(tag: "Model", raw: "M11")]])
+        try await index.updatePlaces(["f1": PlaceInfo(city: "Kyoto", country: "Japan")])
+
+        // 1. updatePhotoMeta updates title, title_norm, description, and FTS5 without wiping EXIF or tags
+        try await index.updatePhotoMeta(photoID: "f1", title: "Harbour_Glow.jpg", description: "Golden hour reflections")
+        let afterMeta = try #require(try await index.photo(id: "f1"))
+        #expect(afterMeta.title == "Harbour_Glow.jpg")
+        #expect(afterMeta.description == "Golden hour reflections")
+        #expect(afterMeta.tags == ["oldtag"])
+        var f = PhotoFilter()
+        f.text = "reflections camera:leica"
+        #expect(try await index.search(scope: .all, filter: f).photos.map(\.id) == ["f1"])
+
+        // 2. updatePhotoTags updates tags, photo_tags, and FTS5 cleanly
+        try await index.updatePhotoTags(photoID: "f1", tags: ["new york", "twilight"])
+        #expect(try await index.photos(withAnyTag: ["oldtag"]).isEmpty)
+        #expect(try await index.photos(withAnyTag: ["new york"]).map(\.id) == ["f1"])
+        #expect(try await index.tagCounts().map(\.tag) == ["new york", "twilight"])
+
+        // 3. updatePhotoVisibility
+        try await index.updatePhotoVisibility(photoID: "f1", isPublic: false, isFriend: true, isFamily: true)
+        let afterVis = try #require(try await index.photo(id: "f1"))
+        #expect(afterVis.isPublic == false)
+        #expect(afterVis.isFriend == true)
+        #expect(afterVis.isFamily == true)
+
+        // 4. updatePhotoDates updates dateTaken while preserving dateUploaded when nil
+        let shiftedTaken = try #require(Photo.parseDateTaken("2025-07-04 18:00:00"))
+        try await index.updatePhotoDates(photoID: "f1", dateTaken: shiftedTaken, dateUploaded: nil)
+        let afterDates = try #require(try await index.photo(id: "f1"))
+        #expect(afterDates.dateTaken == shiftedTaken)
+        #expect(afterDates.dateUploaded == originalUpload)
+        f = PhotoFilter()
+        f.text = "year:2025"
+        #expect(try await index.search(scope: .all, filter: f).photos.map(\.id) == ["f1"])
+
+        // 5. updatePhotoLicense
+        try await index.updatePhotoLicense(photoID: "f1", license: "4")
+        #expect(try await index.photo(id: "f1")?.license == "4")
+
+        // 6. updatePhotoLocation: moving far away invalidates cached place; removing clears has_geo
+        try await index.updatePhotoLocation(photoID: "f1", latitude: 48.8566, longitude: 2.3522)
+        #expect(try await index.placeInfo(for: "f1") == nil)
+        let pins = try await index.geotaggedMapPins()
+        #expect(pins.count == 1)
+        #expect(pins[0].id == "f1")
+        #expect(pins[0].coordinate == GeoCoordinate(latitude: 48.8566, longitude: 2.3522))
+
+        try await index.updatePhotoLocation(photoID: "f1", latitude: nil, longitude: nil)
+        #expect(try await index.photo(id: "f1")?.hasLocation == false)
+        #expect(try await index.geotaggedMapPins().isEmpty)
+
+        // 7. saveVisionResults batches multiple photos atomically
+        let p2 = Photo(id: "f2", title: "Second")
+        try await index.upsertPhotos([p2])
+        try await index.saveVisionResults([
+            VisionResult(
+                photo: p1,
+                analysis: VisionAnalysis(summary: "Blue sailboat on calm sea", suggestedTitle: "Calm Sea", suggestedTags: ["boat"], subjects: ["sailboat"], quality: "Crisp", notes: ""),
+                model: "test-model", inputTokens: 100, outputTokens: 20
+            ),
+            VisionResult(
+                photo: p2,
+                analysis: VisionAnalysis(summary: "Snowy alpine peak", suggestedTitle: "Alpine Peak", suggestedTags: ["snow"], subjects: ["peak"], quality: "Sharp", notes: ""),
+                model: "test-model", inputTokens: 100, outputTokens: 20
+            ),
+        ])
+        #expect(try await index.stats().visionIndexedCount == 2)
+        f = PhotoFilter()
+        f.text = "sailboat"
+        #expect(try await index.search(scope: .all, filter: f).photos.map(\.id) == ["f1"])
+    }
+
+    @Test("Parameterized addPhoto resists SQL injection, NUL bytes round-trip safely, and non-finite embeddings are rejected")
+    func sqliteSecurityAndIntegrityGuards() async throws {
+        let index = LibraryIndex(inMemory: true)
+        let trickyAlbumID = "alb'1\"); DELETE FROM photos; --"
+        let album = Album(id: trickyAlbumID, title: "Tricky Album")
+        let photo = Photo(id: "sec1", title: "Safe\0Title", description: "Line\0Two", tags: ["safe"])
+        try await index.upsertPhotos([photo])
+        try await index.replaceAlbums([album])
+
+        try await index.addPhoto("sec1", toAlbum: trickyAlbumID)
+        try await index.addPhoto("sec2", toAlbum: trickyAlbumID)
+
+        // Photo table intact, both items added sequentially with positions 0 and 1.
+        #expect(try await index.stats().photoCount == 1)
+        #expect(try await index.photoIDs(inAlbum: trickyAlbumID) == ["sec1", "sec2"])
+
+        // Embedded NUL byte preserved via explicit UTF-8 byte length binding & reading.
+        let reloaded = try #require(try await index.photo(id: "sec1"))
+        #expect(reloaded.title == "Safe\0Title")
+        #expect(reloaded.description == "Line\0Two")
+
+        // FTS5 search with NUL byte in term does not error.
+        var f = PhotoFilter()
+        f.text = "sa\0fe"
+        _ = try await index.search(scope: .all, filter: f)
+
+        // Non-finite embedding vectors (NaN / Inf) are never persisted or loaded.
+        try await index.saveEmbeddings([
+            "sec1": VisualFeatureExtractor.Embedding(revision: 2, vector: [0.5, .nan, 0.2]),
+            "sec2": VisualFeatureExtractor.Embedding(revision: 2, vector: [0.6, 0.8]),
+        ])
+        let loadedEmb = try await index.loadEmbeddings(for: ["sec1", "sec2"])
+        #expect(loadedEmb["sec1"] == nil)
+        #expect(loadedEmb["sec2"] == [0.6, 0.8])
+    }
+
+    @Test("ExifCache migrates legacy exif-cache.json into SQLite photo_exif, deletes legacy file, and enforces 0o600 in standalone mode")
+    func exifCacheSQLiteMigrationAndPermissions() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("flickrino-exif-mig-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let dbURL = tempDir.appendingPathComponent("library.sqlite")
+        let legacyJSON = tempDir.appendingPathComponent("exif-cache.json")
+
+        // Seed legacy exif-cache.json with one real EXIF entry and one empty (hidden EXIF) entry.
+        let legacyPayload: [String: [ExifEntry]] = [
+            "p1": [
+                ExifEntry(tag: "Make", raw: "FUJIFILM"),
+                ExifEntry(tag: "Model", raw: "X-T5"),
+                ExifEntry(tag: "ISO", raw: "800"),
+            ],
+            "p2": [],
+        ]
+        try JSONEncoder().encode(legacyPayload).write(to: legacyJSON)
+        #expect(FileManager.default.fileExists(atPath: legacyJSON.path))
+
+        let index = LibraryIndex(fileURL: dbURL)
+        try await index.upsertPhotos([
+            Photo(id: "p1", title: "Fuji Shot"),
+            Photo(id: "p2", title: "Hidden Exif Shot"),
+            Photo(id: "p3", title: "Unfetched Shot"),
+        ])
+
+        let cache = ExifCache(libraryIndex: index, legacyFileURL: legacyJSON)
+
+        // First access migrates legacy JSON into SQLite and removes the legacy JSON file.
+        let p1Exif = await cache.cached("p1")
+        #expect(p1Exif?.count == 3)
+        #expect(await cache.cached("p2") == [])
+        #expect(await cache.cached("p3") == nil)
+        #expect(await cache.count == 2)
+        #expect(!FileManager.default.fileExists(atPath: legacyJSON.path))
+
+        // SQLite photos table + FTS5 + exif_checked were updated atomically during migration.
+        #expect(try await index.exifCheckedPhotoIDs() == ["p1", "p2"])
+        #expect(try await index.uncheckedExifPhotoIDs() == ["p3"])
+        var f = PhotoFilter()
+        f.text = "camera:fujifilm iso:800"
+        #expect(try await index.search(scope: .all, filter: f).photos.map(\.id) == ["p1"])
+
+        // clear() wipes photo_exif and resets exif_checked + FTS5
+        await cache.clear()
+        #expect(await cache.count == 0)
+        #expect(try await index.exifCheckedPhotoIDs().isEmpty)
+        #expect(try await index.search(scope: .all, filter: f).photos.isEmpty)
+
+        // Standalone JSON mode enforces 0o600 file permissions via SecureFileIO
+        let standaloneURL = tempDir.appendingPathComponent("standalone/exif.json")
+        let standalone = ExifCache(fileURL: standaloneURL)
+        await standalone.store([ExifEntry(tag: "ISO", raw: "200")], for: "s1")
+        await standalone.save()
+        let perms = (try FileManager.default.attributesOfItem(atPath: standaloneURL.path)[.posixPermissions] as? NSNumber)?.intValue
+        #expect(perms == 0o600)
+    }
+
+    @Test("LibrarySyncer runs full sync, incremental recentlyUpdated sync, tracks lastSyncHadChanges, avoids PERF-2 EXIF rewrite loop, caps pages, and wipes on account switch")
     func fullAndIncrementalSync() async throws {
         let stage = Mutex(1)
+        let myPhotosPageCalls = Mutex<[Int]>([])
         let session = SyncMockURLProtocol.makeSession { request in
             let query = OAuth1.parseFormEncoded(request.url?.query ?? "")
             let method = query["method"] ?? ""
+            let page = Int(query["page"] ?? "1") ?? 1
             let currentStage = stage.withLock { $0 }
             let body: String
 
@@ -247,7 +724,17 @@ struct LibraryIndexTests {
             case "flickr.photosets.getList":
                 body = #"{"stat":"ok","photosets":{"page":1,"pages":1,"photoset":[{"id":"a1","title":{"_content":"Trip"},"photos":1,"videos":0,"primary":"10","secret":"s","server":"1"}]}}"#
             case "flickr.people.getPhotos":
-                body = #"{"stat":"ok","photos":{"page":1,"pages":1,"total":2,"photo":[{"id":"10","owner":"42@N00","secret":"s","server":"1","title":"Beach","tags":"ocean","views":"50"},{"id":"20","owner":"42@N00","secret":"s","server":"1","title":"Mountain","tags":"hike","views":"10"}]}}"#
+                myPhotosPageCalls.withLock { $0.append(page) }
+                if currentStage == 4 {
+                    // Simulate adversarial remote server claiming 1,000,000,000 pages with empty page 2!
+                    if page == 1 {
+                        body = #"{"stat":"ok","photos":{"page":1,"pages":1000000000,"total":1,"photo":[{"id":"99","owner":"99@N00","secret":"s","server":"1","title":"Other Account","tags":"other","views":"1"}]}}"#
+                    } else {
+                        body = #"{"stat":"ok","photos":{"page":2,"pages":1000000000,"total":1,"photo":[]}}"#
+                    }
+                } else {
+                    body = #"{"stat":"ok","photos":{"page":1,"pages":1,"total":2,"photo":[{"id":"10","owner":"42@N00","secret":"s","server":"1","title":"Beach","tags":"ocean","views":"50"},{"id":"20","owner":"42@N00","secret":"s","server":"1","title":"Mountain","tags":"hike","views":"10"}]}}"#
+                }
             case "flickr.photosets.getPhotos":
                 body = #"{"stat":"ok","photoset":{"page":1,"pages":1,"photo":[{"id":"10"}]}}"#
             case "flickr.photos.recentlyUpdated":
@@ -270,21 +757,52 @@ struct LibraryIndexTests {
             session: session
         )
         let index = LibraryIndex(inMemory: true)
+        let exifCache = ExifCache(libraryIndex: index)
+        // Seed one real EXIF and one empty EXIF to verify PERF-2 does not trigger infinite re-indexing!
+        await exifCache.store([ExifEntry(tag: "ISO", raw: "400")], for: "10")
+        await exifCache.store([], for: "20")
 
-        // First run: full sync
-        let stats1 = try await LibrarySyncer.sync(client: client, index: index) { _ in }
+        // Stage 1: full sync
+        let stats1 = try await LibrarySyncer.sync(client: client, index: index, exifCache: exifCache) { _ in }
         #expect(stats1.photoCount == 2)
         #expect(stats1.albumCount == 1)
         #expect(stats1.lastFullSync != nil)
+        #expect(stats1.lastSyncHadChanges == true)
+        #expect(stats1.exifIndexedCount == 1)
+        #expect(try await index.exifCheckedPhotoIDs() == ["10", "20"])
 
-        // Second run: incremental sync via recentlyUpdated picks up photo 30
+        // Stage 2: incremental sync via recentlyUpdated picks up photo 30 -> lastSyncHadChanges == true
         stage.withLock { $0 = 2 }
-        let stats2 = try await LibrarySyncer.sync(client: client, index: index) { _ in }
+        let stats2 = try await LibrarySyncer.sync(client: client, index: index, exifCache: exifCache) { _ in }
         #expect(stats2.photoCount == 3)
+        #expect(stats2.lastSyncHadChanges == true)
 
         var filter = PhotoFilter()
         filter.text = "fresh"
         let freshHit = try await index.search(scope: .all, filter: filter)
         #expect(freshHit.photos.map(\.id) == ["30"])
+
+        // Stage 3: no-op incremental sync (0 updates, unchanged albums, photo 20 already marked exif_checked=1)
+        stage.withLock { $0 = 3 }
+        let stats3 = try await LibrarySyncer.sync(client: client, index: index, exifCache: exifCache) { _ in }
+        #expect(stats3.photoCount == 3)
+        #expect(stats3.lastSyncHadChanges == false)
+
+        // Stage 4: account switch wipes both LibraryIndex and ExifCache, and stops early on empty page despite pages=1e9!
+        stage.withLock { $0 = 4 }
+        myPhotosPageCalls.withLock { $0.removeAll() }
+        let otherClient = FlickrClient(
+            app: FlickrAppCredentials(key: "k", secret: "s"),
+            token: FlickrAccessToken(token: "t2", secret: "ts2", userID: "99@N00", username: "alex", fullName: "Alex"),
+            permission: .read,
+            session: session
+        )
+        let stats4 = try await LibrarySyncer.sync(client: otherClient, index: index, exifCache: exifCache) { _ in }
+        #expect(stats4.userID == "99@N00")
+        #expect(stats4.photoCount == 1)
+        #expect(await exifCache.count == 0)
+        // Stopped early upon hitting empty page (far fewer than maxRemotePages = 10,000!).
+        let callsMade = myPhotosPageCalls.withLock { $0.count }
+        #expect(callsMade <= 5)
     }
 }

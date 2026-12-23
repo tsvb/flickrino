@@ -127,57 +127,161 @@ public enum TagTaxonomy {
 
         // 3. Typo / near-duplicate spelling detection (Damerau-Levenshtein on unique singular skeletons)
         // Represent each unique singular skeleton once (using its highest-count representative index)
-        // and bucket by length so we only compare plausible candidates.
+        // with precomputed digit splits so `differsOnlyByDigits` allocates zero arrays per pair.
         struct Rep {
             let index: Int
+            let text: String
             let chars: [Character]
             let length: Int
-            let isNumericOnly: Bool
+            let hasDigits: Bool
+            let nonDigits: [Character]
+            let digits: [Character]
         }
-        var repsByLength: [Int: [Rep]] = [:]
+
+        var allReps: [Rep] = []
+        allReps.reserveCapacity(bySingular.count)
+
         for (sing, group) in bySingular {
             guard sing.count >= 5 else { continue }
             // Skip pure numbers / years / ISO values (e.g. "2024" vs "2025", "10000" vs "10001")
-            let numericOnly = sing.allSatisfy(\.isNumber)
-            guard !numericOnly else { continue }
+            guard !sing.allSatisfy(\.isNumber) else { continue }
             let repIdx = group.max { items[$0].count < items[$1].count } ?? group[0]
             let chars = Array(sing)
-            repsByLength[chars.count, default: []].append(Rep(
+            var nonDigits: [Character] = []
+            var digits: [Character] = []
+            nonDigits.reserveCapacity(chars.count)
+            for ch in chars {
+                if ch.isNumber {
+                    digits.append(ch)
+                } else {
+                    nonDigits.append(ch)
+                }
+            }
+            allReps.append(Rep(
                 index: repIdx,
+                text: sing,
                 chars: chars,
                 length: chars.count,
-                isNumericOnly: false
+                hasDigits: !digits.isEmpty,
+                nonDigits: nonDigits,
+                digits: digits
             ))
         }
 
-        let lengths = repsByLength.keys.sorted()
-        for lenA in lengths {
-            guard let listA = repsByLength[lenA] else { continue }
-            // Compare within same length and lenA + 1 (distance 1), or lenA + 2 for long tags (>= 9 chars)
-            let maxDelta = lenA >= 9 ? 2 : 1
-            for delta in 0...maxDelta {
-                let lenB = lenA + delta
-                guard let listB = repsByLength[lenB] else { continue }
+        // Reusable DP scratch buffers for banded Damerau-Levenshtein (`maxDistance >= 2`)
+        var prevPrevBuf: [Int] = []
+        var prevBuf: [Int] = []
+        var currBuf: [Int] = []
 
-                for aIdx in 0..<listA.count {
-                    let a = listA[aIdx]
-                    let startB = (delta == 0) ? (aIdx + 1) : 0
-                    for bIdx in startB..<listB.count {
-                        let b = listB[bIdx]
-                        let maxDist = (min(a.length, b.length) >= 9) ? 2 : 1
-                        // Fast reject: first two characters must share at least one character for typos
-                        if a.chars[0] != b.chars[0]
-                            && !(a.length >= 2 && b.length >= 2 && a.chars[0] == b.chars[1] && a.chars[1] == b.chars[0]) {
-                            continue
+        func differsOnlyByDigits(_ a: Rep, _ b: Rep) -> Bool {
+            guard a.hasDigits || b.hasDigits else { return false }
+            return a.nonDigits == b.nonDigits && a.digits != b.digits
+        }
+
+        func passesFirstCharGuard(_ a: Rep, _ b: Rep) -> Bool {
+            if a.chars[0] == b.chars[0] { return true }
+            return a.length >= 2 && b.length >= 2 && a.chars[0] == b.chars[1] && a.chars[1] == b.chars[0]
+        }
+
+        func checkTypoPair(_ a: Rep, _ b: Rep, maxDist: Int) {
+            guard find(a.index) != find(b.index) else { return }
+            guard passesFirstCharGuard(a, b) else { return }
+            guard !differsOnlyByDigits(a, b) else { return }
+            let dist = damerauLevenshtein(
+                a.chars,
+                b.chars,
+                maxDistance: maxDist,
+                prevPrev: &prevPrevBuf,
+                prev: &prevBuf,
+                curr: &currBuf
+            )
+            if dist > 0 && dist <= maxDist {
+                union(a.index, b.index)
+                edgeKinds.append((a.index, .typo))
+            }
+        }
+
+        // 3a. Distance-1 SymSpell deletion index for all pairs with `min(lenA, lenB) <= 8` (`5...8` and `(8, 9)`).
+        var exactShortByText: [String: Int] = [:]
+        var byDeletion: [String: [Int]] = [:]
+        var longRepsByLengthAndFirst: [Int: [Character: [Int]]] = [:]
+
+        for repPos in 0..<allReps.count {
+            let rep = allReps[repPos]
+            if rep.length <= 8 {
+                exactShortByText[rep.text] = repPos
+            }
+            if rep.length >= 9 {
+                longRepsByLengthAndFirst[rep.length, default: [:]][rep.chars[0], default: []].append(repPos)
+            }
+        }
+
+        var deletionChars: [Character] = []
+        deletionChars.reserveCapacity(16)
+        for repPos in 0..<allReps.count {
+            let rep = allReps[repPos]
+            guard rep.length <= 9 else { continue }
+            let len = rep.length
+            for skip in 0..<len {
+                // Skip identical adjacent characters to avoid generating duplicate deletion keys
+                if skip > 0 && rep.chars[skip] == rep.chars[skip - 1] { continue }
+                deletionChars.removeAll(keepingCapacity: true)
+                if skip > 0 { deletionChars.append(contentsOf: rep.chars[0..<skip]) }
+                if skip + 1 < len { deletionChars.append(contentsOf: rep.chars[(skip + 1)..<len]) }
+                let delKey = String(deletionChars)
+
+                if let shorterPos = exactShortByText[delKey] {
+                    checkTypoPair(allReps[shorterPos], rep, maxDist: 1)
+                }
+                if len <= 8 {
+                    byDeletion[delKey, default: []].append(repPos)
+                }
+            }
+        }
+
+        for (_, bucket) in byDeletion where bucket.count >= 2 {
+            for i in 0..<bucket.count {
+                let a = allReps[bucket[i]]
+                for j in (i + 1)..<bucket.count {
+                    checkTypoPair(a, allReps[bucket[j]], maxDist: 1)
+                }
+            }
+        }
+
+        // 3b. Distance-2 banded evaluation for long tags (`lenA >= 9`, `lenB in lenA...(lenA + 2)`),
+        // bucketed by length and first character so only compatible prefixes are compared.
+        let longLengths = longRepsByLengthAndFirst.keys.sorted()
+        for lenA in longLengths {
+            guard let groupsA = longRepsByLengthAndFirst[lenA] else { continue }
+            for delta in 0...2 {
+                let lenB = lenA + delta
+                guard let groupsB = longRepsByLengthAndFirst[lenB] else { continue }
+
+                for (firstCharA, listA) in groupsA {
+                    // Same first character
+                    if let sameFirstB = groupsB[firstCharA] {
+                        for aIdx in 0..<listA.count {
+                            let a = allReps[listA[aIdx]]
+                            let startB = (delta == 0) ? (aIdx + 1) : 0
+                            for bIdx in startB..<sameFirstB.count {
+                                checkTypoPair(a, allReps[sameFirstB[bIdx]], maxDist: 2)
+                            }
                         }
-                        // Also avoid pairing tags that differ only by trailing digits (e.g. "trip2023" vs "trip2024")
-                        if differsOnlyByDigits(a.chars, b.chars) {
-                            continue
-                        }
-                        let dist = damerauLevenshtein(a.chars, b.chars, maxDistance: maxDist)
-                        if dist > 0 && dist <= maxDist {
-                            union(a.index, b.index)
-                            edgeKinds.append((a.index, .typo))
+                    }
+
+                    // Transposed first two characters (`a[0] == b[1] && a[1] == b[0]`, `a[0] != a[1]`)
+                    for aPos in listA {
+                        let a = allReps[aPos]
+                        let secondCharA = a.chars[1]
+                        guard secondCharA != firstCharA else { continue }
+                        // For `delta == 0`, only inspect one direction (`firstCharA < secondCharA`)
+                        if delta == 0 && !(firstCharA < secondCharA) { continue }
+                        guard let swappedFirstB = groupsB[secondCharA] else { continue }
+                        for bPos in swappedFirstB {
+                            let b = allReps[bPos]
+                            if b.chars[1] == firstCharA {
+                                checkTypoPair(a, b, maxDist: 2)
+                            }
                         }
                     }
                 }
@@ -235,15 +339,14 @@ public enum TagTaxonomy {
             ))
         }
 
-        // Sort by total variant impact (most affected photos first), then canonical name
-        groups.sort { lhs, rhs in
-            if lhs.variantAssignmentCount != rhs.variantAssignmentCount {
-                return lhs.variantAssignmentCount > rhs.variantAssignmentCount
+        // Precompute `variantAssignmentCount` once before sorting (Schwartzian transform)
+        let scored = groups.map { (group: $0, impact: $0.variantAssignmentCount) }
+        return scored.sorted { lhs, rhs in
+            if lhs.impact != rhs.impact {
+                return lhs.impact > rhs.impact
             }
-            return lhs.suggestedCanonical.localizedCaseInsensitiveCompare(rhs.suggestedCanonical) == .orderedAscending
-        }
-
-        return groups
+            return lhs.group.suggestedCanonical.localizedCaseInsensitiveCompare(rhs.group.suggestedCanonical) == .orderedAscending
+        }.map(\.group)
     }
 
     /// Plans a global rename or merge of `sourceTags` into `canonicalTag` across `photos`.
@@ -366,37 +469,119 @@ public enum TagTaxonomy {
 
     /// Bounded Optimal String Alignment (Damerau-Levenshtein) distance with early exit above `maxDistance`.
     public static func damerauLevenshtein(_ a: [Character], _ b: [Character], maxDistance: Int) -> Int {
+        var prevPrev: [Int] = []
+        var prev: [Int] = []
+        var curr: [Int] = []
+        return damerauLevenshtein(a, b, maxDistance: maxDistance, prevPrev: &prevPrev, prev: &prev, curr: &curr)
+    }
+
+    /// Banded Optimal String Alignment (Damerau-Levenshtein) using O(L) fast path for `maxDistance <= 1`
+    /// and banded diagonal evaluation (`width = 2 * maxDistance + 1`) with reusable scratch buffers otherwise.
+    private static func damerauLevenshtein(
+        _ a: [Character],
+        _ b: [Character],
+        maxDistance: Int,
+        prevPrev: inout [Int],
+        prev: inout [Int],
+        curr: inout [Int]
+    ) -> Int {
         let m = a.count
         let n = b.count
-        if abs(m - n) > maxDistance { return maxDistance + 1 }
+        let inf = maxDistance + 1
+        guard maxDistance >= 0 else { return inf }
+        if abs(m - n) > maxDistance { return inf }
         if m == 0 { return n }
         if n == 0 { return m }
+        if maxDistance == 0 { return a == b ? 0 : 1 }
 
-        var prevPrev = [Int](repeating: 0, count: n + 1)
-        var prev = Array(0...n)
-        var curr = [Int](repeating: 0, count: n + 1)
+        // Exact O(L) zero-allocation check for `maxDistance == 1`
+        if maxDistance == 1 {
+            let minLen = min(m, n)
+            var i = 0
+            while i < minLen && a[i] == b[i] {
+                i += 1
+            }
+            if i == minLen {
+                return abs(m - n)
+            }
+            if m == n {
+                // Single substitution at `i`
+                var k = i + 1
+                while k < m && a[k] == b[k] { k += 1 }
+                if k == m { return 1 }
+                // Adjacent transposition at `(i, i + 1)`
+                if i + 1 < m && a[i] == b[i + 1] && a[i + 1] == b[i] {
+                    var t = i + 2
+                    while t < m && a[t] == b[t] { t += 1 }
+                    if t == m { return 1 }
+                }
+                return 2
+            } else if m > n {
+                // Single deletion from `a` at `i`
+                var k = i
+                while k < n && a[k + 1] == b[k] { k += 1 }
+                return k == n ? 1 : 2
+            } else {
+                // Single insertion into `a` (deletion from `b`) at `i`
+                var k = i
+                while k < m && a[k] == b[k + 1] { k += 1 }
+                return k == m ? 1 : 2
+            }
+        }
+
+        // Banded diagonal DP (`width = 2 * maxDistance + 1`) reusing caller's scratch buffers
+        let required = n + 1
+        if prevPrev.count < required {
+            prevPrev = [Int](repeating: inf, count: required)
+            prev = [Int](repeating: inf, count: required)
+            curr = [Int](repeating: inf, count: required)
+        }
+
+        let initHigh = min(n, maxDistance)
+        for j in 0...initHigh {
+            prev[j] = j
+        }
+        if initHigh + 1 <= n {
+            prev[initHigh + 1] = inf
+        }
 
         for i in 1...m {
-            curr[0] = i
-            var rowMin = curr[0]
-            for j in 1...n {
-                let cost = (a[i - 1] == b[j - 1]) ? 0 : 1
+            let jLow = max(1, i - maxDistance)
+            let jHigh = min(n, i + maxDistance)
+
+            if jLow == 1 {
+                curr[0] = i
+            } else {
+                curr[jLow - 1] = inf
+            }
+            if jHigh < n {
+                curr[jHigh + 1] = inf
+            }
+
+            var rowMin = (jLow == 1) ? i : inf
+            let ai = a[i - 1]
+            let aiPrev: Character? = i > 1 ? a[i - 2] : nil
+
+            for j in jLow...jHigh {
+                let cost = (ai == b[j - 1]) ? 0 : 1
                 var best = min(
                     prev[j] + 1,        // deletion
                     curr[j - 1] + 1,    // insertion
                     prev[j - 1] + cost  // substitution
                 )
-                if i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1] {
+                if let aiPrev, j > 1 && ai == b[j - 2] && aiPrev == b[j - 1] {
                     best = min(best, prevPrev[j - 2] + 1) // adjacent transposition
                 }
                 curr[j] = best
                 if best < rowMin { rowMin = best }
             }
-            if rowMin > maxDistance { return maxDistance + 1 }
+
+            if rowMin > maxDistance { return inf }
             swap(&prevPrev, &prev)
             swap(&prev, &curr)
         }
-        return prev[n]
+
+        return prev[n] <= maxDistance ? prev[n] : inf
     }
 
     private static func chooseCanonical(from sortedMembers: [TagCount]) -> String {
@@ -417,14 +602,5 @@ public enum TagTaxonomy {
         if tag.contains(" ") { score += 2 }
         if !tag.contains("_") && !tag.contains("-") { score += 1 }
         return score
-    }
-
-    /// Prevents numbered series tags like `day1`/`day2` or `trip2023`/`trip2024` from being flagged as typos.
-    private static func differsOnlyByDigits(_ a: [Character], _ b: [Character]) -> Bool {
-        let nonDigitsA = a.filter { !$0.isNumber }
-        let nonDigitsB = b.filter { !$0.isNumber }
-        let digitsA = a.filter(\.isNumber)
-        let digitsB = b.filter(\.isNumber)
-        return (!digitsA.isEmpty || !digitsB.isEmpty) && nonDigitsA == nonDigitsB && digitsA != digitsB
     }
 }

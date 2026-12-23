@@ -38,6 +38,161 @@ public struct LibraryAnalysis: Sendable {
 
 /// Turns a photo list plus its EXIF into the aggregates the Analyze tab renders.
 public enum MetadataAnalyzer {
+    private static let makeNoiseTokens: Set<String> = [
+        "corporation", "corp", "corp.", "company", "co.", "inc", "inc.", "imaging",
+    ]
+    private static let iso8601Style = Date.ISO8601FormatStyle()
+    private static let posixLocale = Locale(identifier: "en_US_POSIX")
+
+    private struct ExtractedExif {
+        var make: String = ""
+        var model: String = ""
+        var lens: String?
+        var focalLength: String?
+        var aperture: String?
+        var iso: String?
+        var shutter: String?
+        var orientation: String?
+
+        static func extract(from entries: [ExifEntry]) -> ExtractedExif {
+            var result = ExtractedExif()
+            var seenMake = false
+            var seenModel = false
+            var lensRank = Int.max
+            var focalRank = Int.max
+            var apertureRank = Int.max
+            var isoRank = Int.max
+            var shutterRank = Int.max
+
+            for entry in entries {
+                switch entry.tag {
+                case "Make":
+                    if !seenMake {
+                        seenMake = true
+                        result.make = entry.displayValue.trimmingCharacters(in: .whitespaces)
+                    }
+                case "Model":
+                    if !seenModel {
+                        seenModel = true
+                        result.model = entry.displayValue.trimmingCharacters(in: .whitespaces)
+                    }
+                case "LensModel":
+                    if lensRank > 0 {
+                        let v = entry.displayValue.trimmingCharacters(in: .whitespaces)
+                        if !v.isEmpty { result.lens = v; lensRank = 0 }
+                    }
+                case "Lens":
+                    if lensRank > 1 {
+                        let v = entry.displayValue.trimmingCharacters(in: .whitespaces)
+                        if !v.isEmpty { result.lens = v; lensRank = 1 }
+                    }
+                case "LensType":
+                    if lensRank > 2 {
+                        let v = entry.displayValue.trimmingCharacters(in: .whitespaces)
+                        if !v.isEmpty { result.lens = v; lensRank = 2 }
+                    }
+                case "LensID":
+                    if lensRank > 3 {
+                        let v = entry.displayValue.trimmingCharacters(in: .whitespaces)
+                        if !v.isEmpty { result.lens = v; lensRank = 3 }
+                    }
+                case "LensSpec":
+                    if lensRank > 4 {
+                        let v = entry.displayValue.trimmingCharacters(in: .whitespaces)
+                        if !v.isEmpty { result.lens = v; lensRank = 4 }
+                    }
+                case "FocalLength":
+                    if focalRank > 0 {
+                        let v = entry.displayValue.trimmingCharacters(in: .whitespaces)
+                        if !v.isEmpty { result.focalLength = v; focalRank = 0 }
+                    }
+                case "FocalLengthIn35mmFormat":
+                    if focalRank > 1 {
+                        let v = entry.displayValue.trimmingCharacters(in: .whitespaces)
+                        if !v.isEmpty { result.focalLength = v; focalRank = 1 }
+                    }
+                case "FNumber":
+                    if apertureRank > 0 {
+                        let v = entry.displayValue.trimmingCharacters(in: .whitespaces)
+                        if !v.isEmpty { result.aperture = v; apertureRank = 0 }
+                    }
+                case "ApertureValue":
+                    if apertureRank > 1 {
+                        let v = entry.displayValue.trimmingCharacters(in: .whitespaces)
+                        if !v.isEmpty { result.aperture = v; apertureRank = 1 }
+                    }
+                case "MaxApertureValue":
+                    if apertureRank > 2 {
+                        let v = entry.displayValue.trimmingCharacters(in: .whitespaces)
+                        if !v.isEmpty { result.aperture = v; apertureRank = 2 }
+                    }
+                case "ISO":
+                    if isoRank > 0 {
+                        let v = entry.displayValue.trimmingCharacters(in: .whitespaces)
+                        if !v.isEmpty { result.iso = v; isoRank = 0 }
+                    }
+                case "ISOSpeedRatings":
+                    if isoRank > 1 {
+                        let v = entry.displayValue.trimmingCharacters(in: .whitespaces)
+                        if !v.isEmpty { result.iso = v; isoRank = 1 }
+                    }
+                case "ISOSetting":
+                    if isoRank > 2 {
+                        let v = entry.displayValue.trimmingCharacters(in: .whitespaces)
+                        if !v.isEmpty { result.iso = v; isoRank = 2 }
+                    }
+                case "RecommendedExposureIndex":
+                    if isoRank > 3 {
+                        let v = entry.displayValue.trimmingCharacters(in: .whitespaces)
+                        if !v.isEmpty { result.iso = v; isoRank = 3 }
+                    }
+                case "ExposureTime":
+                    if shutterRank > 0 {
+                        let v = entry.displayValue.trimmingCharacters(in: .whitespaces)
+                        if !v.isEmpty { result.shutter = v; shutterRank = 0 }
+                    }
+                case "ShutterSpeed":
+                    if shutterRank > 1 {
+                        let v = entry.displayValue.trimmingCharacters(in: .whitespaces)
+                        if !v.isEmpty { result.shutter = v; shutterRank = 1 }
+                    }
+                case "ShutterSpeedValue":
+                    if shutterRank > 2 {
+                        let v = entry.displayValue.trimmingCharacters(in: .whitespaces)
+                        if !v.isEmpty { result.shutter = v; shutterRank = 2 }
+                    }
+                case "Orientation":
+                    if result.orientation == nil {
+                        result.orientation = entry.displayValue
+                    }
+                default:
+                    break
+                }
+            }
+            return result
+        }
+    }
+
+    private static func insertTop(
+        _ list: inout [Photo],
+        photo: Photo,
+        limit: Int,
+        score: (Photo) -> Int
+    ) {
+        let val = score(photo)
+        if list.count == limit, val <= score(list[limit - 1]) {
+            return
+        }
+        var idx = list.count
+        while idx > 0 && val > score(list[idx - 1]) {
+            idx -= 1
+        }
+        if list.count == limit {
+            list.removeLast()
+        }
+        list.insert(photo, at: idx)
+    }
+
     public static func analyze(photos: [Photo], exif: [String: [ExifEntry]]) -> LibraryAnalysis {
         var analysis = LibraryAnalysis()
         analysis.photoCount = photos.count
@@ -55,8 +210,14 @@ public enum MetadataAnalyzer {
         var tags: [String: Int] = [:]
         var isoNumbers: [Int] = []
 
-        var calendar = Calendar(identifier: .gregorian)
-        calendar.timeZone = .gmt
+        var topViewed: [Photo] = []
+        topViewed.reserveCapacity(12)
+        var topFaved: [Photo] = []
+        topFaved.reserveCapacity(12)
+        var earliestDate: Date?
+        var latestDate: Date?
+
+        let calendar = Photo.gmtCalendar
 
         for photo in photos {
             analysis.totalViews += photo.views
@@ -66,41 +227,45 @@ public enum MetadataAnalyzer {
             if photo.tags.isEmpty { analysis.untaggedCount += 1 }
             for tag in photo.tags { tags[tag, default: 0] += 1 }
 
+            insertTop(&topViewed, photo: photo, limit: 12, score: \.views)
+            insertTop(&topFaved, photo: photo, limit: 12, score: \.faves)
+
             if let taken = photo.dateTaken {
-                hours[calendar.component(.hour, from: taken), default: 0] += 1
-                months[calendar.component(.month, from: taken), default: 0] += 1
-                years[calendar.component(.year, from: taken), default: 0] += 1
+                let comps = calendar.dateComponents([.year, .month, .hour], from: taken)
+                if let h = comps.hour { hours[h, default: 0] += 1 }
+                if let m = comps.month { months[m, default: 0] += 1 }
+                if let y = comps.year { years[y, default: 0] += 1 }
+                if earliestDate == nil || taken < earliestDate! { earliestDate = taken }
+                if latestDate == nil || taken > latestDate! { latestDate = taken }
             }
 
-            let entries = exif[photo.id] ?? []
-            if !entries.isEmpty { analysis.withExif += 1 }
-            let lookup = Dictionary(entries.map { ($0.tag, $0) }, uniquingKeysWith: { first, _ in first })
+            if let entries = exif[photo.id], !entries.isEmpty {
+                analysis.withExif += 1
+                let fields = ExtractedExif.extract(from: entries)
 
-            let make = lookup["Make"]?.displayValue.trimmingCharacters(in: .whitespaces) ?? ""
-            let model = lookup["Model"]?.displayValue.trimmingCharacters(in: .whitespaces) ?? ""
-            if !model.isEmpty {
-                cameras[cameraName(make: make, model: model), default: 0] += 1
-            }
-
-            if let lens = firstValue(lookup, ["LensModel", "Lens", "LensType", "LensID", "LensSpec"]) {
-                lenses[lens, default: 0] += 1
-            }
-            if let value = firstValue(lookup, ["FocalLength", "FocalLengthIn35mmFormat"]) {
-                focal[normalizeFocalLength(value), default: 0] += 1
-            }
-            if let value = firstValue(lookup, ["FNumber", "ApertureValue", "MaxApertureValue"]) {
-                apertures[normalizeAperture(value), default: 0] += 1
-            }
-            if let value = firstValue(lookup, ["ISO", "ISOSpeedRatings", "ISOSetting", "RecommendedExposureIndex"]),
-               let number = Int(value.filter(\.isNumber)) {
-                isos["ISO \(number)", default: 0] += 1
-                isoNumbers.append(number)
-            }
-            if let value = firstValue(lookup, ["ExposureTime", "ShutterSpeed", "ShutterSpeedValue"]) {
-                shutters[value, default: 0] += 1
-            }
-            if let value = lookup["Orientation"]?.displayValue {
-                orientations[value, default: 0] += 1
+                if !fields.model.isEmpty {
+                    cameras[cameraName(make: fields.make, model: fields.model), default: 0] += 1
+                }
+                if let lens = fields.lens {
+                    lenses[lens, default: 0] += 1
+                }
+                if let value = fields.focalLength {
+                    focal[normalizeFocalLength(value), default: 0] += 1
+                }
+                if let value = fields.aperture {
+                    apertures[normalizeAperture(value), default: 0] += 1
+                }
+                if let value = fields.iso,
+                   let number = parsePositiveInt(from: value) {
+                    isos["ISO \(number)", default: 0] += 1
+                    isoNumbers.append(number)
+                }
+                if let value = fields.shutter {
+                    shutters[value, default: 0] += 1
+                }
+                if let value = fields.orientation {
+                    orientations[value, default: 0] += 1
+                }
             }
         }
 
@@ -113,24 +278,37 @@ public enum MetadataAnalyzer {
         analysis.orientations = top(orientations)
         analysis.tags = top(tags, limit: 40)
 
-        analysis.byHour = (0..<24).map { Tally(label: String(format: "%02d:00", $0), count: hours[$0] ?? 0) }
+        analysis.byHour = (0..<24).map { Tally(label: String(format: "%02d:00", locale: posixLocale, $0), count: hours[$0] ?? 0) }
         let monthNames = calendar.shortMonthSymbols
         analysis.byMonth = (1...12).map { Tally(label: monthNames[$0 - 1], count: months[$0] ?? 0) }
         analysis.byYear = years.keys.sorted().map { Tally(label: String($0), count: years[$0] ?? 0) }
 
-        analysis.mostViewed = Array(photos.sorted { $0.views > $1.views }.prefix(12))
-        analysis.mostFaved = Array(photos.sorted { $0.faves > $1.faves }.prefix(12))
+        analysis.mostViewed = topViewed
+        analysis.mostFaved = topFaved
 
         if !isoNumbers.isEmpty {
-            let sorted = isoNumbers.sorted()
-            analysis.medianISO = sorted[sorted.count / 2]
+            isoNumbers.sort()
+            analysis.medianISO = isoNumbers[isoNumbers.count / 2]
         }
 
-        let dates = photos.compactMap(\.dateTaken)
-        if let earliest = dates.min(), let latest = dates.max() {
+        if let earliest = earliestDate, let latest = latestDate {
             analysis.dateRange = (earliest, latest)
         }
         return analysis
+    }
+
+    private static func parsePositiveInt(from raw: String) -> Int? {
+        var value = 0
+        var sawDigit = false
+        for byte in raw.utf8 where byte >= 48 && byte <= 57 {
+            let digit = Int(byte - 48)
+            let (mul, overflow1) = value.multipliedReportingOverflow(by: 10)
+            let (sum, overflow2) = mul.addingReportingOverflow(digit)
+            guard !overflow1 && !overflow2 else { return nil }
+            value = sum
+            sawDigit = true
+        }
+        return sawDigit ? value : nil
     }
 
     /// Joins make and model without repeating the brand.
@@ -144,28 +322,21 @@ public enum MetadataAnalyzer {
         let brand = make.split(separator: " ").first.map(String.init) ?? make
         if model.lowercased().hasPrefix(brand.lowercased()) { return model }
 
-        let noise: Set<String> = ["corporation", "corp", "corp.", "company", "co.", "inc", "inc.", "imaging"]
         let trimmedMake = make
             .split(separator: " ")
-            .filter { !noise.contains($0.lowercased()) }
+            .filter { !makeNoiseTokens.contains($0.lowercased()) }
             .joined(separator: " ")
         let prefix = trimmedMake.isEmpty ? make : trimmedMake
         return "\(prefix) \(model)"
     }
 
-    private static func firstValue(_ lookup: [String: ExifEntry], _ tags: [String]) -> String? {
-        for tag in tags {
-            if let value = lookup[tag]?.displayValue.trimmingCharacters(in: .whitespaces), !value.isEmpty {
-                return value
-            }
-        }
-        return nil
-    }
-
     /// EXIF focal lengths arrive as "35", "35.0 mm", or the rational "350/10".
     static func normalizeFocalLength(_ raw: String) -> String {
-        if let mm = numericValue(raw) {
-            return mm == mm.rounded() ? "\(Int(mm))mm" : String(format: "%.1fmm", mm)
+        if let mm = numericValue(raw), mm.isFinite {
+            if mm == mm.rounded(), let intVal = NumericGuards.safeInt(mm) {
+                return "\(intVal)mm"
+            }
+            return String(format: "%.1fmm", locale: posixLocale, mm)
         }
         return raw
     }
@@ -174,8 +345,11 @@ public enum MetadataAnalyzer {
         let stripped = raw
             .replacingOccurrences(of: "f/", with: "", options: .caseInsensitive)
             .replacingOccurrences(of: "f", with: "", options: .caseInsensitive)
-        if let value = numericValue(stripped) {
-            return value == value.rounded() ? "f/\(Int(value))" : String(format: "f/%.1f", value)
+        if let value = numericValue(stripped), value.isFinite {
+            if value == value.rounded(), let intVal = NumericGuards.safeInt(value) {
+                return "f/\(intVal)"
+            }
+            return String(format: "f/%.1f", locale: posixLocale, value)
         }
         return raw
     }
@@ -187,9 +361,10 @@ public enum MetadataAnalyzer {
             let parts = trimmed.split(separator: "/")
             if parts.count == 2,
                let numerator = Double(parts[0].trimmingCharacters(in: .whitespaces)),
-               let denominator = Double(parts[1].trimmingCharacters(in: .whitespaces)),
-               denominator != 0 {
-                return numerator / denominator
+               let denominator = Double(parts[1].trimmingCharacters(in: .whitespaces)) {
+                guard numerator.isFinite, denominator.isFinite, denominator != 0 else { return nil }
+                let quotient = numerator / denominator
+                return quotient.isFinite ? quotient : nil
             }
         }
         guard let start = trimmed.firstIndex(where: { $0.isNumber }) else { return nil }
@@ -202,7 +377,8 @@ public enum MetadataAnalyzer {
             }
             return false
         }
-        return Double(digits)
+        guard let value = Double(digits), value.isFinite else { return nil }
+        return value
     }
 
     /// Ranks by frequency, then — for scales like ISO, aperture, or focal length — puts the
@@ -225,58 +401,95 @@ public enum MetadataAnalyzer {
 
     // MARK: - Export
 
+    private static func csvField(_ value: String) -> String {
+        if value.contains(",") || value.contains("\"") || value.contains("\n") || value.contains("\r") {
+            return "\"\(value.replacingOccurrences(of: "\"", with: "\"\""))\""
+        }
+        return value
+    }
+
+    /// Neutralizes CSV/spreadsheet formula injection (CWE-1236) for text cells before applying RFC 4180 quoting.
+    public static func csvTextField(_ value: String) -> String {
+        guard let first = value.first else { return "" }
+        let isDangerousStart: Bool
+        if first == "=" || first == "+" || first == "-" || first == "@" || first == "\t" || first == "\r" {
+            isDangerousStart = true
+        } else if let nonWS = value.first(where: { !$0.isWhitespace }) {
+            isDangerousStart = nonWS == "=" || nonWS == "+" || nonWS == "-" || nonWS == "@"
+        } else {
+            isDangerousStart = false
+        }
+        let safe = isDangerousStart ? "'" + value : value
+        return csvField(safe)
+    }
+
     /// Builds a CSV export of every analyzed photo along with key EXIF columns.
     public static func exportCSV(photos: [Photo], exif: [String: [ExifEntry]]) -> String {
-        var lines: [String] = [
-            "id,title,date_taken,date_uploaded,visibility,media,views,faves,comments,width,height,latitude,longitude,camera,lens,focal_length,aperture,iso,shutter_speed,tags"
-        ]
-        lines.reserveCapacity(photos.count + 1)
-
-        func csvField(_ value: String) -> String {
-            if value.contains(",") || value.contains("\"") || value.contains("\n") || value.contains("\r") {
-                return "\"\(value.replacingOccurrences(of: "\"", with: "\"\""))\""
-            }
-            return value
-        }
+        let header = "id,title,date_taken,date_uploaded,visibility,media,views,faves,comments,width,height,latitude,longitude,camera,lens,focal_length,aperture,iso,shutter_speed,tags"
+        var output = String()
+        output.reserveCapacity(header.utf8.count + photos.count * 160)
+        output.append(header)
 
         for photo in photos {
-            let entries = exif[photo.id] ?? []
-            let lookup = Dictionary(entries.map { ($0.tag, $0) }, uniquingKeysWith: { first, _ in first })
-            let make = lookup["Make"]?.displayValue.trimmingCharacters(in: .whitespaces) ?? ""
-            let model = lookup["Model"]?.displayValue.trimmingCharacters(in: .whitespaces) ?? ""
-            let camera = model.isEmpty ? "" : cameraName(make: make, model: model)
-            let lens = firstValue(lookup, ["LensModel", "Lens", "LensType", "LensID", "LensSpec"]) ?? ""
-            let focal = firstValue(lookup, ["FocalLength", "FocalLengthIn35mmFormat"]).map(normalizeFocalLength) ?? ""
-            let aperture = firstValue(lookup, ["FNumber", "ApertureValue", "MaxApertureValue"]).map(normalizeAperture) ?? ""
-            let iso = firstValue(lookup, ["ISO", "ISOSpeedRatings", "ISOSetting", "RecommendedExposureIndex"])
-                .flatMap { Int($0.filter(\.isNumber)) }.map(String.init) ?? ""
-            let shutter = firstValue(lookup, ["ExposureTime", "ShutterSpeed", "ShutterSpeedValue"]) ?? ""
+            let fields: ExtractedExif
+            if let entries = exif[photo.id], !entries.isEmpty {
+                fields = ExtractedExif.extract(from: entries)
+            } else {
+                fields = ExtractedExif()
+            }
+            let camera = fields.model.isEmpty ? "" : cameraName(make: fields.make, model: fields.model)
+            let lens = fields.lens ?? ""
+            let focal = fields.focalLength.map(normalizeFocalLength) ?? ""
+            let aperture = fields.aperture.map(normalizeAperture) ?? ""
+            let iso = fields.iso.flatMap(parsePositiveInt(from:)).map(String.init) ?? ""
+            let shutter = fields.shutter ?? ""
 
-            let row: [String] = [
-                photo.id,
-                photo.title,
-                photo.formattedDateTaken ?? "",
-                photo.dateUploaded?.ISO8601Format() ?? "",
-                photo.visibility.label,
-                photo.media,
-                String(photo.views),
-                String(photo.faves),
-                String(photo.comments),
-                photo.originalWidth.map(String.init) ?? "",
-                photo.originalHeight.map(String.init) ?? "",
-                photo.latitude.map { String(format: "%.6f", $0) } ?? "",
-                photo.longitude.map { String(format: "%.6f", $0) } ?? "",
-                camera,
-                lens,
-                focal,
-                aperture,
-                iso,
-                shutter,
-                photo.tags.joined(separator: "; "),
-            ]
-            lines.append(row.map(csvField).joined(separator: ","))
+            output.append("\n")
+            output.append(csvTextField(photo.id))
+            output.append(",")
+            output.append(csvTextField(photo.title))
+            output.append(",")
+            output.append(csvField(photo.formattedDateTaken ?? ""))
+            output.append(",")
+            output.append(csvField(photo.dateUploaded.map { iso8601Style.format($0) } ?? ""))
+            output.append(",")
+            output.append(csvField(photo.visibility.label))
+            output.append(",")
+            output.append(csvTextField(photo.media))
+            output.append(",")
+            output.append(String(photo.views))
+            output.append(",")
+            output.append(String(photo.faves))
+            output.append(",")
+            output.append(String(photo.comments))
+            output.append(",")
+            if let w = photo.originalWidth { output.append(String(w)) }
+            output.append(",")
+            if let h = photo.originalHeight { output.append(String(h)) }
+            output.append(",")
+            if let lat = photo.latitude, lat.isFinite {
+                output.append(String(format: "%.6f", locale: posixLocale, lat))
+            }
+            output.append(",")
+            if let lon = photo.longitude, lon.isFinite {
+                output.append(String(format: "%.6f", locale: posixLocale, lon))
+            }
+            output.append(",")
+            output.append(csvTextField(camera))
+            output.append(",")
+            output.append(csvTextField(lens))
+            output.append(",")
+            output.append(csvTextField(focal))
+            output.append(",")
+            output.append(csvTextField(aperture))
+            output.append(",")
+            output.append(iso)
+            output.append(",")
+            output.append(csvTextField(shutter))
+            output.append(",")
+            output.append(csvTextField(photo.tags.joined(separator: "; ")))
         }
-        return lines.joined(separator: "\n")
+        return output
     }
 
     /// Encodes the aggregated `LibraryAnalysis` summary as pretty-printed JSON.

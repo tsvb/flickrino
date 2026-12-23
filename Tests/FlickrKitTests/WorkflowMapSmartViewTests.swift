@@ -372,4 +372,222 @@ struct WorkflowMapSmartViewTests {
         #expect(fit.latitudeDelta > 10)
         #expect(fit.longitudeDelta > 100)
     }
+
+    @Test("UploadScanner rejects symlinks, non-file URLs, empty/oversized files, and enforces depth/file caps")
+    func uploadScannerSecurityAndBounds() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("flickrino-scan-sec-\(UUID().uuidString)", isDirectory: true)
+        let outside = fm.temporaryDirectory.appendingPathComponent("flickrino-scan-outside-\(UUID().uuidString)", isDirectory: true)
+        let deep = root.appendingPathComponent("L1/L2/L3", isDirectory: true)
+        try fm.createDirectory(at: deep, withIntermediateDirectories: true)
+        try fm.createDirectory(at: outside, withIntermediateDirectories: true)
+        defer {
+            try? fm.removeItem(at: root)
+            try? fm.removeItem(at: outside)
+        }
+
+        let valid1 = root.appendingPathComponent("valid1.jpg")
+        let valid2 = root.appendingPathComponent("valid2.jpg")
+        let deepImg = deep.appendingPathComponent("deep.jpg")
+        let emptyImg = root.appendingPathComponent("empty.jpg")
+        let bigImg = root.appendingPathComponent("oversized.jpg")
+        let outsideImg = outside.appendingPathComponent("secret.jpg")
+
+        try Data(repeating: 0xAA, count: 64).write(to: valid1)
+        try Data(repeating: 0xBB, count: 64).write(to: valid2)
+        try Data(repeating: 0xCC, count: 64).write(to: deepImg)
+        try Data().write(to: emptyImg)
+        try Data(repeating: 0xDD, count: 500).write(to: bigImg)
+        try Data(repeating: 0xEE, count: 64).write(to: outsideImg)
+
+        // Create symlinked file AND symlinked directory inside root pointing outside
+        let fileSymlink = root.appendingPathComponent("linked.jpg")
+        let dirSymlink = root.appendingPathComponent("linked_dir")
+        try fm.createSymbolicLink(at: fileSymlink, withDestinationURL: outsideImg)
+        try fm.createSymbolicLink(at: dirSymlink, withDestinationURL: outside)
+
+        let remoteURL = URL(string: "https://example.com/photo.jpg")!
+        let scanned = UploadScanner.scan(
+            urls: [remoteURL, fileSymlink, dirSymlink, root],
+            maxDepth: 2,
+            maxFiles: 100,
+            maxPhotoBytes: 256
+        )
+
+        // Should find ONLY valid1 and valid2 (rejecting remote URL, symlinks, empty, oversized > 256, and depth > 2)
+        #expect(Set(scanned.map { $0.url.lastPathComponent }) == ["valid1.jpg", "valid2.jpg"])
+
+        // maxFiles cap limits total discovered entries
+        let capped = UploadScanner.scan(urls: [root], maxFiles: 1, maxPhotoBytes: 256)
+        #expect(capped.count == 1)
+    }
+
+    @Test("Models validate coordinates, URLs, zero-allocation parseDateTaken, and finite DateShift bounds")
+    func modelsSecurityAndDateParsing() throws {
+        // Invalid coordinates rejected in both json and infoJSON initializers (SEC-11)
+        let badCoords = Photo(json: .object([
+            "id": .string("1"),
+            "latitude": .double(91.0),
+            "longitude": .double(10.0),
+        ]))
+        #expect(!badCoords.hasLocation)
+
+        let nanCoords = Photo(infoJSON: .object([
+            "id": .string("2"),
+            "location": .object([
+                "latitude": .string("NaN"),
+                "longitude": .string("10.0"),
+            ]),
+        ]))
+        #expect(!nanCoords.hasLocation)
+
+        // Photo.url(size:), Photo.webURL, and Album.coverURL reject SSRF / path injection (SEC-3, SEC-10)
+        let untrusted = Photo(
+            id: "123",
+            ownerID: "../../evil",
+            secret: "sec?x=1",
+            server: "65535",
+            originalSecret: "orig",
+            originalFormat: "jpg?evil=1",
+            urls: ["q": "https://evil.example/p.jpg", "o": "http://live.staticflickr.com/1/1_o.jpg"]
+        )
+        #expect(untrusted.url(size: .thumbnail) == nil)
+        #expect(untrusted.url(size: .original) == nil)
+        #expect(untrusted.webURL == nil)
+
+        let injectedID = Photo(id: "123?redirect=evil")
+        #expect(injectedID.webURL == nil)
+
+        let badAlbum = Album(id: "1", title: "Bad", primaryPhotoID: "../123", secret: "s", server: "1")
+        #expect(badAlbum.coverURL == nil)
+
+        // Zero-allocation parseDateTaken matches Foundation Gregorian GMT Calendar across century & leap boundaries
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = .gmt
+        let validDates = [
+            "1969-12-31 23:59:59",
+            "1970-01-01 00:00:00",
+            "1900-02-28 12:34:56",
+            "2000-02-29 23:59:59",
+            "2024-02-29 08:15:30",
+            "2026-03-14 18:22:05",
+            "2100-03-01 00:00:00",
+        ]
+        for raw in validDates {
+            let parsed = try #require(Photo.parseDateTaken(raw), "Expected valid date for \(raw)")
+            #expect(Photo.formatDateTaken(parsed) == raw)
+        }
+        // Invalid calendar dates must return nil
+        #expect(Photo.parseDateTaken("0000-00-00 00:00:00") == nil)
+        #expect(Photo.parseDateTaken("1900-02-29 12:00:00") == nil)
+        #expect(Photo.parseDateTaken("2023-02-29 12:00:00") == nil)
+        #expect(Photo.parseDateTaken("2024-04-31 12:00:00") == nil)
+        #expect(Photo.parseDateTaken("2024-13-01 00:00:00") == nil)
+        #expect(Photo.parseDateTaken("2024-01-01 24:00:00") == nil)
+
+        // DateShift handles NaN, Infinity, and Int.max without trapping
+        #expect(BulkMetadata.DateShift(offsetSeconds: .nan).isZero)
+        #expect(BulkMetadata.DateShift(offsetSeconds: .infinity).isZero)
+        #expect(BulkMetadata.DateShift(offsetSeconds: -.infinity).isZero)
+        let hugePos = BulkMetadata.DateShift(offsetSeconds: 1e30)
+        #expect(hugePos.direction == .forward && hugePos.days == 365_000)
+        let hugeNeg = BulkMetadata.DateShift(offsetSeconds: -1e30)
+        #expect(hugeNeg.direction == .backward && hugeNeg.days == 365_000)
+        let overflowShift = BulkMetadata.DateShift(days: Int.max, hours: Int.max)
+        #expect(overflowShift.magnitudeSeconds.isFinite)
+    }
+
+    @Test("PhotoMapClusterer guards invalid coordinates, clamps grid size, and handles huge unsorted buckets without losing representative")
+    func mapClustererGuardsAndLargeBuckets() throws {
+        var photos: [Photo] = [
+            Photo(id: "nan", latitude: .nan, longitude: 2.0),
+            Photo(id: "oob", latitude: 95.0, longitude: 200.0),
+        ]
+        // 320 co-located unsorted photos in one cell (> 256 threshold)
+        let baseDate = try #require(Photo.parseDateTaken("2024-01-01 00:00:00"))
+        for i in 0..<320 {
+            let offset = (i == 177) ? 999_999.0 : Double(i * 60)
+            photos.append(Photo(
+                id: "p-\(i)",
+                dateTaken: baseDate.addingTimeInterval(offset),
+                latitude: 48.8584,
+                longitude: 2.2945
+            ))
+        }
+
+        let clusters = PhotoMapClusterer.cluster(
+            photos: photos,
+            visibleRegion: .world,
+            gridColumns: 100_000,
+            gridRows: -5
+        )
+        #expect(clusters.count == 1)
+        #expect(clusters[0].photos.count == 320)
+        #expect(clusters[0].representativePhoto.id == "p-177")
+        #expect(clusters[0].id == "cluster-p-177-320")
+
+        let fit = try #require(PhotoMapClusterer.fitRegion(for: photos))
+        #expect(abs(fit.center.latitude - 48.8584) < 0.001)
+    }
+
+    @Test("MetadataAnalyzer prevents CSV formula injection, handles non-finite EXIF numbers, and computes single-pass top-12")
+    func metadataAnalyzerHardeningAndSinglePass() throws {
+        // Numeric safety on huge/infinite/zero-denominator EXIF strings
+        let hugeOverflowDigits = String(repeating: "9", count: 320) // Double overflows to +Infinity
+        #expect(MetadataAnalyzer.normalizeFocalLength(hugeOverflowDigits) == hugeOverflowDigits)
+        #expect(MetadataAnalyzer.normalizeFocalLength("1e300/1e-300") == "1e300/1e-300")
+        #expect(MetadataAnalyzer.normalizeFocalLength("50/0") == "50/0")
+        #expect(MetadataAnalyzer.normalizeAperture("f/\(hugeOverflowDigits)") == "f/\(hugeOverflowDigits)")
+        #expect(!MetadataAnalyzer.normalizeFocalLength("99999999999999999999999999").isEmpty)
+
+        // Direct csvTextField formula-injection checks including leading whitespace, tabs, and CR
+        #expect(MetadataAnalyzer.csvTextField("=SUM(A1:A2)") == "'=SUM(A1:A2)")
+        #expect(MetadataAnalyzer.csvTextField("  =HYPERLINK(\"http://evil\")") == "\"'  =HYPERLINK(\"\"http://evil\"\")\"")
+        #expect(MetadataAnalyzer.csvTextField("\t=1+1") == "'\t=1+1")
+        #expect(MetadataAnalyzer.csvTextField("\r=1+1") == "\"'\r=1+1\"")
+        #expect(MetadataAnalyzer.csvTextField("+1+1") == "'+1+1")
+        #expect(MetadataAnalyzer.csvTextField("-2+3") == "'-2+3")
+        #expect(MetadataAnalyzer.csvTextField("@SUM(1,2)") == "\"'@SUM(1,2)\"")
+
+        // CSV formula injection neutralization in full exportCSV (SEC-14)
+        let hostilePhoto = Photo(
+            id: "101",
+            title: "  =CMD|' /C calc'!A0",
+            tags: ["+SUM(1,2)", "normal"],
+            latitude: -33.8688,
+            longitude: -122.4194
+        )
+        let hostileExif: [String: [ExifEntry]] = [
+            "101": [
+                ExifEntry(tag: "Model", raw: "@HYPERLINK(\"http://evil\")"),
+                ExifEntry(tag: "LensModel", raw: "-2+3"),
+                ExifEntry(tag: "ExposureTime", raw: "=1/60"),
+            ],
+        ]
+        let csv = MetadataAnalyzer.exportCSV(photos: [hostilePhoto], exif: hostileExif)
+        let dataRow = String(csv.split(separator: "\n")[1])
+        #expect(dataRow.contains("'  =CMD|' /C calc'!A0"))
+        #expect(dataRow.contains("'@HYPERLINK"))
+        #expect(dataRow.contains("'-2+3"))
+        #expect(dataRow.contains("'=1/60"))
+        #expect(dataRow.contains("'+SUM(1,2); normal"))
+        // Negative numeric latitude/longitude MUST remain numeric (no leading apostrophe)
+        #expect(dataRow.contains(",-33.868800,-122.419400,"))
+
+        // Single-pass top-12 mostViewed, mostFaved, and dateRange
+        let baseDate = try #require(Photo.parseDateTaken("2024-01-01 00:00:00"))
+        let batch = (0..<25).map { i in
+            Photo(
+                id: "p\(i)",
+                views: (i * 17) % 100,
+                faves: (25 - i),
+                dateTaken: baseDate.addingTimeInterval(Double(i * 3600))
+            )
+        }
+        let analysis = MetadataAnalyzer.analyze(photos: batch, exif: [:])
+        #expect(analysis.mostViewed.map(\.id) == Array(batch.sorted { $0.views > $1.views }.prefix(12)).map(\.id))
+        #expect(analysis.mostFaved.map(\.id) == Array(batch.sorted { $0.faves > $1.faves }.prefix(12)).map(\.id))
+        #expect(analysis.dateRange?.earliest == baseDate)
+        #expect(analysis.dateRange?.latest == baseDate.addingTimeInterval(24 * 3600))
+    }
 }

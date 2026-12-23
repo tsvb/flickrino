@@ -118,4 +118,24 @@ public struct SavedSmartView: Identifiable, Codable, Hashable, Sendable {
         if !filter.tags.isEmpty || !parsed.includeTags.isEmpty || parsed.hasTags == false { return "tag" }
         return "bookmark"
     }
+
+    /// Legacy unscoped `UserDefaults` key retained for migration and fallback cleanup.
+    public static let legacyDefaultsKey = "flickrino.savedSmartViews.v1"
+
+    /// Produces a sanitized account scope token for a Flickr user ID (NSID).
+    public static func accountScope(userID: String) -> String {
+        SecureFileIO.sanitizedIdentifier(
+            userID.replacingOccurrences(of: "@", with: "_"),
+            fallback: "default"
+        )
+    }
+
+    /// Returns a `UserDefaults` key scoped per Flickr account so Smart Views never leak
+    /// across accounts and can be removed cleanly on sign-out.
+    public static func defaultsKey(forUserID userID: String?) -> String {
+        guard let userID else { return legacyDefaultsKey }
+        let trimmed = userID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return legacyDefaultsKey }
+        return "\(legacyDefaultsKey).\(accountScope(userID: trimmed))"
+    }
 }

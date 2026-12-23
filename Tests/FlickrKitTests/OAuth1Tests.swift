@@ -63,11 +63,33 @@ struct OAuth1Tests {
         #expect(OAuth1.percentEncode(" ") == "%20")
     }
 
-    @Test("round-trips form-encoded replies")
+    @Test("round-trips form-encoded replies including plus-as-space before percent decoding")
     func formParsing() {
-        let parsed = OAuth1.parseFormEncoded("oauth_token=abc&oauth_token_secret=x%2Fy&user_nsid=12345%40N00")
+        let parsed = OAuth1.parseFormEncoded("oauth_token=abc&oauth_token_secret=x%2Fy&user_nsid=12345%40N00&fullname=Jane+Doe%2BJr&empty=&=ignored")
         #expect(parsed["oauth_token"] == "abc")
         #expect(parsed["oauth_token_secret"] == "x/y")
         #expect(parsed["user_nsid"] == "12345@N00")
+        #expect(parsed["fullname"] == "Jane Doe+Jr")
+        #expect(parsed["empty"] == "")
+        #expect(parsed[""] == nil)
+    }
+
+    @Test("formats deterministic RFC 5849 Authorization header containing only oauth_* params")
+    func authorizationHeader() {
+        var allParams = params
+        allParams["oauth_signature"] = "/LTOpTLdJVdsWvVIbN8GfTaHknA="
+        let header = OAuth1.authorizationHeader(params: allParams)
+
+        let expected = "OAuth "
+            + #"oauth_consumer_key="xvz1evFS4wEEPTGEFPHBog", "#
+            + #"oauth_nonce="kYjzVBB8Y0ZFabxSWbWovY3uYSQ2pTgmZeNu2VS4cg", "#
+            + #"oauth_signature="%2FLTOpTLdJVdsWvVIbN8GfTaHknA%3D", "#
+            + #"oauth_signature_method="HMAC-SHA1", "#
+            + #"oauth_timestamp="1318622958", "#
+            + #"oauth_token="370773112-GmHxMAgYyLbNEtIKZeRNFsMKPR9EyMZeS9weJAEb", "#
+            + #"oauth_version="1.0""#
+        #expect(header == expected)
+        #expect(!header.contains("status"))
+        #expect(!header.contains("include_entities"))
     }
 }
