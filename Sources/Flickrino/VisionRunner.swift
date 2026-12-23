@@ -11,9 +11,19 @@ struct VisionExecutionContext: Sendable {
 /// Shared plumbing for single and batch AI vision analysis across all providers
 /// (Apple On-Device, Apple Private Cloud Compute, Google Gemini, Anthropic Claude, and Open-Weight Local).
 enum VisionRunner {
+    static let cancelledErrorMessage = "Cancelled"
+
+    static func isCancellationResult(_ result: VisionResult) -> Bool {
+        result.analysis == nil && result.error == cancelledErrorMessage
+    }
+
     static func analyze(photo: Photo, context exec: VisionExecutionContext) async -> VisionResult {
         let settings = exec.settings
         let modelID = settings.activeModelID
+
+        if Task.isCancelled {
+            return VisionResult(photo: photo, error: cancelledErrorMessage, model: modelID)
+        }
 
         if settings.provider == .claude && exec.anthropicKey.isEmpty {
             return VisionResult(photo: photo, error: VisionError.noAPIKey.localizedDescription, model: modelID)
@@ -35,35 +45,35 @@ enum VisionRunner {
         let promptContext = describeContext(photo)
 
         do {
+            try Task.checkCancellation()
             let raw = try await ImageStore.shared.data(for: url)
+            try Task.checkCancellation()
+
             let outcome: (VisionAnalysis, Int, Int)
 
             switch settings.provider {
             case .appleOnDevice:
-                outcome = try await Task.detached(priority: .userInitiated) {
-                    try await AppleVisionAnalyzer.analyzeOnDevice(
-                        imageData: raw,
-                        settings: settings,
-                        context: promptContext
-                    )
-                }.value
+                outcome = try await AppleVisionAnalyzer.analyzeOnDevice(
+                    imageData: raw,
+                    settings: settings,
+                    context: promptContext
+                )
 
             case .applePrivateCloud:
-                outcome = try await Task.detached(priority: .userInitiated) {
-                    try await AppleVisionAnalyzer.analyzePrivateCloud(
-                        imageData: raw,
-                        settings: settings,
-                        context: promptContext
-                    )
-                }.value
+                outcome = try await AppleVisionAnalyzer.analyzePrivateCloud(
+                    imageData: raw,
+                    settings: settings,
+                    context: promptContext
+                )
 
             case .gemini:
                 guard let credential = exec.geminiCredential else {
                     throw VisionError.providerUnavailable("Missing Gemini credentials.")
                 }
-                let prepared = await Task.detached(priority: .userInitiated) {
-                    ImagePreparer.jpegData(from: raw, maxDimension: settings.maxImageDimension) ?? raw
-                }.value
+                guard let prepared = ImagePreparer.jpegData(from: raw, maxDimension: settings.maxImageDimension) else {
+                    throw VisionError.imageUnreadable
+                }
+                try Task.checkCancellation()
                 let gemini = GeminiVision(
                     credential: credential,
                     model: settings.geminiModel,
@@ -72,16 +82,18 @@ enum VisionRunner {
                 outcome = try await gemini.analyze(imageData: prepared, context: promptContext)
 
             case .claude:
-                let prepared = await Task.detached(priority: .userInitiated) {
-                    ImagePreparer.jpegData(from: raw, maxDimension: settings.maxImageDimension) ?? raw
-                }.value
+                guard let prepared = ImagePreparer.jpegData(from: raw, maxDimension: settings.maxImageDimension) else {
+                    throw VisionError.imageUnreadable
+                }
+                try Task.checkCancellation()
                 let vision = ClaudeVision(apiKey: exec.anthropicKey, settings: settings)
                 outcome = try await vision.analyze(imageData: prepared, context: promptContext)
 
             case .localServer:
-                let prepared = await Task.detached(priority: .userInitiated) {
-                    ImagePreparer.jpegData(from: raw, maxDimension: settings.maxImageDimension) ?? raw
-                }.value
+                guard let prepared = ImagePreparer.jpegData(from: raw, maxDimension: settings.maxImageDimension) else {
+                    throw VisionError.imageUnreadable
+                }
+                try Task.checkCancellation()
                 let local = LocalServerVision(
                     baseURL: settings.localServerURL,
                     model: settings.localServerModel,
@@ -90,16 +102,20 @@ enum VisionRunner {
                 outcome = try await local.analyze(imageData: prepared, context: promptContext)
             }
 
+            try Task.checkCancellation()
             return VisionResult(
                 photo: photo,
-                analysis: outcome.0,
+                analysis: outcome.0.sanitized(),
                 error: nil,
                 model: modelID,
                 inputTokens: outcome.1,
                 outputTokens: outcome.2
             )
+        } catch is CancellationError {
+            return VisionResult(photo: photo, error: cancelledErrorMessage, model: modelID)
         } catch {
-            return VisionResult(photo: photo, error: error.localizedDescription, model: modelID)
+            let safeMessage = HardenedSession.redactSensitiveText(error.localizedDescription)
+            return VisionResult(photo: photo, error: safeMessage, model: modelID)
         }
     }
 
@@ -111,37 +127,99 @@ enum VisionRunner {
 
     private static func describeContext(_ photo: Photo) -> String {
         var parts: [String] = []
-        let trimmedTitle = photo.title.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        let trimmedTitle = sanitizeContextField(photo.title, maxLength: 120, singleLine: true)
         if !trimmedTitle.isEmpty && !isCameraFilename(trimmedTitle) {
             parts.append("Current title: \(trimmedTitle)")
         }
-        let trimmedDesc = photo.description.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        let trimmedDesc = sanitizeContextField(photo.description, maxLength: 240, singleLine: false, appendEllipsis: true)
         if !trimmedDesc.isEmpty {
-            let snippet = trimmedDesc.count > 240 ? String(trimmedDesc.prefix(240)) + "…" : trimmedDesc
-            parts.append("Current description: \(snippet)")
+            parts.append("Current description: \(trimmedDesc)")
         }
+
         if !photo.tags.isEmpty {
-            parts.append("Current tags: \(photo.tags.joined(separator: ", "))")
+            var cleanedTags: [String] = []
+            cleanedTags.reserveCapacity(min(photo.tags.count, 25))
+            var totalChars = 0
+            for rawTag in photo.tags.prefix(25) {
+                let tag = sanitizeContextField(rawTag, maxLength: 60, singleLine: true)
+                guard !tag.isEmpty else { continue }
+                let separatorCost = cleanedTags.isEmpty ? 0 : 2 // ", "
+                if totalChars + separatorCost + tag.count > 300 {
+                    if cleanedTags.isEmpty {
+                        cleanedTags.append(String(tag.prefix(300)))
+                    }
+                    break
+                }
+                cleanedTags.append(tag)
+                totalChars += separatorCost + tag.count
+            }
+            if !cleanedTags.isEmpty {
+                parts.append("Current tags: \(cleanedTags.joined(separator: ", "))")
+            }
         }
-        if let taken = photo.formattedDateTaken {
-            parts.append("Taken: \(taken)")
+
+        if let rawTaken = photo.formattedDateTaken {
+            let taken = sanitizeContextField(rawTaken, maxLength: 64, singleLine: true)
+            if !taken.isEmpty {
+                parts.append("Taken: \(taken)")
+            }
         }
         return parts.joined(separator: "\n")
+    }
+
+    private static func sanitizeContextField(
+        _ raw: String,
+        maxLength: Int,
+        singleLine: Bool,
+        appendEllipsis: Bool = false
+    ) -> String {
+        guard !raw.isEmpty else { return "" }
+        let normalized = raw
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+        var scalars = String.UnicodeScalarView()
+        scalars.reserveCapacity(normalized.unicodeScalars.count)
+        for scalar in normalized.unicodeScalars {
+            let v = scalar.value
+            if scalar == "\n" || scalar == "\t" {
+                scalars.append(singleLine ? " " : scalar)
+                continue
+            }
+            // Strip ASCII C0 controls, DEL, C1 controls, and Unicode bidirectional override controls.
+            if v < 0x20 || v == 0x7F || (0x80...0x9F).contains(v)
+                || (0x202A...0x202E).contains(v)
+                || (0x2066...0x2069).contains(v)
+                || v == 0x200E || v == 0x200F || v == 0x061C {
+                continue
+            }
+            scalars.append(scalar)
+        }
+        let cleaned = String(scalars).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard cleaned.count > maxLength else { return cleaned }
+        if appendEllipsis, maxLength > 1 {
+            return String(cleaned.prefix(maxLength - 1)).trimmingCharacters(in: .whitespacesAndNewlines) + "…"
+        }
+        return String(cleaned.prefix(maxLength)).trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     /// Detects unedited camera/phone filenames (e.g. `IMG_4021`, `DSC01234`, `PXL_20260704_...`, `_MG_1234`)
     /// so we don't anchor the AI title generator on meaningless filenames.
     private static func isCameraFilename(_ raw: String) -> Bool {
-        let base = raw.replacingOccurrences(of: #"\.[A-Za-z0-9]{2,5}$"#, with: "", options: .regularExpression)
+        let base = raw.replacing(/\.[A-Za-z0-9]{2,5}$/, with: "")
             .trimmingCharacters(in: .whitespacesAndNewlines)
         let upper = base.uppercased()
-        let cameraPrefixes = ["IMG_", "IMG-", "DSC_", "DSC", "DSCF", "DSCN", "_DSC", "_MG_", "PXL_", "DJI_", "MVI_", "VID_", "GOPR", "GX0", "SAM_", "P10", "P11"]
+        let cameraPrefixes = [
+            "IMG_", "IMG-", "DSC_", "DSC", "DSCF", "DSCN", "_DSC", "_MG_",
+            "PXL_", "DJI_", "MVI_", "VID_", "GOPR", "GX0", "SAM_", "P10", "P11",
+        ]
         if cameraPrefixes.contains(where: { upper.hasPrefix($0) }),
            upper.contains(where: \.isNumber) {
             return true
         }
         // Pure timestamp/numeric filenames like 20260704_142301 or 1004231
-        return upper.range(of: #"^[0-9_-]{6,}$"#, options: .regularExpression) != nil
+        return upper.firstMatch(of: /^[0-9_-]{6,}$/) != nil
     }
 }
 

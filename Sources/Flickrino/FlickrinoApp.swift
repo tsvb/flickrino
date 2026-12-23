@@ -5,10 +5,18 @@ import SwiftUI
 struct FlickrinoApp: App {
     @State private var model = AppModel()
 
+    init() {
+        Task.detached(priority: .utility) {
+            FlickrClient.cleanupStaleUploadTempFiles()
+        }
+    }
+
     var body: some Scene {
         Window("Flickrino", id: "main") {
             RootView()
                 .environment(model)
+                .environment(model.activity)
+                .environment(model.syncStatus)
                 .frame(minWidth: 900, minHeight: 560)
         }
         .commands {
@@ -33,6 +41,8 @@ struct FlickrinoApp: App {
         Settings {
             SettingsView()
                 .environment(model)
+                .environment(model.activity)
+                .environment(model.syncStatus)
         }
     }
 }
