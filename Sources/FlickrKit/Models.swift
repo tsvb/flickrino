@@ -579,6 +579,26 @@ public struct Album: Identifiable, Hashable, Sendable {
     public var secret: String
     public var server: String
 
+    public init(
+        id: String,
+        title: String,
+        description: String = "",
+        photoCount: Int = 0,
+        videoCount: Int = 0,
+        primaryPhotoID: String = "",
+        secret: String = "",
+        server: String = ""
+    ) {
+        self.id = id
+        self.title = title
+        self.description = description
+        self.photoCount = photoCount
+        self.videoCount = videoCount
+        self.primaryPhotoID = primaryPhotoID
+        self.secret = secret
+        self.server = server
+    }
+
     public init(json: JSONValue) {
         id = json["id"].string ?? ""
         title = json["title"].content ?? ""
