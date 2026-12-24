@@ -1068,6 +1068,11 @@ public actor LibraryIndex {
     /// - Parameter cutoff: rows written at or after this moment are kept, so a photo uploaded while
     ///   the sync was paging is not mistaken for a deleted one.
     public func deletePhotosNotIn(_ validIDs: Set<String>, lastWrittenBefore cutoff: Date = .distantFuture) throws {
+        try deletePhotos(photoIDs(notIn: validIDs, lastWrittenBefore: cutoff))
+    }
+
+    /// Indexed photos missing from `validIDs`, ignoring rows written at or after `cutoff`.
+    func photoIDs(notIn validIDs: Set<String>, lastWrittenBefore cutoff: Date) throws -> [String] {
         let db = try connection()
         let stmt = try prepare(db, "SELECT id FROM photos WHERE updated_at < ?;")
         defer { sqlite3_finalize(stmt) }
@@ -1077,9 +1082,11 @@ public actor LibraryIndex {
             let id = columnText(stmt, 0)
             if !validIDs.contains(id) { stale.append(id) }
         }
-        if !stale.isEmpty {
-            try deletePhotos(stale)
-        }
+        return stale
+    }
+
+    func photoCount() throws -> Int {
+        Int(try querySingleInt(connection(), "SELECT COUNT(*) FROM photos;"))
     }
 
     // MARK: - Albums & Memberships
@@ -1369,10 +1376,21 @@ public actor LibraryIndex {
     }
 
     /// Loads cached EXIF entries from `photo_exif`, optionally filtered to `photoIDs` via chunked `IN (...)`.
-    public func allExifEntries(for photoIDs: Set<String>? = nil) throws -> [String: [ExifEntry]] {
+    /// - Parameter tags: when given, keeps only these EXIF tags (see `CompactJSON.exifEntries`).
+    ///   A full record holds dozens of entries, so skipping the rest saves most of the time and memory.
+    public func allExifEntries(
+        for photoIDs: Set<String>? = nil,
+        onlyTags tags: Set<String>? = nil
+    ) throws -> [String: [ExifEntry]] {
         let db = try connection()
         let decoder = JSONDecoder()
         var result: [String: [ExifEntry]] = [:]
+
+        func readRow(_ stmt: OpaquePointer) {
+            result[columnText(stmt, 0)] = decodeColumn(stmt, 1, decoder: decoder) {
+                CompactJSON.exifEntries($0, onlyTags: tags)
+            } ?? []
+        }
 
         if let photoIDs {
             guard !photoIDs.isEmpty else { return [:] }
@@ -1384,31 +1402,27 @@ public actor LibraryIndex {
                 for (idx, id) in chunk.enumerated() {
                     bindText(stmt, Int32(idx + 1), id)
                 }
-                while try stepOptionalRow(db, stmt) {
-                    let id = columnText(stmt, 0)
-                    let raw = columnText(stmt, 1)
-                    if raw == "[]" || raw.isEmpty {
-                        result[id] = []
-                    } else {
-                        result[id] = (try? decoder.decode([ExifEntry].self, from: Data(raw.utf8))) ?? []
-                    }
-                }
+                while try stepOptionalRow(db, stmt) { readRow(stmt) }
             }
             return result
         }
 
         let stmt = try prepare(db, "SELECT photo_id, entries_json FROM photo_exif;")
         defer { sqlite3_finalize(stmt) }
-        while try stepOptionalRow(db, stmt) {
-            let id = columnText(stmt, 0)
-            let raw = columnText(stmt, 1)
-            if raw == "[]" || raw.isEmpty {
-                result[id] = []
-            } else {
-                result[id] = (try? decoder.decode([ExifEntry].self, from: Data(raw.utf8))) ?? []
-            }
-        }
+        while try stepOptionalRow(db, stmt) { readRow(stmt) }
         return result
+    }
+
+    /// IDs with a stored EXIF record, including photos known to have no EXIF.
+    public func storedExifPhotoIDs() throws -> Set<String> {
+        let db = try connection()
+        let stmt = try prepare(db, "SELECT photo_id FROM photo_exif;")
+        defer { sqlite3_finalize(stmt) }
+        var ids = Set<String>()
+        while try stepOptionalRow(db, stmt) {
+            ids.insert(columnText(stmt, 0))
+        }
+        return ids
     }
 
     /// Returns the number of cached EXIF records stored in `photo_exif`.
@@ -1592,13 +1606,11 @@ public actor LibraryIndex {
         while try stepOptionalRow(db, stmt) {
             let photo = decodePhoto(from: stmt, decoder: decoder)
             let base = Self.photoColumnCount
-            let tagsData = Data(columnText(stmt, base + 2).utf8)
-            let subjectsData = Data(columnText(stmt, base + 3).utf8)
             let analysis = VisionAnalysis(
                 summary: columnText(stmt, base + 0),
                 suggestedTitle: columnText(stmt, base + 1),
-                suggestedTags: (try? decoder.decode([String].self, from: tagsData)) ?? [],
-                subjects: (try? decoder.decode([String].self, from: subjectsData)) ?? [],
+                suggestedTags: decodeColumn(stmt, base + 2, decoder: decoder, fast: CompactJSON.stringArray) ?? [],
+                subjects: decodeColumn(stmt, base + 3, decoder: decoder, fast: CompactJSON.stringArray) ?? [],
                 quality: columnText(stmt, base + 4),
                 notes: columnText(stmt, base + 5)
             )
@@ -1638,7 +1650,7 @@ public actor LibraryIndex {
 
     /// Returns every photo in SQLite carrying at least one tag in `tags` using the indexed `photo_tags`
     /// table (exact case-insensitive match supporting multi-word and Unicode tags in `O(log N)`).
-    public func photos(withAnyTag tags: [String], limit: Int = 100_000) throws -> [Photo] {
+    public func photos(withAnyTag tags: [String], limit: Int = .max) throws -> [Photo] {
         let safeLimit = max(0, limit)
         guard safeLimit > 0 else { return [] }
 
@@ -1726,7 +1738,7 @@ public actor LibraryIndex {
     /// ordered newest capture date first for the interactive Places map workspace.
     public func geotaggedPhotos(
         filter: PhotoFilter = PhotoFilter(),
-        limit: Int = 50_000
+        limit: Int = .max
     ) throws -> [Photo] {
         var geoFilter = filter
         geoFilter.geo = .tagged
@@ -1740,7 +1752,7 @@ public actor LibraryIndex {
     /// Lightweight projection of geotagged photos for map pins (avoids decoding tags, descriptions, and full URL maps).
     public func geotaggedMapPins(
         filter: PhotoFilter = PhotoFilter(),
-        limit: Int = 50_000
+        limit: Int = .max
     ) throws -> [MapPin] {
         let safeLimit = max(0, limit)
         guard safeLimit > 0 else { return [] }
@@ -2576,10 +2588,8 @@ public actor LibraryIndex {
     }
 
     private func decodePhoto(from stmt: OpaquePointer, decoder: JSONDecoder) -> Photo {
-        let tagsData = Data(columnText(stmt, 10).utf8)
-        let urlsData = Data(columnText(stmt, 24).utf8)
-        let tags = (try? decoder.decode([String].self, from: tagsData)) ?? []
-        let urls = (try? decoder.decode([String: String].self, from: urlsData)) ?? [:]
+        let tags = decodeColumn(stmt, 10, decoder: decoder, fast: CompactJSON.stringArray) ?? []
+        let urls = decodeColumn(stmt, 24, decoder: decoder, fast: CompactJSON.stringMap) ?? [:]
 
         return Photo(
             id: columnText(stmt, 0),
@@ -2942,6 +2952,18 @@ public actor LibraryIndex {
         guard length > 0 else { return "" }
         let buffer = UnsafeBufferPointer(start: ptr, count: length)
         return String(decoding: buffer, as: UTF8.self)
+    }
+
+    /// Decodes a JSON text column in place, using `JSONDecoder` only when `fast` declines the input.
+    private func decodeColumn<Value: Decodable>(
+        _ stmt: OpaquePointer,
+        _ idx: Int32,
+        decoder: JSONDecoder,
+        fast: (UnsafeBufferPointer<UInt8>) -> Value?
+    ) -> Value? {
+        guard let ptr = sqlite3_column_text(stmt, idx) else { return nil }
+        let bytes = UnsafeBufferPointer(start: ptr, count: Int(sqlite3_column_bytes(stmt, idx)))
+        return fast(bytes) ?? (try? decoder.decode(Value.self, from: Data(bytes)))
     }
 
     private func columnOptionalText(_ stmt: OpaquePointer, _ idx: Int32) -> String? {

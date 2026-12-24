@@ -103,7 +103,7 @@ public actor ExifCache {
         migrationTask = nil
     }
 
-    public func save() async {
+    public func save() {
         guard libraryIndex == nil else { return }
         guard dirty, let fileURL else { return }
         if let data = try? JSONEncoder().encode(memory) {
@@ -160,11 +160,32 @@ public actor ExifCache {
         }
     }
 
+    private static let readBatchSize = 2_000
+
     /// Snapshot of cached EXIF records (optionally narrowed to `photoIDs`).
-    public func allEntries(for photoIDs: Set<String>? = nil) async -> [String: [ExifEntry]] {
+    /// - Parameter tags: when given, SQLite reads keep only these EXIF tags. Pass
+    ///   `MetadataAnalyzer.exifTags` for charts and CSV, which need a fraction of each record.
+    public func allEntries(
+        for photoIDs: Set<String>? = nil,
+        onlyTags tags: Set<String>? = nil
+    ) async -> [String: [ExifEntry]] {
         if let index = libraryIndex {
             await migrateLegacyJSONIfNeeded(into: index)
-            return (try? await index.allExifEntries(for: photoIDs)) ?? [:]
+            guard let photoIDs else {
+                return (try? await index.allExifEntries(onlyTags: tags)) ?? [:]
+            }
+            // One long read would hold the index, and with it every search, until it finished.
+            // Cancellation is ignored on purpose: Analytics redraws from this after Stop.
+            let ordered = photoIDs.sorted()
+            var result: [String: [ExifEntry]] = [:]
+            result.reserveCapacity(ordered.count)
+            for start in stride(from: 0, to: ordered.count, by: Self.readBatchSize) {
+                let batch = Set(ordered[start..<min(start + Self.readBatchSize, ordered.count)])
+                if let entries = try? await index.allExifEntries(for: batch, onlyTags: tags) {
+                    result.merge(entries) { _, new in new }
+                }
+            }
+            return result
         }
         ensureLoaded()
         guard let photoIDs else { return memory }
@@ -178,97 +199,76 @@ public actor ExifCache {
         return filtered
     }
 
-    /// Fetches EXIF for every photo not already cached, checkpointing batches cleanly.
-    ///
-    /// Transient failures (network errors, rate limits, cancellation) are intentionally NOT
-    /// cached so a temporary blip cannot permanently poison a photo with empty EXIF.
+    /// Fetches EXIF for every photo not already cached and returns the records for all of `photos`.
     public func fetch(
         for photos: [Photo],
         using client: FlickrClient,
         maxConcurrent: Int = 6,
         progress: @Sendable @escaping (Int, Int) -> Void
     ) async -> [String: [ExifEntry]] {
-        if let index = libraryIndex {
-            await migrateLegacyJSONIfNeeded(into: index)
-            let requestedIDs = Set(photos.map(\.id))
-            var cachedMap = (try? await index.allExifEntries(for: requestedIDs)) ?? [:]
-            let missing = photos.filter { cachedMap[$0.id] == nil }
-
-            if !missing.isEmpty {
-                var pendingBatch: [String: [ExifEntry]] = [:]
-                pendingBatch.reserveCapacity(40)
-                _ = await runConcurrent(missing, maxConcurrent: maxConcurrent) { photo -> (String, [ExifEntry]?) in
-                    do {
-                        return (photo.id, try await client.exif(for: photo.id))
-                    } catch let FlickrError.api(code, _) where code == 1 || code == 2 {
-                        // Code 1 (photo not found) or 2 (permission denied / EXIF hidden):
-                        // genuinely no EXIF available, safe to cache as empty.
-                        return (photo.id, [])
-                    } catch {
-                        // Transient network error, HTTP 429, or cancellation — leave uncached.
-                        return (photo.id, nil)
-                    }
-                } onResult: { outcome, completed, total in
-                    let (photoID, entries) = outcome
-                    if let entries {
-                        cachedMap[photoID] = entries
-                        pendingBatch[photoID] = entries
-                        if pendingBatch.count >= 40 {
-                            let flushBatch = pendingBatch
-                            pendingBatch.removeAll(keepingCapacity: true)
-                            try? await index.saveExifBatch(flushBatch)
-                        }
-                    }
-                    progress(completed, total)
-                }
-                if !pendingBatch.isEmpty {
-                    try? await index.saveExifBatch(pendingBatch)
-                }
-            }
-
-            var result: [String: [ExifEntry]] = [:]
-            result.reserveCapacity(photos.count)
-            for photo in photos {
-                result[photo.id] = cachedMap[photo.id] ?? []
-            }
-            return result
-        }
-
-        // Standalone JSON-backed mode
-        ensureLoaded()
-        let missing = photos.filter { memory[$0.id] == nil }
-
-        if !missing.isEmpty {
-            var sinceLastSave = 0
-            _ = await runConcurrent(missing, maxConcurrent: maxConcurrent) { photo -> (String, [ExifEntry]?) in
-                do {
-                    return (photo.id, try await client.exif(for: photo.id))
-                } catch let FlickrError.api(code, _) where code == 1 || code == 2 {
-                    return (photo.id, [])
-                } catch {
-                    return (photo.id, nil)
-                }
-            } onResult: { outcome, completed, total in
-                let (photoID, entries) = outcome
-                if let entries {
-                    self.memory[photoID] = entries
-                    self.dirty = true
-                    sinceLastSave += 1
-                    if sinceLastSave >= 50 {
-                        await self.save()
-                        sinceLastSave = 0
-                    }
-                }
-                progress(completed, total)
-            }
-            await save()
-        }
-
-        var result: [String: [ExifEntry]] = [:]
-        result.reserveCapacity(photos.count)
-        for photo in photos {
-            result[photo.id] = memory[photo.id] ?? []
+        await fetchMissing(for: photos, using: client, maxConcurrent: maxConcurrent, progress: progress)
+        var result = await allEntries(for: Set(photos.map(\.id)))
+        for photo in photos where result[photo.id] == nil {
+            result[photo.id] = []
         }
         return result
+    }
+
+    /// Fetches and stores EXIF for every photo not already cached, checkpointing batches cleanly.
+    ///
+    /// Transient failures (network errors, rate limits, cancellation) are intentionally NOT
+    /// cached so a temporary blip cannot permanently poison a photo with empty EXIF.
+    public func fetchMissing(
+        for photos: [Photo],
+        using client: FlickrClient,
+        maxConcurrent: Int = 6,
+        progress: @Sendable @escaping (Int, Int) -> Void
+    ) async {
+        let missing: [Photo]
+        if let index = libraryIndex {
+            await migrateLegacyJSONIfNeeded(into: index)
+            let stored = (try? await index.storedExifPhotoIDs()) ?? []
+            missing = photos.filter { !stored.contains($0.id) }
+        } else {
+            ensureLoaded()
+            missing = photos.filter { memory[$0.id] == nil }
+        }
+        guard !missing.isEmpty else { return }
+
+        var pending: [String: [ExifEntry]] = [:]
+        _ = await runConcurrent(missing, maxConcurrent: maxConcurrent) { photo -> (String, [ExifEntry]?) in
+            do {
+                return (photo.id, try await client.exif(for: photo.id))
+            } catch let FlickrError.api(code, _) where code == 1 || code == 2 {
+                // Code 1 (photo not found) or 2 (permission denied / EXIF hidden):
+                // genuinely no EXIF available, safe to cache as empty.
+                return (photo.id, [])
+            } catch {
+                // Transient network error, HTTP 429, or cancellation — leave uncached.
+                return (photo.id, nil)
+            }
+        } onResult: { outcome, completed, total in
+            if let entries = outcome.1 {
+                pending[outcome.0] = entries
+                if pending.count >= 40 {
+                    let batch = pending
+                    pending.removeAll(keepingCapacity: true)
+                    await self.storeFetched(batch)
+                }
+            }
+            progress(completed, total)
+        }
+        await storeFetched(pending)
+    }
+
+    private func storeFetched(_ batch: [String: [ExifEntry]]) async {
+        guard !batch.isEmpty else { return }
+        if let index = libraryIndex {
+            try? await index.saveExifBatch(batch)
+        } else {
+            memory.merge(batch) { _, new in new }
+            dirty = true
+            save()
+        }
     }
 }

@@ -41,6 +41,16 @@ public enum MetadataAnalyzer {
     private static let makeNoiseTokens: Set<String> = [
         "corporation", "corp", "corp.", "company", "co.", "inc", "inc.", "imaging",
     ]
+    /// The EXIF tags `analyze` and `exportCSV` read. Keep in step with `ExtractedExif.extract`.
+    public static let exifTags: Set<String> = [
+        "Make", "Model",
+        "LensModel", "Lens", "LensType", "LensID", "LensSpec",
+        "FocalLength", "FocalLengthIn35mmFormat",
+        "FNumber", "ApertureValue", "MaxApertureValue",
+        "ISO", "ISOSpeedRatings", "ISOSetting", "RecommendedExposureIndex",
+        "ExposureTime", "ShutterSpeed", "ShutterSpeedValue",
+        "Orientation",
+    ]
     private static let iso8601Style = Date.ISO8601FormatStyle()
     private static let posixLocale = Locale(identifier: "en_US_POSIX")
 
@@ -173,6 +183,22 @@ public enum MetadataAnalyzer {
         }
     }
 
+    /// Remembers formatted values: a library has a handful of distinct apertures and focal lengths,
+    /// and `String(format:)` for every photo dominated the whole analysis.
+    private struct FormatCache {
+        private var values: [String: String] = [:]
+        private let format: (String) -> String
+
+        init(_ format: @escaping (String) -> String) { self.format = format }
+
+        mutating func callAsFunction(_ raw: String) -> String {
+            if let known = values[raw] { return known }
+            let formatted = format(raw)
+            values[raw] = formatted
+            return formatted
+        }
+    }
+
     private static func insertTop(
         _ list: inout [Photo],
         photo: Photo,
@@ -209,6 +235,8 @@ public enum MetadataAnalyzer {
         var years: [Int: Int] = [:]
         var tags: [String: Int] = [:]
         var isoNumbers: [Int] = []
+        var focalLabel = FormatCache(normalizeFocalLength)
+        var apertureLabel = FormatCache(normalizeAperture)
 
         var topViewed: [Photo] = []
         topViewed.reserveCapacity(12)
@@ -250,10 +278,10 @@ public enum MetadataAnalyzer {
                     lenses[lens, default: 0] += 1
                 }
                 if let value = fields.focalLength {
-                    focal[normalizeFocalLength(value), default: 0] += 1
+                    focal[focalLabel(value), default: 0] += 1
                 }
                 if let value = fields.aperture {
-                    apertures[normalizeAperture(value), default: 0] += 1
+                    apertures[apertureLabel(value), default: 0] += 1
                 }
                 if let value = fields.iso,
                    let number = parsePositiveInt(from: value) {
@@ -429,6 +457,8 @@ public enum MetadataAnalyzer {
         var output = String()
         output.reserveCapacity(header.utf8.count + photos.count * 160)
         output.append(header)
+        var focalLabel = FormatCache(normalizeFocalLength)
+        var apertureLabel = FormatCache(normalizeAperture)
 
         for photo in photos {
             let fields: ExtractedExif
@@ -439,8 +469,8 @@ public enum MetadataAnalyzer {
             }
             let camera = fields.model.isEmpty ? "" : cameraName(make: fields.make, model: fields.model)
             let lens = fields.lens ?? ""
-            let focal = fields.focalLength.map(normalizeFocalLength) ?? ""
-            let aperture = fields.aperture.map(normalizeAperture) ?? ""
+            let focal = fields.focalLength.map { focalLabel($0) } ?? ""
+            let aperture = fields.aperture.map { apertureLabel($0) } ?? ""
             let iso = fields.iso.flatMap(parsePositiveInt(from:)).map(String.init) ?? ""
             let shutter = fields.shutter ?? ""
 

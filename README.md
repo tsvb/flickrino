@@ -120,6 +120,9 @@ Sources/FlickrKit/          # no UI, fully testable
   FlickrClient.swift        # REST plumbing, signs when a token is present
   API+Photos/Albums/Upload  # method wrappers
   AuthService.swift         # three-legged OAuth
+  LibraryIndex.swift        # SQLite + FTS5 copy of the library
+  LibrarySyncer.swift       # full and incremental sync, deleted-photo detection
+  CompactJSON.swift         # fast reads of the index's JSON columns
   LoopbackServer.swift      # catches the browser redirect
   MetadataAnalyzer.swift    # EXIF aggregation
   ClaudeVision.swift        # Anthropic Messages API
@@ -129,7 +132,8 @@ Sources/Flickrino/          # SwiftUI app
   AppModel.swift            # all app state, @Observable
   Views/
 
-Tests/FlickrKitTests/       # OAuth vectors, response parsing, EXIF normalization
+Tests/FlickrKitTests/       # OAuth vectors, response parsing, EXIF normalization, sync
+Tests/FlickrinoTests/       # AppModel writes and deletes against a fake Flickr
 ```
 
 `JSONValue` exists because Flickr is inconsistent about types — `views` comes

@@ -19,6 +19,20 @@ public extension FlickrClient {
         return Self.page(from: json["photos"])
     }
 
+    /// One page of the account's photo IDs without `extras`, plus Flickr's own count of the library.
+    func myPhotoIDs(page: Int, perPage: Int = 500) async throws -> (ids: [String], pages: Int, total: Int) {
+        let token = try requireToken()
+        let container = try await call("flickr.people.getPhotos", [
+            "user_id": token.userID,
+            "per_page": String(perPage),
+            "page": String(page),
+        ])["photos"]
+        guard let total = container["total"].int else {
+            throw FlickrError.malformedResponse("photo list has no total")
+        }
+        return (container["photo"].array.compactMap { $0["id"].string }, container["pages"].int ?? 1, total)
+    }
+
     /// Lightweight membership fetch: returns every photo ID in an album in order,
     /// without requesting heavy `extras` fields.
     func albumPhotoIDs(inAlbum albumID: String) async throws -> [String] {
@@ -94,6 +108,8 @@ public struct SyncProgress: Sendable {
 ///   and ingests cached EXIF.
 /// - **Subsequent runs:** Uses `flickr.photos.recentlyUpdated` (usually 1 API call), only
 ///   re-syncs albums whose item counts changed, and only ingests unchecked EXIF records.
+///   `recentlyUpdated` never mentions deleted photos, so the library's total is compared too, and
+///   the full ID list is read only when the index holds more photos than Flickr does.
 public enum LibrarySyncer {
     /// Hard safety ceiling on remote pagination counts to guard against malformed or adversarial responses.
     public static let maxRemotePages = 10_000
@@ -226,7 +242,13 @@ public enum LibrarySyncer {
         }
 
         try Task.checkCancellation()
-        try await index.deletePhotosNotIn(seenIDs, lastWrittenBefore: syncStartedAt)
+        _ = try await removePhotosGoneFromFlickr(
+            seenIDs: seenIDs,
+            isListingComplete: seenIDs.count >= firstPage.total,
+            client: client,
+            index: index,
+            syncStartedAt: syncStartedAt
+        )
 
         if !albums.isEmpty {
             try await syncAlbumMemberships(
@@ -270,6 +292,7 @@ public enum LibrarySyncer {
 
         async let albumsTask = client.albums()
         async let firstUpdatesTask = client.recentlyUpdatedPhotos(minDate: since, page: 1, perPage: 500)
+        async let remoteTotalTask = try? client.myPhotoIDs(page: 1, perPage: 1).total
         let (albums, firstUpdates) = try await (albumsTask, firstUpdatesTask)
 
         var updatedCount = firstUpdates.photos.count
@@ -315,6 +338,16 @@ public enum LibrarySyncer {
             }
         }
 
+        var removedCount = 0
+        if let remoteTotal = await remoteTotalTask {
+            removedCount = try await removeDeletedPhotos(
+                remoteTotal: remoteTotal,
+                client: client,
+                index: index,
+                syncStartedAt: syncStartedAt
+            )
+        }
+
         let previousAlbums = try await index.loadAlbums()
         let albumsChanged = previousAlbums != albums
         let existingCounts = try await index.indexedAlbumCounts()
@@ -353,7 +386,109 @@ public enum LibrarySyncer {
         let ts = String(syncStartedAt.timeIntervalSince1970)
         try await index.setMetaValue(userID, for: "user_id")
         try await index.setMetaValue(ts, for: "last_incremental_sync")
-        return updatedCount > 0 || !changedAlbums.isEmpty || albumsChanged || exifUpdated
+        return updatedCount > 0 || removedCount > 0 || !changedAlbums.isEmpty || albumsChanged || exifUpdated
+    }
+
+    // MARK: - Photos Deleted on flickr.com
+
+    static let deletionCheckKey = "deletion_check"
+    private static let maxDeletionProbes = 50
+
+    /// Finds photos deleted on flickr.com since the last sync. Costs nothing when the counts agree.
+    /// A failed listing is not a sync failure: nothing is removed and the next sync tries again.
+    private static func removeDeletedPhotos(
+        remoteTotal: Int,
+        client: FlickrClient,
+        index: LibraryIndex,
+        syncStartedAt: Date
+    ) async throws -> Int {
+        let localCount = try await index.photoCount()
+        guard localCount > remoteTotal else { return 0 }
+
+        // Flickr's total can stay slightly off for good. Without this, that would mean relisting the
+        // whole library on every launch.
+        let mismatch = "\(localCount)/\(remoteTotal)"
+        guard try await index.metaValue(for: deletionCheckKey) != mismatch else { return 0 }
+
+        do {
+            let first = try await client.myPhotoIDs(page: 1)
+            var seenIDs = Set(first.ids)
+            var isConsistent = true
+            let lastPage = min(first.pages, maxRemotePages)
+            if lastPage > 1, !first.ids.isEmpty {
+                let outcomes = await runConcurrent(Array(2...lastPage), maxConcurrent: 3) { page -> Result<(ids: [String], pages: Int, total: Int), Error> in
+                    do {
+                        return .success(try await client.myPhotoIDs(page: page))
+                    } catch {
+                        return .failure(error)
+                    }
+                } onResult: { _, _, _ in }
+                try Task.checkCancellation()
+                for outcome in outcomes {
+                    let page = try outcome.get()
+                    seenIDs.formUnion(page.ids)
+                    // A changed total means the pages shifted while they were being read.
+                    if page.total != first.total { isConsistent = false }
+                }
+            }
+
+            let result = try await removePhotosGoneFromFlickr(
+                seenIDs: seenIDs,
+                isListingComplete: isConsistent && seenIDs.count >= first.total,
+                client: client,
+                index: index,
+                syncStartedAt: syncStartedAt
+            )
+            if result.isConclusive {
+                let remaining = localCount - result.removed
+                try await index.setMetaValue(
+                    remaining > remoteTotal ? "\(remaining)/\(remoteTotal)" : nil,
+                    for: deletionCheckKey
+                )
+            }
+            return result.removed
+        } catch {
+            try Task.checkCancellation()
+            if error is LibraryIndexError { throw error }
+            return 0
+        }
+    }
+
+    /// Removes indexed photos that are missing from a listing, after asking Flickr about them directly.
+    ///
+    /// A listing alone is not proof: a photo can slip between two pages, and a bad response can look
+    /// like an empty library. The local row also holds AI results that cost money to recreate, so up to
+    /// `maxDeletionProbes` photos are looked up, and the rest go only if every one of those is gone.
+    private static func removePhotosGoneFromFlickr(
+        seenIDs: Set<String>,
+        isListingComplete: Bool,
+        client: FlickrClient,
+        index: LibraryIndex,
+        syncStartedAt: Date
+    ) async throws -> (removed: Int, isConclusive: Bool) {
+        let candidates = try await index.photoIDs(notIn: seenIDs, lastWrittenBefore: syncStartedAt)
+        guard !candidates.isEmpty else { return (0, true) }
+
+        let step = max(1, (candidates.count + maxDeletionProbes - 1) / maxDeletionProbes)
+        let probes = stride(from: 0, to: candidates.count, by: step).map { candidates[$0] }
+        let answers = await runConcurrent(probes, maxConcurrent: 3) { id -> (id: String, isGone: Bool?) in
+            do {
+                _ = try await client.info(for: id)
+                return (id, false)
+            } catch let FlickrError.api(code, _) where code == 1 {
+                return (id, true)
+            } catch {
+                return (id, nil)
+            }
+        } onResult: { _, _, _ in }
+        try Task.checkCancellation()
+
+        let confirmed = answers.filter { $0.isGone == true }.map(\.id)
+        let removeAll = isListingComplete && confirmed.count == probes.count
+        let gone = removeAll ? candidates : confirmed
+        try await index.deletePhotos(gone)
+        let everyCandidateChecked = probes.count == candidates.count && !answers.contains { $0.isGone == nil }
+        return (gone.count, removeAll || everyCandidateChecked)
     }
 
     private static func syncAlbumMemberships(

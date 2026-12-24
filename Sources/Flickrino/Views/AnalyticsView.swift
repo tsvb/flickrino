@@ -397,7 +397,7 @@ struct AnalyticsView: View {
         guard !Task.isCancelled else { return }
 
         let photoIDs = Set(photos.map(\.id))
-        let scopedExif = await model.exifCache.allEntries(for: photoIDs)
+        let scopedExif = await model.exifCache.allEntries(for: photoIDs, onlyTags: MetadataAnalyzer.exifTags)
         guard !Task.isCancelled else { return }
 
         let computed = await Task.detached(priority: .userInitiated) {
@@ -429,7 +429,7 @@ struct AnalyticsView: View {
 
         let throttle = ExifProgressThrottle()
         let progressBox = exifProgress
-        let exif = await model.exifCache.fetch(for: photos, using: client) { done, total in
+        await model.exifCache.fetchMissing(for: photos, using: client) { done, total in
             guard throttle.shouldEmit(done: done, total: total) else { return }
             Task { @MainActor in
                 progressBox.fetched = done
@@ -442,12 +442,12 @@ struct AnalyticsView: View {
         // `ExifCache` already wrote the new entries and their search rows.
         await model.refreshIndexStats()
         let photoIDs = Set(photos.map(\.id))
-        let updatedCached = await model.exifCache.allEntries(for: photoIDs)
+        let updatedCached = await model.exifCache.allEntries(for: photoIDs, onlyTags: MetadataAnalyzer.exifTags)
         let computed = await Task.detached(priority: .userInitiated) {
             let missing = photos.reduce(into: 0) { count, photo in
                 if updatedCached[photo.id] == nil { count += 1 }
             }
-            let result = MetadataAnalyzer.analyze(photos: photos, exif: exif)
+            let result = MetadataAnalyzer.analyze(photos: photos, exif: updatedCached)
             return (result, missing)
         }.value
 
@@ -483,7 +483,7 @@ struct AnalyticsView: View {
             let photos = await loadPhotos(for: targetScope)
             guard !Task.isCancelled else { return }
             let photoIDs = Set(photos.map(\.id))
-            let scopedExif = await model.exifCache.allEntries(for: photoIDs)
+            let scopedExif = await model.exifCache.allEntries(for: photoIDs, onlyTags: MetadataAnalyzer.exifTags)
             guard !Task.isCancelled else { return }
 
             let result: Result<Int, Error> = await Task.detached(priority: .userInitiated) {

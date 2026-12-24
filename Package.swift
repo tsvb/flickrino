@@ -20,5 +20,9 @@ let package = Package(
             name: "FlickrKitTests",
             dependencies: ["FlickrKit"]
         ),
+        .testTarget(
+            name: "FlickrinoTests",
+            dependencies: ["Flickrino", "FlickrKit"]
+        ),
     ]
 )

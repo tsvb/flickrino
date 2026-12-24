@@ -368,10 +368,13 @@ final class AppModel {
     /// Scope and options chosen while a visual scan was running, applied when it ends.
     @ObservationIgnored private var deferredDuplicateScan: (photos: [Photo], options: DuplicateFinder.Options)?
 
-    init() {
-        let index = LibraryIndex()
-        self.libraryIndex = index
-        self.exifCache = ExifCache(libraryIndex: index)
+    /// Carries Flickr calls when supplied by a test; `nil` uses the app's hardened sessions.
+    @ObservationIgnored private let flickrSession: URLSession?
+
+    init(libraryIndex: LibraryIndex = LibraryIndex(), flickrSession: URLSession? = nil) {
+        self.libraryIndex = libraryIndex
+        self.exifCache = ExifCache(libraryIndex: libraryIndex)
+        self.flickrSession = flickrSession
 
         if let data = UserDefaults.standard.data(forKey: Self.visionSettingsKey),
            let decoded = try? JSONDecoder().decode(VisionSettings.self, from: data) {
@@ -613,7 +616,7 @@ final class AppModel {
 
     var client: FlickrClient? {
         guard app.isFilled else { return nil }
-        return FlickrClient(app: app, token: token, permission: permission)
+        return FlickrClient(app: app, token: token, permission: permission, session: flickrSession)
     }
 
     /// The key to actually send, falling back to the environment.
@@ -1400,7 +1403,7 @@ final class AppModel {
             if let result = try? await libraryIndex.search(
                 scope: querySource.indexScope,
                 filter: q,
-                limit: 100_000,
+                limit: .max,
                 offset: 0
             ) {
                 return result.photos
@@ -1522,6 +1525,8 @@ final class AppModel {
 
         if isLocalIndexReady {
             if let results = try? await libraryIndex.geotaggedPhotos(filter: mapFilter) {
+                // A newer filter replaced this load; don't let its results land last.
+                guard !Task.isCancelled else { return }
                 mapPhotos = results
                 if let places = try? await libraryIndex.placeCounts() {
                     placeCounts = places
@@ -1921,8 +1926,8 @@ final class AppModel {
 
             // 3. Delete or flag the non-keeper duplicates
             if deleteOthers {
-                // Sync never learns about photos deleted on flickr.com, so the keeper shown here may
-                // already be gone. Deleting the others would then destroy the last copy.
+                // The keeper may have been deleted on flickr.com since the last sync. Deleting the
+                // others would then destroy the last copy.
                 do {
                     _ = try await client.info(for: keeper.id)
                 } catch is CancellationError {
@@ -2306,7 +2311,7 @@ final class AppModel {
         ImageStore.shared.prefetch(urls: neighbors, maxPixelSize: 2048)
     }
 
-    /// Loads every photo in the current view from the local SQLite index (up to 100k)
+    /// Loads every photo in the current view from the local SQLite index
     /// so Analytics covers the entire view without requiring manual scrolling.
     func allPhotosInCurrentView() async -> [Photo] {
         guard isLocalIndexReady else { return photos }
@@ -2314,7 +2319,7 @@ final class AppModel {
         if let result = try? await libraryIndex.search(
             scope: source.indexScope,
             filter: effectiveFilter,
-            limit: 100_000,
+            limit: .max,
             offset: 0
         ) {
             return result.photos
@@ -2378,7 +2383,7 @@ final class AppModel {
 
     // MARK: - Global Tag Manager Actions
 
-    func photosWithAnyTag(_ tags: [String], limit: Int = 100_000) async -> [Photo] {
+    func photosWithAnyTag(_ tags: [String], limit: Int = .max) async -> [Photo] {
         guard !tags.isEmpty else { return [] }
         if isLocalIndexReady, let indexed = try? await libraryIndex.photos(withAnyTag: tags, limit: limit) {
             return indexed
