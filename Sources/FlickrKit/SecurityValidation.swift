@@ -236,6 +236,26 @@ public enum HardenedSession {
         allowRedirect: { URLValidator.isValidFlickrVideoURL($0) }
     )
 
+    /// Longest a single original, video, or upload may take end to end. `timeoutForRequest` still ends
+    /// a stalled transfer; this only has to be generous enough for multi-gigabyte files on slow links.
+    static let maxTransferDuration: TimeInterval = 24 * 60 * 60
+
+    /// Ephemeral session for full-size downloads (permits redirects only within Flickr media domains).
+    public static let download: URLSession = makeSession(
+        timeoutForRequest: 60,
+        timeoutForResource: maxTransferDuration,
+        maxConnectionsPerHost: 6,
+        allowRedirect: { URLValidator.isValidFlickrVideoURL($0) }
+    )
+
+    /// Ephemeral session for uploads. Blocks all redirects, because the body carries OAuth parameters.
+    public static let upload: URLSession = makeSession(
+        timeoutForRequest: 300,
+        timeoutForResource: maxTransferDuration,
+        maxConnectionsPerHost: 4,
+        allowRedirect: nil
+    )
+
     public static func makeSession(
         timeoutForRequest: TimeInterval = 30,
         timeoutForResource: TimeInterval = 300,

@@ -22,6 +22,8 @@ struct LocationPickerSheet: View {
         span: MKCoordinateSpan(latitudeDelta: 35, longitudeDelta: 55)
     ))
     @State private var searchTask: Task<Void, Never>?
+    @State private var searchToken = UUID()
+    @State private var showBulkConfirmation = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -49,6 +51,10 @@ struct LocationPickerSheet: View {
                         ProgressView().controlSize(.mini)
                     } else if !query.isEmpty {
                         Button {
+                            searchTask?.cancel()
+                            searchTask = nil
+                            searchToken = UUID()
+                            isSearching = false
                             query = ""
                             results = []
                         } label: {
@@ -159,17 +165,11 @@ struct LocationPickerSheet: View {
 
                 Button("Cancel") { dismiss() }
                 Button("Set Location") {
-                    guard let coord = selectedCoordinate else { return }
-                    let place = selectedPlace
-                    let targets = targetPhotos
-                    dismiss()
-                    Task {
-                        await model.bulkSetLocation(
-                            latitude: coord.latitude,
-                            longitude: coord.longitude,
-                            place: place,
-                            for: targets
-                        )
+                    guard selectedCoordinate != nil else { return }
+                    if targetPhotos.count > 1 {
+                        showBulkConfirmation = true
+                    } else {
+                        commitSelectedLocation()
                     }
                 }
                 .buttonStyle(.borderedProminent)
@@ -178,6 +178,18 @@ struct LocationPickerSheet: View {
         }
         .padding(20)
         .frame(width: 620)
+        .confirmationDialog(
+            "Set location on \(targetPhotos.count.formatted()) photos?",
+            isPresented: $showBulkConfirmation,
+            titleVisibility: .visible
+        ) {
+            Button("Set Location on \(targetPhotos.count.formatted()) Photos") {
+                commitSelectedLocation()
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text(bulkConfirmationMessage)
+        }
         .onAppear {
             if let initial = initialCoordinate {
                 selectedCoordinate = initial
@@ -196,6 +208,41 @@ struct LocationPickerSheet: View {
         }
         .onDisappear {
             searchTask?.cancel()
+            searchTask = nil
+            searchToken = UUID()
+            isSearching = false
+        }
+    }
+
+    private var bulkConfirmationMessage: String {
+        let publicCount = targetPhotos.filter(\.isPublic).count
+        let existingGeoCount = targetPhotos.filter(\.hasLocation).count
+        var parts: [String] = [
+            "Updates GPS coordinates on \(targetPhotos.count.formatted()) photos on Flickr."
+        ]
+        if publicCount > 0 {
+            parts.append("\(publicCount.formatted()) of these \(publicCount == 1 ? "photo is" : "photos are") public, so their location will be publicly visible.")
+        } else {
+            parts.append("None of these photos are public.")
+        }
+        if existingGeoCount > 0 {
+            parts.append("Existing GPS coordinates on \(existingGeoCount.formatted()) photo\(existingGeoCount == 1 ? "" : "s") will be overwritten.")
+        }
+        return parts.joined(separator: " ")
+    }
+
+    private func commitSelectedLocation() {
+        guard let coord = selectedCoordinate else { return }
+        let place = selectedPlace
+        let targets = targetPhotos
+        dismiss()
+        Task {
+            await model.bulkSetLocation(
+                latitude: coord.latitude,
+                longitude: coord.longitude,
+                place: place,
+                for: targets
+            )
         }
     }
 
@@ -203,29 +250,43 @@ struct LocationPickerSheet: View {
         searchTask?.cancel()
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard trimmed.count >= 2 else {
+            searchToken = UUID()
+            isSearching = false
             results = []
             return
         }
+        let token = UUID()
+        searchToken = token
         searchTask = Task {
             try? await Task.sleep(for: .milliseconds(250))
-            guard !Task.isCancelled else { return }
-            await performSearch(trimmed)
+            guard !Task.isCancelled, searchToken == token else { return }
+            await performSearch(trimmed, token: token)
         }
     }
 
     private func runPlaceSearch() {
         searchTask?.cancel()
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
-        searchTask = Task { await performSearch(trimmed) }
+        guard !trimmed.isEmpty else {
+            searchToken = UUID()
+            isSearching = false
+            return
+        }
+        let token = UUID()
+        searchToken = token
+        searchTask = Task { await performSearch(trimmed, token: token) }
     }
 
-    private func performSearch(_ text: String) async {
+    private func performSearch(_ text: String, token: UUID) async {
         isSearching = true
+        defer {
+            if searchToken == token {
+                isSearching = false
+            }
+        }
         let found = await PlaceSearchService.search(query: text)
-        guard !Task.isCancelled else { return }
+        guard !Task.isCancelled, searchToken == token else { return }
         results = found
-        isSearching = false
     }
 
     private func pickSearchResult(_ item: PlaceSearchResult) {
@@ -250,9 +311,27 @@ struct GPXImportSheet: View {
 
     let targetPhotos: [Photo]
 
+    private struct MatchParams: Equatable {
+        let trackPointCount: Int
+        let cameraOffsetMinutes: Int
+        let maxGapMinutes: Int
+        let overwriteExisting: Bool
+    }
+
+    private static let emptySummary = GPXMatchSummary(
+        matches: [],
+        skippedAlreadyGeotagged: 0,
+        skippedNoDate: 0,
+        unmatchedOutOfRange: 0
+    )
+
+    private static let allowedGPXExtensions: Set<String> = ["gpx", "xml"]
+
     @State private var track: GPXTrack?
     @State private var fileName: String?
     @State private var parseError: String?
+    @State private var isParsingGPX = false
+    @State private var isMatching = false
     @State private var cameraOffsetMinutes: Int = TimeZone.current.secondsFromGMT() / 60
     @State private var suggestedOffsetNote: String?
     @State private var maxGapMinutes: Int = 30
@@ -260,6 +339,14 @@ struct GPXImportSheet: View {
     @State private var showFileImporter = false
     @State private var isDropTargeted = false
     @State private var cameraPosition: MapCameraPosition = .automatic
+    @State private var summary: GPXMatchSummary = GPXImportSheet.emptySummary
+    @State private var trackPolylineCoords: [CLLocationCoordinate2D] = []
+    @State private var lastMatchedParams: MatchParams?
+    @State private var parseTask: Task<Void, Never>?
+    @State private var parseToken = UUID()
+    @State private var matchTask: Task<Void, Never>?
+    @State private var matchToken = UUID()
+    @State private var showApplyConfirmation = false
 
     private static let gpxTypes: [UTType] = {
         var list: [UTType] = [.xml]
@@ -269,50 +356,30 @@ struct GPXImportSheet: View {
         return list
     }()
 
-    private var summary: GPXMatchSummary {
-        guard let track else {
-            return GPXMatchSummary(matches: [], skippedAlreadyGeotagged: 0, skippedNoDate: 0, unmatchedOutOfRange: 0)
-        }
-        return GPXMatcher.match(
-            photos: targetPhotos,
-            track: track,
-            cameraUTCOffsetSeconds: TimeInterval(cameraOffsetMinutes * 60),
-            maxGapSeconds: TimeInterval(maxGapMinutes * 60),
-            overwriteExisting: overwriteExisting
-        )
-    }
-
-    private var trackPolylineCoords: [CLLocationCoordinate2D] {
-        guard let track else { return [] }
-        // Downsample very dense tracks for smooth MapKit polyline rendering.
-        let pts = track.points
-        let step = max(1, pts.count / 1000)
-        var coords: [CLLocationCoordinate2D] = []
-        coords.reserveCapacity(min(pts.count, 1002))
-        for i in stride(from: 0, to: pts.count, by: step) {
-            coords.append(CLLocationCoordinate2D(latitude: pts[i].latitude, longitude: pts[i].longitude))
-        }
-        if let last = pts.last {
-            coords.append(CLLocationCoordinate2D(latitude: last.latitude, longitude: last.longitude))
-        }
-        return coords
-    }
-
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             HStack {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Match GPX Track")
                         .font(.title2.bold())
-                    Text("Auto-geotag \(targetPhotos.count) photo\(targetPhotos.count == 1 ? "" : "s") by matching capture timestamps against a GPX log.")
+                    Text("Auto-geotag \(targetPhotos.count.formatted()) photo\(targetPhotos.count == 1 ? "" : "s") by matching capture timestamps against a GPX log.")
                         .font(.callout)
                         .foregroundStyle(.secondary)
                 }
                 Spacer()
                 Button("Choose GPX…") { showFileImporter = true }
+                    .disabled(isParsingGPX)
             }
 
-            if let track {
+            if isParsingGPX {
+                VStack(spacing: 10) {
+                    ProgressView()
+                    Text("Parsing GPX track & matching camera timezone…")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if let track {
                 trackSummaryBar(track)
                 controlsSection
                 trackPreviewMap
@@ -329,24 +396,34 @@ struct GPXImportSheet: View {
 
             HStack {
                 if track != nil {
-                    let s = summary
-                    Text("\(s.matches.count) matched · \(s.unmatchedOutOfRange) out of range"
-                         + (s.skippedAlreadyGeotagged > 0 ? " · \(s.skippedAlreadyGeotagged) already geotagged" : "")
-                         + (s.skippedNoDate > 0 ? " · \(s.skippedNoDate) undated" : ""))
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                    if isMatching {
+                        HStack(spacing: 6) {
+                            ProgressView().controlSize(.mini)
+                            Text("Matching timestamps…")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    } else {
+                        let s = summary
+                        Text("\(s.matches.count) matched · \(s.unmatchedOutOfRange) out of range"
+                             + (s.skippedAlreadyGeotagged > 0 ? " · \(s.skippedAlreadyGeotagged) already geotagged" : "")
+                             + (s.skippedNoDate > 0 ? " · \(s.skippedNoDate) undated" : ""))
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
                 }
                 Spacer()
                 Button("Cancel") { dismiss() }
                 Button("Apply GPS to \(summary.matches.count) Photo\(summary.matches.count == 1 ? "" : "s")") {
-                    let toApply = summary.matches
-                    dismiss()
-                    Task {
-                        await model.applyGPXMatches(toApply)
+                    guard !summary.matches.isEmpty else { return }
+                    if summary.matches.count > 1 || overwriteExisting {
+                        showApplyConfirmation = true
+                    } else {
+                        commitMatches()
                     }
                 }
                 .buttonStyle(.borderedProminent)
-                .disabled(summary.matches.isEmpty || !model.canWrite)
+                .disabled(summary.matches.isEmpty || !model.canWrite || isParsingGPX || isMatching)
             }
         }
         .padding(20)
@@ -359,6 +436,65 @@ struct GPXImportSheet: View {
             if case let .success(urls) = result, let url = urls.first {
                 loadGPX(from: url)
             }
+        }
+        .confirmationDialog(
+            gpxApplyConfirmationTitle,
+            isPresented: $showApplyConfirmation,
+            titleVisibility: .visible
+        ) {
+            Button("Apply GPS to \(summary.matches.count.formatted()) Photo\(summary.matches.count == 1 ? "" : "s")") {
+                commitMatches()
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text(gpxApplyConfirmationMessage)
+        }
+        .onChange(of: cameraOffsetMinutes) {
+            scheduleRematch()
+        }
+        .onChange(of: maxGapMinutes) {
+            scheduleRematch()
+        }
+        .onChange(of: overwriteExisting) {
+            scheduleRematch()
+        }
+        .onDisappear {
+            parseTask?.cancel()
+            parseTask = nil
+            matchTask?.cancel()
+            matchTask = nil
+        }
+    }
+
+    private var gpxApplyConfirmationTitle: String {
+        let count = summary.matches.count
+        return "Apply GPX coordinates to \(count.formatted()) photo\(count == 1 ? "" : "s")?"
+    }
+
+    private var gpxApplyConfirmationMessage: String {
+        let matches = summary.matches
+        let publicCount = matches.filter(\.photo.isPublic).count
+        let overwriteCount = matches.filter(\.photo.hasLocation).count
+        var parts: [String] = [
+            "Writes interpolated GPS coordinates to \(matches.count.formatted()) photo\(matches.count == 1 ? "" : "s") on Flickr."
+        ]
+        if publicCount > 0 {
+            parts.append("\(publicCount.formatted()) of these \(publicCount == 1 ? "photo is" : "photos are") public, so their location will be publicly visible.")
+        } else {
+            parts.append("None of these photos are public.")
+        }
+        if overwriteCount > 0 {
+            parts.append("Existing GPS coordinates on \(overwriteCount.formatted()) already geotagged photo\(overwriteCount == 1 ? "" : "s") will be overwritten.")
+        }
+        return parts.joined(separator: " ")
+    }
+
+    private func commitMatches() {
+        let toApply = summary.matches
+        guard !toApply.isEmpty else { return }
+        dismiss()
+        Task {
+            await model.applyGPXMatches(toApply)
         }
     }
 
@@ -514,54 +650,194 @@ struct GPXImportSheet: View {
     }
 
     private func loadGPX(from url: URL) {
+        parseTask?.cancel()
+        matchTask?.cancel()
         parseError = nil
-        let needsScope = url.startAccessingSecurityScopedResource()
-        defer { if needsScope { url.stopAccessingSecurityScopedResource() } }
 
-        do {
-            let parsed = try GPXParser.parse(url: url)
-            track = parsed
-            fileName = url.lastPathComponent
+        let ext = url.pathExtension.lowercased()
+        guard Self.allowedGPXExtensions.contains(ext) else {
+            parseError = "Only .gpx or .xml track files can be imported."
+            return
+        }
 
-            if let suggested = GPXMatcher.suggestCameraUTCOffset(
-                for: targetPhotos,
-                track: parsed,
-                maxGapSeconds: TimeInterval(maxGapMinutes * 60)
-            ) {
-                let mins = Int((suggested / 60.0).rounded())
-                cameraOffsetMinutes = mins
-                suggestedOffsetNote = "Auto-matched \(Self.formatOffset(minutes: mins))"
-            } else {
-                suggestedOffsetNote = nil
+        let token = UUID()
+        parseToken = token
+        isParsingGPX = true
+
+        let photosSnapshot = targetPhotos
+        let initialOffsetMinutes = cameraOffsetMinutes
+        let gapMinutes = maxGapMinutes
+        let overwrite = overwriteExisting
+
+        parseTask = Task {
+            defer {
+                if parseToken == token {
+                    isParsingGPX = false
+                }
             }
 
-            if let region = trackRegion(for: parsed) {
-                cameraPosition = .region(region)
+            let outcome: Result<(
+                track: GPXTrack,
+                resolvedOffsetMinutes: Int,
+                suggestedNote: String?,
+                summary: GPXMatchSummary,
+                polylineCoords: [(lat: Double, lon: Double)],
+                bounds: (centerLat: Double, centerLon: Double, latDelta: Double, lonDelta: Double)?
+            ), Error> = await Task.detached(priority: .userInitiated) {
+                let needsScope = url.startAccessingSecurityScopedResource()
+                defer { if needsScope { url.stopAccessingSecurityScopedResource() } }
+
+                do {
+                    guard SecureFileIO.isRegularNonSymlinkFile(url) else {
+                        throw GPXError.unsupportedFile
+                    }
+                    if let values = try? url.resourceValues(forKeys: [.fileSizeKey]),
+                       let fileSize = values.fileSize,
+                       fileSize > GPXParser.maxFileBytes {
+                        throw GPXError.fileTooLarge(maxBytes: GPXParser.maxFileBytes)
+                    }
+                    try Task.checkCancellation()
+
+                    let parsed = try GPXParser.parse(url: url)
+                    try Task.checkCancellation()
+
+                    let resolvedOffset: Int
+                    let note: String?
+                    if let suggested = GPXMatcher.suggestCameraUTCOffset(
+                        for: photosSnapshot,
+                        track: parsed,
+                        maxGapSeconds: TimeInterval(gapMinutes * 60)
+                    ) {
+                        let mins = Int((suggested / 60.0).rounded())
+                        resolvedOffset = mins
+                        note = "Auto-matched \(Self.formatOffset(minutes: mins))"
+                    } else {
+                        resolvedOffset = initialOffsetMinutes
+                        note = nil
+                    }
+                    try Task.checkCancellation()
+
+                    let computedSummary = GPXMatcher.match(
+                        photos: photosSnapshot,
+                        track: parsed,
+                        cameraUTCOffsetSeconds: TimeInterval(resolvedOffset * 60),
+                        maxGapSeconds: TimeInterval(gapMinutes * 60),
+                        overwriteExisting: overwrite
+                    )
+                    try Task.checkCancellation()
+
+                    let pts = parsed.points
+                    let step = max(1, pts.count / 1000)
+                    var polyline: [(lat: Double, lon: Double)] = []
+                    polyline.reserveCapacity(min(pts.count, 1002))
+                    for i in stride(from: 0, to: pts.count, by: step) {
+                        polyline.append((pts[i].latitude, pts[i].longitude))
+                    }
+                    if let last = pts.last {
+                        polyline.append((last.latitude, last.longitude))
+                    }
+
+                    let bounds: (Double, Double, Double, Double)?
+                    if pts.isEmpty {
+                        bounds = nil
+                    } else {
+                        var minLat = Double.greatestFiniteMagnitude
+                        var maxLat = -Double.greatestFiniteMagnitude
+                        var minLon = Double.greatestFiniteMagnitude
+                        var maxLon = -Double.greatestFiniteMagnitude
+                        for pt in pts {
+                            minLat = min(minLat, pt.latitude)
+                            maxLat = max(maxLat, pt.latitude)
+                            minLon = min(minLon, pt.longitude)
+                            maxLon = max(maxLon, pt.longitude)
+                        }
+                        bounds = (
+                            (minLat + maxLat) / 2,
+                            (minLon + maxLon) / 2,
+                            max(0.015, (maxLat - minLat) * 1.35),
+                            max(0.015, (maxLon - minLon) * 1.35)
+                        )
+                    }
+
+                    return .success((parsed, resolvedOffset, note, computedSummary, polyline, bounds))
+                } catch {
+                    return .failure(error)
+                }
+            }.value
+
+            guard !Task.isCancelled, parseToken == token else { return }
+
+            switch outcome {
+            case let .success(result):
+                let params = MatchParams(
+                    trackPointCount: result.track.points.count,
+                    cameraOffsetMinutes: result.resolvedOffsetMinutes,
+                    maxGapMinutes: gapMinutes,
+                    overwriteExisting: overwrite
+                )
+                lastMatchedParams = params
+                track = result.track
+                fileName = url.lastPathComponent
+                cameraOffsetMinutes = result.resolvedOffsetMinutes
+                suggestedOffsetNote = result.suggestedNote
+                summary = result.summary
+                trackPolylineCoords = result.polylineCoords.map {
+                    CLLocationCoordinate2D(latitude: $0.lat, longitude: $0.lon)
+                }
+                if let bounds = result.bounds {
+                    cameraPosition = .region(MKCoordinateRegion(
+                        center: CLLocationCoordinate2D(latitude: bounds.centerLat, longitude: bounds.centerLon),
+                        span: MKCoordinateSpan(latitudeDelta: bounds.latDelta, longitudeDelta: bounds.lonDelta)
+                    ))
+                }
+            case let .failure(error):
+                if !(error is CancellationError) {
+                    parseError = HardenedSession.redactSensitiveText(error.localizedDescription)
+                }
             }
-        } catch {
-            parseError = error.localizedDescription
         }
     }
 
-    private func trackRegion(for track: GPXTrack) -> MKCoordinateRegion? {
-        guard !track.points.isEmpty else { return nil }
-        var minLat = Double.greatestFiniteMagnitude
-        var maxLat = -Double.greatestFiniteMagnitude
-        var minLon = Double.greatestFiniteMagnitude
-        var maxLon = -Double.greatestFiniteMagnitude
-        for pt in track.points {
-            minLat = min(minLat, pt.latitude)
-            maxLat = max(maxLat, pt.latitude)
-            minLon = min(minLon, pt.longitude)
-            maxLon = max(maxLon, pt.longitude)
-        }
-        return MKCoordinateRegion(
-            center: CLLocationCoordinate2D(latitude: (minLat + maxLat) / 2, longitude: (minLon + maxLon) / 2),
-            span: MKCoordinateSpan(
-                latitudeDelta: max(0.015, (maxLat - minLat) * 1.35),
-                longitudeDelta: max(0.015, (maxLon - minLon) * 1.35)
-            )
+    private func scheduleRematch() {
+        guard let currentTrack = track else { return }
+        let params = MatchParams(
+            trackPointCount: currentTrack.points.count,
+            cameraOffsetMinutes: cameraOffsetMinutes,
+            maxGapMinutes: maxGapMinutes,
+            overwriteExisting: overwriteExisting
         )
+        matchTask?.cancel()
+        if lastMatchedParams == params {
+            // Back to the settings already on screen: drop any match still running for others.
+            matchToken = UUID()
+            isMatching = false
+            return
+        }
+
+        let token = UUID()
+        matchToken = token
+        isMatching = true
+
+        let photosSnapshot = targetPhotos
+        matchTask = Task {
+            defer {
+                if matchToken == token {
+                    isMatching = false
+                }
+            }
+            let computed = await Task.detached(priority: .userInitiated) {
+                GPXMatcher.match(
+                    photos: photosSnapshot,
+                    track: currentTrack,
+                    cameraUTCOffsetSeconds: TimeInterval(params.cameraOffsetMinutes * 60),
+                    maxGapSeconds: TimeInterval(params.maxGapMinutes * 60),
+                    overwriteExisting: params.overwriteExisting
+                )
+            }.value
+            guard !Task.isCancelled, matchToken == token else { return }
+            lastMatchedParams = params
+            summary = computed
+        }
     }
 
     private func formatUTC(_ date: Date) -> String {
@@ -583,7 +859,7 @@ struct GPXImportSheet: View {
         return mins.sorted()
     }()
 
-    private static func formatOffset(minutes: Int) -> String {
+    nonisolated private static func formatOffset(minutes: Int) -> String {
         if minutes == 0 { return "UTC±00:00" }
         let sign = minutes > 0 ? "+" : "−"
         let absMin = abs(minutes)

@@ -34,8 +34,9 @@ printf 'APPL????' > "$APP/Contents/PkgInfo"
 
 echo "==> Signing (identity: $IDENTITY)"
 if [ "$IDENTITY" = "-" ]; then
-  # Ad-hoc local builds cannot use a secure timestamp server.
-  codesign --force --sign - --timestamp=none "$APP"
+  # Ad-hoc local builds cannot use a secure timestamp server, but they still
+  # get Hardened Runtime: this is the build that holds real keychain items.
+  codesign --force --sign - --options runtime --timestamp=none "$APP"
 else
   # Signed releases enable Hardened Runtime (mitigating DYLD injection, task
   # debugging, and unsigned executable memory) and include a secure timestamp.

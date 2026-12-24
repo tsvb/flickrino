@@ -151,6 +151,10 @@ public enum LibrarySyncer {
         return finalStats
     }
 
+    private static var incompleteListing: FlickrError {
+        .malformedResponse("Flickr returned an incomplete photo list. Nothing was removed; try syncing again.")
+    }
+
     private static func fullSync(
         client: FlickrClient,
         userID: String,
@@ -165,6 +169,7 @@ public enum LibrarySyncer {
         async let albumsTask = client.albums()
         async let firstPageTask = client.myPhotos(page: 1, perPage: 500)
         let (albums, firstPage) = try await (albumsTask, firstPageTask)
+        guard !firstPage.photos.isEmpty || firstPage.total == 0 else { throw incompleteListing }
 
         try await index.replaceAlbums(albums)
         try await index.upsertPhotos(firstPage.photos)
@@ -212,10 +217,16 @@ public enum LibrarySyncer {
                     throw error
                 }
             }
+
+            // A blank page in the middle of the listing is a bad response, not the end of the library.
+            // Pruning on it would delete real photos along with their saved EXIF and AI results.
+            if let emptyAt = firstEmptyPage.withLock({ $0 }), emptyAt < cappedPages, seenIDs.count < firstPage.total {
+                throw incompleteListing
+            }
         }
 
         try Task.checkCancellation()
-        try await index.deletePhotosNotIn(seenIDs)
+        try await index.deletePhotosNotIn(seenIDs, lastWrittenBefore: syncStartedAt)
 
         if !albums.isEmpty {
             try await syncAlbumMemberships(
@@ -237,6 +248,8 @@ public enum LibrarySyncer {
             }
         }
 
+        // Cancellation stops paging without raising an error, so check before moving the watermark.
+        try Task.checkCancellation()
         let ts = String(syncStartedAt.timeIntervalSince1970)
         try await index.setMetaValue(userID, for: "user_id")
         try await index.setMetaValue(ts, for: "last_full_sync")
@@ -335,6 +348,8 @@ public enum LibrarySyncer {
             }
         }
 
+        // Cancellation stops paging without raising an error, so check before moving the watermark.
+        try Task.checkCancellation()
         let ts = String(syncStartedAt.timeIntervalSince1970)
         try await index.setMetaValue(userID, for: "user_id")
         try await index.setMetaValue(ts, for: "last_incremental_sync")

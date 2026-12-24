@@ -149,22 +149,32 @@ public enum PhotoMapClusterer {
             let pDate = sortDate(of: photo)
             let pID = photo.id
 
-            if var bucket = buckets[key] {
-                let newIndex = bucket.photos.count
-                if bucket.isOrdered && !isBefore(dateA: bucket.lastDate, idA: bucket.lastID, dateB: pDate, idB: pID) {
-                    bucket.isOrdered = false
+            if let existingIdx = buckets.index(forKey: key) {
+                let newIndex = buckets.values[existingIdx].photos.count
+                if buckets.values[existingIdx].isOrdered
+                    && !isBefore(
+                        dateA: buckets.values[existingIdx].lastDate,
+                        idA: buckets.values[existingIdx].lastID,
+                        dateB: pDate,
+                        idB: pID
+                    ) {
+                    buckets.values[existingIdx].isOrdered = false
                 }
-                if isBefore(dateA: pDate, idA: pID, dateB: bucket.bestDate, idB: bucket.bestID) {
-                    bucket.bestIndex = newIndex
-                    bucket.bestDate = pDate
-                    bucket.bestID = pID
+                if isBefore(
+                    dateA: pDate,
+                    idA: pID,
+                    dateB: buckets.values[existingIdx].bestDate,
+                    idB: buckets.values[existingIdx].bestID
+                ) {
+                    buckets.values[existingIdx].bestIndex = newIndex
+                    buckets.values[existingIdx].bestDate = pDate
+                    buckets.values[existingIdx].bestID = pID
                 }
-                bucket.lastDate = pDate
-                bucket.lastID = pID
-                bucket.sumLat += lat
-                bucket.sumLon += lon
-                bucket.photos.append(photo)
-                buckets[key] = bucket
+                buckets.values[existingIdx].lastDate = pDate
+                buckets.values[existingIdx].lastID = pID
+                buckets.values[existingIdx].sumLat += lat
+                buckets.values[existingIdx].sumLon += lon
+                buckets.values[existingIdx].photos.append(photo)
             } else {
                 buckets[key] = Bucket(
                     photos: [photo],

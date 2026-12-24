@@ -5,12 +5,15 @@ import SwiftUI
 struct SettingsView: View {
     @Environment(AppModel.self) private var model
     @State private var showConnect = false
+    @State private var confirmSignOut = false
+    @State private var revealFlickrAPIKey = false
     @State private var cacheSize: String = "—"
 
     // Local open-weight model detection
     @State private var detectedLocalModels: [String] = []
     @State private var localServerStatus: String?
     @State private var isProbingLocalServer = false
+    @State private var detectLocalTask: Task<Void, Never>?
 
     // Gemini model detection, quota test & Google Cloud OAuth
     @State private var detectedGeminiModels: [String] = []
@@ -20,6 +23,9 @@ struct SettingsView: View {
     @State private var isTestingGemini = false
     @State private var isSigningInGoogle = false
     @State private var googleAuthTask: Task<Void, Never>?
+    @State private var detectGeminiTask: Task<Void, Never>?
+    @State private var testGeminiTask: Task<Void, Never>?
+    @State private var savedBadgeTask: Task<Void, Never>?
     @State private var savedBadge = false
 
     var body: some View {
@@ -33,23 +39,64 @@ struct SettingsView: View {
             storageTab
                 .tabItem { Label("Storage", systemImage: "internaldrive") }
         }
-        .frame(width: 560, height: 540)
+        .frame(width: 560, height: 560)
         .sheet(isPresented: $showConnect) {
             ConnectView().environment(model)
         }
+        .task {
+            model.refreshAppleVisionStatus()
+        }
         .onDisappear {
             googleAuthTask?.cancel()
+            detectGeminiTask?.cancel()
+            testGeminiTask?.cancel()
+            detectLocalTask?.cancel()
+            savedBadgeTask?.cancel()
+            model.flushVisionSettingsPersistence()
         }
     }
 
     private func flickrTab(model: AppModel) -> some View {
         @Bindable var model = model
         return Form {
+            if let errStatus = model.credentialLoadError {
+                Section {
+                    Label(
+                        "Keychain read failed (status \(errStatus)). Saving is disabled until Keychain access is restored so existing credentials cannot be overwritten.",
+                        systemImage: "exclamationmark.triangle.fill"
+                    )
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
+                    Button("Retry Keychain Read") {
+                        Task { await model.loadCredentials() }
+                    }
+                    .controlSize(.small)
+                }
+            }
+
             Section {
-                TextField("API key", text: $model.app.key)
+                HStack(spacing: 6) {
+                    if revealFlickrAPIKey {
+                        TextField("API key", text: $model.app.key)
+                    } else {
+                        SecureField("API key", text: $model.app.key)
+                    }
+                    Button {
+                        revealFlickrAPIKey.toggle()
+                    } label: {
+                        Image(systemName: revealFlickrAPIKey ? "eye.slash" : "eye")
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                    .help(revealFlickrAPIKey ? "Hide API key" : "Reveal API key")
+                }
                 SecureField("Shared secret", text: $model.app.secret)
-                Button("Save") { model.saveCredentials() }
-                    .disabled(!model.app.isFilled)
+                Button("Save") {
+                    model.flushVisionSettingsPersistence()
+                    model.saveCredentials()
+                }
+                .disabled(!model.app.isFilled || model.credentialLoadError != nil)
             } header: {
                 Text("Application")
             } footer: {
@@ -64,7 +111,17 @@ struct SettingsView: View {
                     LabeledContent("Access level", value: model.permission.label)
                     HStack {
                         Button("Reconnect…") { showConnect = true }
+                        Button("Sign Out\u{2026}", role: .destructive) { confirmSignOut = true }
+                    }
+                    .confirmationDialog(
+                        "Sign out of Flickr?",
+                        isPresented: $confirmSignOut,
+                        titleVisibility: .visible
+                    ) {
                         Button("Sign Out", role: .destructive) { model.signOut() }
+                        Button("Cancel", role: .cancel) {}
+                    } message: {
+                        Text("This removes the local index, AI analyses, EXIF data, and saved Smart Views from this Mac. Nothing on Flickr changes.")
                     }
                     if !model.canDelete {
                         Text("Reconnect and choose \u{201C}Read, write, and delete\u{201D} to enable photo deletion.")
@@ -83,7 +140,7 @@ struct SettingsView: View {
 
     private func aiTab(model: AppModel) -> some View {
         @Bindable var model = model
-        let appleStatus = AppleVisionAnalyzer.status()
+        let appleStatus = model.cachedAppleVisionStatus
 
         return Form {
             Section("Provider") {
@@ -155,6 +212,7 @@ struct SettingsView: View {
                 SecureField("Gemini API key", text: $model.geminiKey)
                 HStack {
                     Button("Save") { saveCredentialsWithFeedback() }
+                        .disabled(model.credentialLoadError != nil)
                     if savedBadge {
                         Label("Saved", systemImage: "checkmark.circle.fill")
                             .font(.caption)
@@ -174,6 +232,7 @@ struct SettingsView: View {
 
                 HStack {
                     Button("Save Client") { model.saveCredentials() }
+                        .disabled(model.credentialLoadError != nil)
                     if isSigningInGoogle {
                         Button("Cancel Sign-In") {
                             googleAuthTask?.cancel()
@@ -207,13 +266,21 @@ struct SettingsView: View {
             ? model.hasGeminiKey
             : model.googleOAuthToken != nil
 
-        let isGemmaModel = model.visionSettings.geminiModel
-            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let validatedModelName = URLValidator.validatedGeminiModelName(model.visionSettings.geminiModel)
+        let isGeminiModelValid = validatedModelName != nil
+        let isGemmaModel = (validatedModelName ?? model.visionSettings.geminiModel)
             .lowercased()
             .hasPrefix("gemma-")
 
         Section {
             TextField("Model ID", text: $model.visionSettings.geminiModel)
+
+            if !model.visionSettings.geminiModel.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !isGeminiModelValid {
+                Label("Invalid model ID. Use only letters, numbers, '.', '_', and '-' (no slashes, '..', or query characters).", systemImage: "exclamationmark.triangle.fill")
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
 
             Picker("Thinking", selection: $model.visionSettings.geminiThinkingLevel) {
                 ForEach(GeminiThinkingLevel.allCases) { level in
@@ -233,14 +300,16 @@ struct SettingsView: View {
                 .fixedSize()
 
                 Button(isProbingGemini ? "Detecting…" : "Detect Models") {
-                    Task { await detectGeminiModels() }
+                    detectGeminiTask?.cancel()
+                    detectGeminiTask = Task { await detectGeminiModels() }
                 }
                 .disabled(isProbingGemini || isTestingGemini || !hasGeminiCredentials)
 
                 Button(isTestingGemini ? "Testing…" : "Test Model") {
-                    Task { await testSelectedGeminiModel() }
+                    testGeminiTask?.cancel()
+                    testGeminiTask = Task { await testSelectedGeminiModel() }
                 }
-                .disabled(isTestingGemini || isProbingGemini || !model.canRunVision)
+                .disabled(isTestingGemini || isProbingGemini || !isGeminiModelValid || !hasGeminiCredentials)
 
                 if !detectedGeminiModels.isEmpty {
                     Menu("Detected (\(detectedGeminiModels.count))") {
@@ -276,6 +345,7 @@ struct SettingsView: View {
         Section {
             SecureField("Anthropic API key", text: $model.anthropicKey)
             Button("Save") { model.saveCredentials() }
+                .disabled(model.credentialLoadError != nil)
         } header: {
             Text("Anthropic Credentials")
         } footer: {
@@ -304,14 +374,32 @@ struct SettingsView: View {
     private func localOpenWeightSections(model: AppModel) -> some View {
         @Bindable var model = model
 
+        let urlCheckWithRemote = URLValidator.validateLocalServerURL(
+            model.visionSettings.localServerURL,
+            allowRemoteHTTPS: true
+        )
+        let effectiveURLCheck = URLValidator.validateLocalServerURL(
+            model.visionSettings.localServerURL,
+            allowRemoteHTTPS: model.visionSettings.allowRemoteLocalServerHTTPS
+        )
+        let isRemoteHTTPS: Bool = {
+            if case .validRemoteHTTPS = urlCheckWithRemote { return true }
+            return false
+        }()
+        let normalizedCurrent = LocalServerVision.normalizeBaseURL(
+            model.visionSettings.localServerURL,
+            allowRemoteHTTPS: model.visionSettings.allowRemoteLocalServerHTTPS
+        )
+
         Section {
             HStack(spacing: 6) {
                 Text("Runner").foregroundStyle(.secondary)
                 Spacer()
                 ForEach(LocalServerVision.runnerPresets) { runner in
-                    let isSelected = LocalServerVision.normalizeBaseURL(model.visionSettings.localServerURL) == runner.baseURL
+                    let isSelected = normalizedCurrent == runner.baseURL
                     Button(runner.label) {
                         model.visionSettings.localServerURL = runner.baseURL
+                        model.visionSettings.allowRemoteLocalServerHTTPS = false
                         localServerStatus = runner.hint
                     }
                     .buttonStyle(.bordered)
@@ -322,6 +410,24 @@ struct SettingsView: View {
 
             TextField("Base URL", text: $model.visionSettings.localServerURL)
             TextField("Model name", text: $model.visionSettings.localServerModel)
+
+            if isRemoteHTTPS {
+                Toggle(isOn: $model.visionSettings.allowRemoteLocalServerHTTPS) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Allow sending photos to this remote HTTPS server")
+                        Text("This URL is not localhost. Photos and metadata will leave this Mac over HTTPS.")
+                            .font(.caption)
+                            .foregroundStyle(.orange)
+                    }
+                }
+            }
+
+            if case let .invalid(reason) = effectiveURLCheck {
+                Label(reason, systemImage: "exclamationmark.triangle.fill")
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
 
             HStack {
                 Menu("Open-Weight Presets") {
@@ -335,9 +441,12 @@ struct SettingsView: View {
                 .fixedSize()
 
                 Button(isProbingLocalServer ? "Detecting…" : "Detect Running") {
-                    Task { await detectLocalModels(baseURL: model.visionSettings.localServerURL) }
+                    let url = model.visionSettings.localServerURL
+                    let allowRemote = model.visionSettings.allowRemoteLocalServerHTTPS
+                    detectLocalTask?.cancel()
+                    detectLocalTask = Task { await detectLocalModels(baseURL: url, allowRemoteHTTPS: allowRemote) }
                 }
-                .disabled(isProbingLocalServer)
+                .disabled(isProbingLocalServer || effectiveURLCheck.url == nil)
 
                 if !detectedLocalModels.isEmpty {
                     Menu("Detected (\(detectedLocalModels.count))") {
@@ -358,7 +467,7 @@ struct SettingsView: View {
         } header: {
             Text("Open-Weight Local Server (Gemma 3 & Others)")
         } footer: {
-            Text("Runs 100% locally on Apple Silicon at $0 cost. Recommended: Google's Gemma 3 (ollama pull gemma3:12b), Qwen 2.5 VL, or Llama 3.2 Vision via Ollama, LM Studio, or MLX-VLM.")
+            Text("Defaults to 100% local loopback inference (127.0.0.1 / localhost) at $0 cost. Non-loopback endpoints require HTTPS and explicit opt-in above.")
                 .font(.caption)
         }
     }
@@ -391,16 +500,19 @@ struct SettingsView: View {
                 geminiStatusIsError = false
             } catch {
                 geminiStatusIsError = true
-                geminiStatus = error.localizedDescription
+                geminiStatus = HardenedSession.redactSensitiveText(error.localizedDescription)
             }
         }
     }
 
     private func saveCredentialsWithFeedback() {
+        model.flushVisionSettingsPersistence()
         model.saveCredentials()
         savedBadge = true
-        Task {
+        savedBadgeTask?.cancel()
+        savedBadgeTask = Task {
             try? await Task.sleep(for: .seconds(2.5))
+            guard !Task.isCancelled else { return }
             savedBadge = false
         }
     }
@@ -413,15 +525,18 @@ struct SettingsView: View {
         do {
             let cred = try await model.resolveGeminiCredential()
             let models = try await GeminiVision.listModels(credential: cred)
+            guard !Task.isCancelled else { return }
             detectedGeminiModels = models
             geminiStatusIsError = false
             geminiStatus = models.isEmpty
                 ? "Connected, but no generateContent models were returned."
                 : "Found \(models.count) Gemini/Gemma model\(models.count == 1 ? "" : "s"). Use Test Model to verify quota for your selected model."
+        } catch is CancellationError {
+            return
         } catch {
             detectedGeminiModels = []
             geminiStatusIsError = true
-            geminiStatus = error.localizedDescription
+            geminiStatus = HardenedSession.redactSensitiveText(error.localizedDescription)
         }
     }
 
@@ -436,27 +551,36 @@ struct SettingsView: View {
                 credential: cred,
                 model: model.visionSettings.geminiModel
             )
+            guard !Task.isCancelled else { return }
             geminiStatusIsError = false
             geminiStatus = summary
+        } catch is CancellationError {
+            return
         } catch {
             geminiStatusIsError = true
-            geminiStatus = error.localizedDescription
+            geminiStatus = HardenedSession.redactSensitiveText(error.localizedDescription)
         }
     }
 
-    private func detectLocalModels(baseURL: String) async {
+    private func detectLocalModels(baseURL: String, allowRemoteHTTPS: Bool) async {
         isProbingLocalServer = true
         localServerStatus = nil
         defer { isProbingLocalServer = false }
         do {
-            let models = try await LocalServerVision.listModels(baseURL: baseURL)
+            let models = try await LocalServerVision.listModels(
+                baseURL: baseURL,
+                allowRemoteHTTPS: allowRemoteHTTPS
+            )
+            guard !Task.isCancelled else { return }
             detectedLocalModels = models
             localServerStatus = models.isEmpty
                 ? "Connected, but no models are currently installed. Try `ollama pull gemma3:12b`."
                 : "Found \(models.count) local model\(models.count == 1 ? "" : "s")."
+        } catch is CancellationError {
+            return
         } catch {
             detectedLocalModels = []
-            localServerStatus = error.localizedDescription
+            localServerStatus = HardenedSession.redactSensitiveText(error.localizedDescription)
         }
     }
 
@@ -477,12 +601,12 @@ struct SettingsView: View {
                     Button("Sync Updates") {
                         model.startIndexSync(forceFull: false)
                     }
-                    .disabled(!model.isConnected || model.isSyncingIndex)
+                    .disabled(!model.isConnected || model.syncStatus.isSyncingIndex)
 
                     Button("Rebuild Full Index") {
                         model.rebuildIndex()
                     }
-                    .disabled(!model.isConnected || model.isSyncingIndex)
+                    .disabled(!model.isConnected || model.syncStatus.isSyncingIndex)
                 }
             }
 
@@ -502,7 +626,7 @@ struct SettingsView: View {
                 }
             }
             Section {
-                Text("Credentials live in your login keychain. The local search index, thumbnails, and EXIF cache live under ~/Library/Application Support and ~/Library/Caches.")
+                Text("Credentials live in your login keychain. The local search index, EXIF table, and private thumbnail cache live under ~/Library/Application Support and ~/Library/Caches with owner-only permissions.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }

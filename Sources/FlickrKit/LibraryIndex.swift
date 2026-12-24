@@ -168,7 +168,7 @@ public enum LibraryIndexError: LocalizedError {
 /// in Albums and "Not in an album", where Flickr's API drops most filter parameters.
 public actor LibraryIndex {
     private static let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
-    private static let schemaVersion: Int32 = 4
+    private static let schemaVersion: Int32 = 5
     private static let inClauseChunkSize = 500
 
     private static let gmtCalendar: Calendar = {
@@ -496,6 +496,26 @@ public actor LibraryIndex {
                 }
 
                 try exec(db, "PRAGMA user_version = 4;")
+            }
+        }
+
+        // Single-column indexes on low-cardinality flags made the planner sort most of the library
+        // for every page. Pairing each flag with the sort key lets it stop after one page.
+        if currentVersion < 5 {
+            try transaction(db) {
+                try exec(db, """
+                    DROP INDEX IF EXISTS idx_photos_geo;
+                    DROP INDEX IF EXISTS idx_photos_public;
+                    DROP INDEX IF EXISTS idx_photos_media;
+                    DROP INDEX IF EXISTS idx_photos_taken;
+                    DROP INDEX IF EXISTS idx_photos_uploaded;
+                    CREATE INDEX IF NOT EXISTS idx_photos_media_uploaded ON photos(media, date_uploaded DESC, id DESC);
+                    CREATE INDEX IF NOT EXISTS idx_photos_public_uploaded ON photos(is_public, date_uploaded DESC, id DESC);
+                    CREATE INDEX IF NOT EXISTS idx_photos_geo_uploaded ON photos(has_geo, date_uploaded DESC, id DESC);
+                    CREATE INDEX IF NOT EXISTS idx_photos_geo_taken ON photos(has_geo, date_taken DESC, id DESC);
+                    CREATE INDEX IF NOT EXISTS idx_photo_tags_raw ON photo_tags(tag_raw);
+                    PRAGMA user_version = 5;
+                """)
             }
         }
     }
@@ -1045,10 +1065,18 @@ public actor LibraryIndex {
     }
 
     /// Prunes photos that are no longer present in Flickr after a full sync.
-    public func deletePhotosNotIn(_ validIDs: Set<String>) throws {
+    /// - Parameter cutoff: rows written at or after this moment are kept, so a photo uploaded while
+    ///   the sync was paging is not mistaken for a deleted one.
+    public func deletePhotosNotIn(_ validIDs: Set<String>, lastWrittenBefore cutoff: Date = .distantFuture) throws {
         let db = try connection()
-        let existing = try allPhotoIDs(db)
-        let stale = existing.filter { !validIDs.contains($0) }
+        let stmt = try prepare(db, "SELECT id FROM photos WHERE updated_at < ?;")
+        defer { sqlite3_finalize(stmt) }
+        sqlite3_bind_double(stmt, 1, cutoff.timeIntervalSince1970)
+        var stale: [String] = []
+        while try stepOptionalRow(db, stmt) {
+            let id = columnText(stmt, 0)
+            if !validIDs.contains(id) { stale.append(id) }
+        }
         if !stale.isEmpty {
             try deletePhotos(stale)
         }
@@ -2129,6 +2157,9 @@ public actor LibraryIndex {
                 joins.append("INNER JOIN photos_fts fts ON fts.rowid = p.rowid")
                 clauses.append("photos_fts MATCH ?")
                 bindings.append(.text(ftsExpr))
+            } else {
+                // Only punctuation or emoji, which the tokenizer never indexes: nothing can match.
+                clauses.append("0")
             }
         }
 
@@ -2598,7 +2629,9 @@ public actor LibraryIndex {
             let cleaned = term
                 .replacingOccurrences(of: "\0", with: "")
                 .trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !cleaned.isEmpty else { continue }
+            // A term with no letters or digits ("&" in "Black & White") yields no FTS5 tokens,
+            // and ANDing an empty phrase would match nothing at all.
+            guard cleaned.unicodeScalars.contains(where: CharacterSet.alphanumerics.contains) else { continue }
             let escaped = cleaned.replacingOccurrences(of: "\"", with: "\"\"")
             if cleaned.contains(where: \.isWhitespace) {
                 parts.append("\"\(escaped)\"")

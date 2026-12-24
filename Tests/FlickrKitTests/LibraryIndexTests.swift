@@ -310,11 +310,11 @@ struct LibraryIndexTests {
         #expect(noCountResult.total == 2)
     }
 
-    @Test("Schema v4 query plans use rowid FTS5, composite sort indexes, photo_tags, and title_norm range index")
-    func schemaV4ExplainQueryPlans() async throws {
+    @Test("Query plans use rowid FTS5, composite sort indexes, photo_tags, and title_norm range index")
+    func explainQueryPlans() async throws {
         let index = LibraryIndex(inMemory: true)
         try await index.upsertPhotos(samplePhotos())
-        #expect(try await index.schemaVersionValue() == 4)
+        #expect(try await index.schemaVersionValue() == 5)
 
         // 1. FTS5 search joins on INTEGER PRIMARY KEY (rowid=?) instead of scanning photo_id
         var ftsFilter = PhotoFilter()
@@ -465,7 +465,7 @@ struct LibraryIndexTests {
 
         // Open with LibraryIndex -> triggers transactional v3 -> v4 migration.
         let index = LibraryIndex(fileURL: dbURL)
-        #expect(try await index.schemaVersionValue() == 4)
+        #expect(try await index.schemaVersionValue() == 5)
 
         // 1. Rebuilt rowid FTS5 finds both migrated photos with prefix & diacritic matching
         var f = PhotoFilter()
@@ -804,5 +804,125 @@ struct LibraryIndexTests {
         // Stopped early upon hitting empty page (far fewer than maxRemotePages = 10,000!).
         let callsMade = myPhotosPageCalls.withLock { $0.count }
         #expect(callsMade <= 5)
+    }
+
+    @Test("Flag filters page through a composite index instead of sorting the library")
+    func flagFiltersAvoidTempSort() async throws {
+        let index = LibraryIndex(inMemory: true)
+        try await index.upsertPhotos(samplePhotos())
+
+        func plan(_ text: String, sort: PhotoFilter.Sort? = nil) async throws -> String {
+            var filter = PhotoFilter()
+            filter.text = text
+            filter.sort = sort
+            return try await index.explainSearchPlan(scope: .all, filter: filter).joined(separator: "\n")
+        }
+        for text in ["is:public", "is:geotagged", "is:ungeotagged", "is:photo"] {
+            let result = try await plan(text)
+            #expect(!result.contains("USE TEMP B-TREE"), "\(text): \(result)")
+        }
+        let geoByCapture = try await plan("is:geotagged", sort: .dateTakenDesc)
+        #expect(!geoByCapture.contains("USE TEMP B-TREE"), "\(geoByCapture)")
+    }
+
+    @Test("Punctuation inside a search does not hide every result")
+    func searchIgnoresBarePunctuation() async throws {
+        let index = LibraryIndex(inMemory: true)
+        try await index.upsertPhotos([
+            Photo(id: "1", title: "Black & White"),
+            Photo(id: "2", title: "Color"),
+        ])
+        func ids(_ text: String) async throws -> [String] {
+            var filter = PhotoFilter()
+            filter.text = text
+            return try await index.search(scope: .all, filter: filter).photos.map(\.id)
+        }
+        #expect(try await ids("Black & White") == ["1"])
+        #expect(try await ids("black - white") == ["1"])
+        #expect(try await ids("&").isEmpty)
+    }
+
+    @Test("A blank page mid-listing fails the full sync without pruning or completing it")
+    func fullSyncRejectsTruncatedListing() async throws {
+        let truncated = Mutex(false)
+        let session = SyncMockURLProtocol.makeSession { request in
+            let query = OAuth1.parseFormEncoded(request.url?.query ?? "")
+            let page = Int(query["page"] ?? "1") ?? 1
+            let body: String
+            switch query["method"] ?? "" {
+            case "flickr.photosets.getList":
+                body = #"{"stat":"ok","photosets":{"page":1,"pages":1,"photoset":[]}}"#
+            case "flickr.people.getPhotos":
+                let photo = truncated.withLock { $0 } && page == 2 ? "" : #"{"id":"\#(page)","owner":"42@N00","secret":"s","server":"1","title":"P"}"#
+                body = #"{"stat":"ok","photos":{"page":\#(page),"pages":4,"total":4,"photo":[\#(photo)]}}"#
+            default:
+                body = #"{"stat":"ok"}"#
+            }
+            return (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data(body.utf8))
+        }
+        let client = FlickrClient(
+            app: FlickrAppCredentials(key: "k", secret: "s"),
+            token: FlickrAccessToken(token: "t", secret: "ts", userID: "42@N00", username: "u", fullName: "U"),
+            session: session
+        )
+        let index = LibraryIndex(inMemory: true)
+        let complete = try await LibrarySyncer.sync(client: client, index: index, forceFull: true) { _ in }
+        #expect(complete.photoCount == 4)
+
+        truncated.withLock { $0 = true }
+        await #expect(throws: FlickrError.self) {
+            _ = try await LibrarySyncer.sync(client: client, index: index, forceFull: true) { _ in }
+        }
+        let after = try await index.stats()
+        #expect(after.photoCount == 4)
+        #expect(after.lastFullSync == complete.lastFullSync)
+    }
+
+    @Test("Pruning keeps rows written after the sync began")
+    func pruningKeepsRowsWrittenDuringSync() async throws {
+        let index = LibraryIndex(inMemory: true)
+        try await index.upsertPhotos([Photo(id: "1", title: "Old")])
+        let started = Date()
+        try await Task.sleep(for: .milliseconds(5))
+        try await index.upsertPhotos([Photo(id: "2", title: "Uploaded mid-sync")])
+        try await index.deletePhotosNotIn([], lastWrittenBefore: started)
+        #expect(try await index.stats().photoCount == 1)
+        #expect(try await index.photo(id: "2") != nil)
+    }
+
+    @Test("Tag edits are sent as deltas and never flatten the owner's raw spellings")
+    func tagEditsPreserveRawTags() async throws {
+        #expect(BulkMetadata.normalizedTag("New York, NY!") == "newyorkny")
+        #expect(BulkMetadata.updatedRawTags(existing: ["New York", "Sunset"], adding: ["night"], removing: ["sunset"]) == ["New York", "night"])
+        #expect(BulkMetadata.updatedRawTags(existing: ["New York"], adding: ["newyork"], removing: ["beach"]) == nil)
+
+        let calls = Mutex<[(method: String, tags: String)]>([])
+        let session = SyncMockURLProtocol.makeSession { request in
+            var raw = request.url?.query ?? ""
+            if let stream = request.httpBodyStream {
+                stream.open()
+                defer { stream.close() }
+                var data = Data()
+                var buffer = [UInt8](repeating: 0, count: 4096)
+                while case let read = stream.read(&buffer, maxLength: buffer.count), read > 0 { data.append(contentsOf: buffer[..<read]) }
+                raw = String(decoding: data, as: UTF8.self)
+            }
+            let query = OAuth1.parseFormEncoded(raw)
+            calls.withLock { $0.append((query["method"] ?? "", query["tags"] ?? "")) }
+            let body = #"{"stat":"ok","photo":{"id":"1","tags":{"tag":[{"id":"a","raw":"New York","_content":"newyork"},{"id":"b","raw":"Beaches","_content":"beaches"}]}}}"#
+            return (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data(body.utf8))
+        }
+        let client = FlickrClient(
+            app: FlickrAppCredentials(key: "k", secret: "s"),
+            token: FlickrAccessToken(token: "t", secret: "ts", userID: "42@N00", username: "u", fullName: "U"),
+            permission: .write,
+            session: session
+        )
+        try await client.updateTags(photoID: "1", adding: ["golden hour"], removing: [])
+        try await client.updateTags(photoID: "1", adding: ["beach"], removing: ["beaches"])
+        let seen = calls.withLock { $0 }
+        #expect(seen.map(\.method) == ["flickr.photos.addTags", "flickr.photos.getInfo", "flickr.photos.setTags"])
+        #expect(seen.first?.tags == "\"golden hour\"")
+        #expect(seen.last?.tags == "\"New York\" beach")
     }
 }

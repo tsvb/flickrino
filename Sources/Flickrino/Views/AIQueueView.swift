@@ -12,6 +12,7 @@ struct AIQueueView: View {
     @State private var scopeChoice = EnqueueScope.library
     @State private var filterMode = QueueFilter.all
     @State private var isEnqueueing = false
+    @State private var pendingBulkApply: BulkApplyAction?
 
     enum EnqueueScope: String, CaseIterable, Identifiable {
         case library = "Entire Library"
@@ -28,6 +29,63 @@ struct AIQueueView: View {
         var id: String { rawValue }
     }
 
+    enum BulkApplyAction: Equatable {
+        case applyAll(count: Int)
+        case titlesOnly(count: Int)
+        case fillEmptyDescriptions(count: Int)
+        case replaceAllDescriptions(count: Int)
+        case mergeTags(count: Int)
+
+        var dialogTitle: String {
+            switch self {
+            case let .applyAll(count):
+                return "Apply AI titles, empty descriptions, and tags to \(count.formatted()) photo\(count == 1 ? "" : "s")?"
+            case let .titlesOnly(count):
+                return "Overwrite titles on up to \(count.formatted()) photo\(count == 1 ? "" : "s")?"
+            case let .fillEmptyDescriptions(count):
+                return "Fill empty descriptions on up to \(count.formatted()) photo\(count == 1 ? "" : "s")?"
+            case let .replaceAllDescriptions(count):
+                return "Replace existing descriptions on up to \(count.formatted()) photo\(count == 1 ? "" : "s")?"
+            case let .mergeTags(count):
+                return "Merge AI tags into up to \(count.formatted()) photo\(count == 1 ? "" : "s")?"
+            }
+        }
+
+        var confirmButtonLabel: String {
+            switch self {
+            case .applyAll: return "Apply All"
+            case .titlesOnly: return "Apply Titles"
+            case .fillEmptyDescriptions: return "Fill Empty Descriptions"
+            case .replaceAllDescriptions: return "Replace Descriptions"
+            case .mergeTags: return "Merge Tags"
+            }
+        }
+
+        var isDestructive: Bool {
+            switch self {
+            case .applyAll, .titlesOnly, .replaceAllDescriptions:
+                return true
+            case .fillEmptyDescriptions, .mergeTags:
+                return false
+            }
+        }
+
+        var dialogMessage: String {
+            switch self {
+            case .applyAll:
+                return "This writes AI-suggested titles (replacing existing titles), fills empty descriptions, and merges tags on Flickr for every ready/completed photo in the queue. You can click Stop Applying at any time."
+            case .titlesOnly:
+                return "Existing Flickr titles on ready/completed queue photos will be replaced with AI suggestions. You can click Stop Applying at any time."
+            case .fillEmptyDescriptions:
+                return "Only photos without a description will be updated on Flickr. Existing descriptions are preserved."
+            case .replaceAllDescriptions:
+                return "Existing hand-written descriptions on ready/completed queue photos will be overwritten on Flickr with AI summaries. You can click Stop Applying at any time."
+            case .mergeTags:
+                return "AI-suggested tags will be added alongside existing tags on Flickr without removing current tags."
+            }
+        }
+    }
+
     private var queue: VisionQueue { model.visionQueue }
 
     private var activeSourceForEnqueue: PhotoSource {
@@ -36,7 +94,8 @@ struct AIQueueView: View {
 
     private var filteredItems: [VisionQueueItem] {
         switch filterMode {
-        case .all: return queue.items
+        case .all:
+            return queue.items
         case .active:
             return queue.items.filter {
                 switch $0.status {
@@ -56,14 +115,6 @@ struct AIQueueView: View {
         }
     }
 
-    private var totalSpentCost: Double {
-        queue.items.reduce(0) { sum, item in
-            guard let res = model.visionResults[item.id] else { return sum }
-            let usedModel = res.model.isEmpty ? model.visionSettings.activeModelID : res.model
-            return sum + VisionPricing.cost(model: usedModel, input: res.inputTokens, output: res.outputTokens)
-        }
-    }
-
     var body: some View {
         VStack(spacing: 0) {
             controlHeader
@@ -75,6 +126,49 @@ struct AIQueueView: View {
             }
         }
         .background(Color(nsColor: .textBackgroundColor))
+        .confirmationDialog(
+            pendingBulkApply?.dialogTitle ?? "Apply AI results?",
+            isPresented: Binding(
+                get: { pendingBulkApply != nil },
+                set: { if !$0 { pendingBulkApply = nil } }
+            ),
+            titleVisibility: .visible
+        ) {
+            if let action = pendingBulkApply {
+                Button(action.confirmButtonLabel, role: action.isDestructive ? .destructive : nil) {
+                    pendingBulkApply = nil
+                    executeBulkApply(action)
+                }
+            }
+            Button("Cancel", role: .cancel) { pendingBulkApply = nil }
+        } message: {
+            if let action = pendingBulkApply {
+                Text(action.dialogMessage)
+            }
+        }
+    }
+
+    private func executeBulkApply(_ action: BulkApplyAction) {
+        Task {
+            switch action {
+            case .applyAll:
+                await queue.applyBulkToReady(
+                    applyTitle: true,
+                    applyDescription: true,
+                    overwriteDescription: false,
+                    mergeTags: true,
+                    model: model
+                )
+            case .titlesOnly:
+                await queue.applyBulkToReady(applyTitle: true, model: model)
+            case .fillEmptyDescriptions:
+                await queue.applyBulkToReady(applyDescription: true, overwriteDescription: false, model: model)
+            case .replaceAllDescriptions:
+                await queue.applyBulkToReady(applyDescription: true, overwriteDescription: true, model: model)
+            case .mergeTags:
+                await queue.applyBulkToReady(mergeTags: true, model: model)
+            }
+        }
     }
 
     // MARK: - Control Header
@@ -82,6 +176,7 @@ struct AIQueueView: View {
     private var controlHeader: some View {
         @Bindable var model = model
         @Bindable var queue = model.visionQueue
+        let selectionCount = model.selection.count
 
         return VStack(alignment: .leading, spacing: 10) {
             // Row 1: Quick-enqueue bar (stream entire sets without chunk caps)
@@ -118,8 +213,8 @@ struct AIQueueView: View {
                 .controlSize(.small)
                 .disabled(isEnqueueing)
 
-                if !model.selectedPhotos.isEmpty {
-                    Button("Selected (\(model.selectedPhotos.count))") {
+                if selectionCount > 0 {
+                    Button("Selected (\(selectionCount))") {
                         queue.enqueue(model.selectedPhotos, existingResults: model.visionResults)
                     }
                     .controlSize(.small)
@@ -163,10 +258,17 @@ struct AIQueueView: View {
                         queue.start(using: model)
                     }
                     .buttonStyle(.borderedProminent)
-                    .disabled((queue.queuedCount == 0 && queue.skipAlreadyAnalyzed) || queue.items.isEmpty || !model.canRunVision)
+                    .disabled((queue.queuedCount == 0 && queue.skipAlreadyAnalyzed) || queue.items.isEmpty || !model.canRunVision || queue.isBulkApplying)
                 }
 
-                if queue.isRunning || queue.bulkApplyProgress != nil {
+                if queue.isBulkApplying {
+                    Button("Stop Applying", systemImage: "stop.circle.fill", role: .destructive) {
+                        queue.stopBulkApply()
+                    }
+                    .controlSize(.small)
+                }
+
+                if queue.isRunning || queue.isBulkApplying || queue.bulkApplyProgress != nil {
                     VStack(alignment: .leading, spacing: 2) {
                         ProgressView(value: queue.bulkApplyProgress ?? queue.progressFraction)
                             .frame(width: 190)
@@ -194,7 +296,7 @@ struct AIQueueView: View {
 
                 Spacer()
 
-                if queue.failedCount > 0 && !queue.isRunning {
+                if queue.failedCount > 0 && !queue.isRunning && !queue.isBulkApplying {
                     Button("Retry Failed (\(queue.failedCount))") {
                         queue.requeueFailed()
                         queue.start(using: model)
@@ -202,23 +304,25 @@ struct AIQueueView: View {
                     .controlSize(.small)
                 }
 
-                let staleCount = queue.staleModelCount(
-                    currentModelID: model.visionSettings.activeModelID,
-                    existingResults: model.visionResults
-                )
-                if staleCount > 0 && !queue.isRunning {
-                    Button("Upgrade \(staleCount) to \(model.visionSettings.activeModelID)") {
-                        queue.requeueDifferentModel(
-                            currentModelID: model.visionSettings.activeModelID,
-                            existingResults: model.visionResults
-                        )
-                        queue.start(using: model)
+                if !queue.isRunning && !queue.isBulkApplying {
+                    let staleCount = queue.staleModelCount(
+                        currentModelID: model.visionSettings.activeModelID,
+                        existingResults: model.visionResults
+                    )
+                    if staleCount > 0 {
+                        Button("Upgrade \(staleCount) to \(model.visionSettings.activeModelID)") {
+                            queue.requeueDifferentModel(
+                                currentModelID: model.visionSettings.activeModelID,
+                                existingResults: model.visionResults
+                            )
+                            queue.start(using: model)
+                        }
+                        .controlSize(.small)
+                        .help("Re-analyze photos whose cached result came from a different AI model")
                     }
-                    .controlSize(.small)
-                    .help("Re-analyze photos whose cached result came from a different AI model")
                 }
 
-                if queue.completedCount > 0 && !queue.isRunning {
+                if queue.completedCount > 0 && !queue.isRunning && !queue.isBulkApplying {
                     Button("Clear Finished") { queue.clearCompleted() }
                         .controlSize(.small)
                 }
@@ -226,7 +330,7 @@ struct AIQueueView: View {
                 if !queue.items.isEmpty {
                     Button("Clear Queue") { queue.clearAll() }
                         .controlSize(.small)
-                        .disabled(queue.isRunning)
+                        .disabled(queue.isRunning || queue.isBulkApplying)
                 }
             }
 
@@ -258,44 +362,37 @@ struct AIQueueView: View {
                 Spacer()
 
                 if queue.completedCount > 0 {
-                    Menu("Apply to All Ready (\(queue.completedCount))") {
-                        Button("Apply All (Titles + Empty Descriptions + Merge Tags)") {
-                            Task {
-                                await queue.applyBulkToReady(
-                                    applyTitle: true,
-                                    applyDescription: true,
-                                    overwriteDescription: false,
-                                    mergeTags: true,
-                                    model: model
-                                )
-                            }
+                    let count = queue.completedCount
+                    Menu("Apply to All Ready (\(count))") {
+                        Button("Apply All (Titles + Empty Descriptions + Merge Tags)…") {
+                            pendingBulkApply = .applyAll(count: count)
                         }
                         Divider()
-                        Button("Apply Titles Only") {
-                            Task { await queue.applyBulkToReady(applyTitle: true, model: model) }
+                        Button("Apply Titles Only…") {
+                            pendingBulkApply = .titlesOnly(count: count)
                         }
-                        Button("Fill Empty Descriptions Only") {
-                            Task { await queue.applyBulkToReady(applyDescription: true, overwriteDescription: false, model: model) }
+                        Button("Fill Empty Descriptions Only…") {
+                            pendingBulkApply = .fillEmptyDescriptions(count: count)
                         }
-                        Button("Replace All Descriptions") {
-                            Task { await queue.applyBulkToReady(applyDescription: true, overwriteDescription: true, model: model) }
+                        Button("Replace All Descriptions…") {
+                            pendingBulkApply = .replaceAllDescriptions(count: count)
                         }
-                        Button("Merge Suggested Tags") {
-                            Task { await queue.applyBulkToReady(mergeTags: true, model: model) }
+                        Button("Merge Suggested Tags…") {
+                            pendingBulkApply = .mergeTags(count: count)
                         }
                     }
                     .fixedSize()
-                    .disabled(!model.canWrite || queue.bulkApplyProgress != nil)
+                    .disabled(!model.canWrite || queue.isRunning || queue.isBulkApplying)
                 }
             }
 
-            // Row 4: Inline filter tabs + live visible status confirmation (never hidden behind a sheet!)
+            // Row 4: Inline filter tabs (O(1) incremental counters) + live status confirmation
             HStack(spacing: 10) {
                 Picker("", selection: $filterMode) {
                     Text("All (\(queue.totalCount))").tag(QueueFilter.all)
                     Text("Pending (\(queue.queuedCount + queue.activeCount))").tag(QueueFilter.active)
-                    Text("Ready (\(queue.items.filter { $0.status == .ready }.count))").tag(QueueFilter.ready)
-                    Text("Applied (\(queue.items.filter { if case .applied = $0.status { return true }; return false }.count))").tag(QueueFilter.applied)
+                    Text("Ready (\(queue.readyCount))").tag(QueueFilter.ready)
+                    Text("Applied (\(queue.appliedCount))").tag(QueueFilter.applied)
                     if queue.failedCount > 0 {
                         Text("Failed (\(queue.failedCount))").tag(QueueFilter.failed)
                     }
@@ -306,8 +403,8 @@ struct AIQueueView: View {
 
                 Spacer()
 
-                if totalSpentCost > 0 {
-                    Text(String(format: "~$%.4f spent", totalSpentCost))
+                if queue.totalSpentCost > 0 {
+                    Text(String(format: "~$%.4f spent", queue.totalSpentCost))
                         .font(.caption.monospacedDigit())
                         .foregroundStyle(.secondary)
                 }
@@ -332,7 +429,8 @@ struct AIQueueView: View {
     // MARK: - Empty & List States
 
     private var emptyState: some View {
-        ContentUnavailableView {
+        let selectionCount = model.selection.count
+        return ContentUnavailableView {
             Label("Streaming AI Vision Queue", systemImage: "sparkles")
         } description: {
             Text("Queue untagged, undescribed, or unanalyzed photos from your library and stream through them continuously with \(model.visionSettings.activeSummaryLabel) — no 25-photo chunks. You can pause anytime or turn on auto-apply to write straight to Flickr as each photo finishes.")
@@ -347,8 +445,8 @@ struct AIQueueView: View {
                     Task { await enqueueMatching("-is:analyzed", autoStart: false) }
                 }
 
-                if !model.selectedPhotos.isEmpty {
-                    Button("Queue \(model.selectedPhotos.count) Selected") {
+                if selectionCount > 0 {
+                    Button("Queue \(selectionCount) Selected") {
                         queue.enqueue(model.selectedPhotos, existingResults: model.visionResults)
                     }
                 }
@@ -358,21 +456,19 @@ struct AIQueueView: View {
     }
 
     private var queueList: some View {
-        List {
-            ForEach(filteredItems) { item in
+        let visibleItems = filteredItems
+        return List {
+            ForEach(visibleItems) { item in
                 AIQueueRow(
                     item: item,
                     result: model.visionResults[item.id],
                     isSelected: model.selection.contains(item.id),
-                    canWrite: model.canWrite,
+                    canWrite: model.canWrite && !queue.isBulkApplying,
                     onSelect: {
                         model.selection = [item.id]
                     },
                     onOpenLightbox: {
-                        if !model.photos.contains(where: { $0.id == item.id }) {
-                            model.photos.insert(item.photo, at: 0)
-                        }
-                        model.openLightbox(for: item.id)
+                        model.openLightbox(for: item.id, in: visibleItems.map(\.photo))
                     },
                     onApplyTitle: {
                         Task { await queue.applySingle(photoID: item.id, applyTitle: true, model: model) }

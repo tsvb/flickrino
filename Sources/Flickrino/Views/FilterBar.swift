@@ -9,7 +9,6 @@ struct FilterBar: View {
     @Environment(AppModel.self) private var model
     @State private var showDates = false
     @State private var showTags = false
-    @State private var showSearchHelp = false
     @State private var showSaveSmartView = false
 
     var body: some View {
@@ -91,7 +90,7 @@ struct FilterBar: View {
 
                 Spacer(minLength: 4)
 
-                indexIndicator
+                FilterBarSyncIndicator()
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 7)
@@ -110,41 +109,6 @@ struct FilterBar: View {
         }
         .background(.bar)
         .overlay(alignment: .bottom) { Divider() }
-    }
-
-    @ViewBuilder
-    private var indexIndicator: some View {
-        HStack(spacing: 6) {
-            if model.isSyncingIndex {
-                ProgressView()
-                    .controlSize(.mini)
-                if let label = model.syncStatusLabel {
-                    Text(label)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                }
-            } else if model.isLocalIndexReady {
-                if let ms = model.lastSearchDurationMs, model.filter.isActive {
-                    Text(ms < 1 ? "<1 ms" : String(format: "%.0f ms", ms))
-                        .font(.caption2.monospacedDigit())
-                        .foregroundStyle(.tertiary)
-                }
-                Button {
-                    showSearchHelp.toggle()
-                } label: {
-                    Image(systemName: "questionmark.circle")
-                        .foregroundStyle(.secondary)
-                }
-                .buttonStyle(.plain)
-                .help("Search syntax and power-user filters")
-                .popover(isPresented: $showSearchHelp, arrowEdge: .bottom) {
-                    SearchHelpPopover()
-                        .environment(model)
-                }
-            }
-        }
-        .fixedSize()
     }
 
     /// Only shown before the local SQLite index is populated (once indexed, every view supports every filter).
@@ -352,6 +316,50 @@ struct FilterBar: View {
     }
 }
 
+// MARK: - Sync Indicator
+
+/// Isolated child view reading `SyncStatusStore` so background index sync ticks
+/// never rebuild `FilterBar`'s filter menus or `FlowLayout`.
+private struct FilterBarSyncIndicator: View {
+    @Environment(AppModel.self) private var model
+    @Environment(SyncStatusStore.self) private var syncStatus
+    @State private var showSearchHelp = false
+
+    var body: some View {
+        HStack(spacing: 6) {
+            if syncStatus.isSyncingIndex {
+                ProgressView()
+                    .controlSize(.mini)
+                if let label = syncStatus.syncStatusLabel {
+                    Text(label)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+            } else if model.isLocalIndexReady {
+                if let ms = model.lastSearchDurationMs, model.filter.isActive {
+                    Text(ms < 1 ? "<1 ms" : String(format: "%.0f ms", ms))
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(.tertiary)
+                }
+                Button {
+                    showSearchHelp.toggle()
+                } label: {
+                    Image(systemName: "questionmark.circle")
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+                .help("Search syntax and power-user filters")
+                .popover(isPresented: $showSearchHelp, arrowEdge: .bottom) {
+                    SearchHelpPopover()
+                        .environment(model)
+                }
+            }
+        }
+        .fixedSize()
+    }
+}
+
 // MARK: - Popovers
 
 private struct SearchHelpPopover: View {
@@ -494,23 +502,37 @@ private struct TagFilterPopover: View {
     @Environment(AppModel.self) private var model
     @State private var query = ""
 
-    private var pool: [TagCount] {
-        if !model.tagCounts.isEmpty {
-            return model.tagCounts
-        }
-        return model.availableTags.map { TagCount(tag: $0, count: 0) }
-    }
+    private func matchingTags(in pool: [TagCount]) -> [TagCount] {
+        guard !pool.isEmpty else { return [] }
+        let trimmed = query.trimmingCharacters(in: .whitespaces)
+        let search = trimmed.hasPrefix("-") ? String(trimmed.dropFirst()) : trimmed
+        let activeSet = Set(model.filter.tags)
+        let limit = 60
 
-    private var matches: [TagCount] {
-        let raw = query.trimmingCharacters(in: .whitespaces).lowercased()
-        let search = raw.hasPrefix("-") ? String(raw.dropFirst()) : raw
-        let filtered = pool.filter { !model.filter.tags.contains($0.tag) && !model.filter.tags.contains("-\($0.tag)") }
-        guard !search.isEmpty else { return Array(filtered.prefix(60)) }
-        return Array(filtered.filter { $0.tag.lowercased().contains(search) }.prefix(60))
+        var result: [TagCount] = []
+        result.reserveCapacity(min(limit, pool.count))
+
+        for item in pool {
+            if activeSet.contains(item.tag) || activeSet.contains("-\(item.tag)") {
+                continue
+            }
+            if !search.isEmpty, !item.tag.localizedCaseInsensitiveContains(search) {
+                continue
+            }
+            result.append(item)
+            if result.count >= limit {
+                break
+            }
+        }
+        return result
     }
 
     var body: some View {
         @Bindable var model = model
+        let pool: [TagCount] = model.tagCounts.isEmpty
+            ? model.availableTags.map { TagCount(tag: $0, count: 0) }
+            : model.tagCounts
+        let matches = matchingTags(in: pool)
 
         VStack(alignment: .leading, spacing: 10) {
             if !model.filter.tags.isEmpty {

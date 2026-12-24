@@ -6,41 +6,89 @@ struct VisionPanel: View {
     @Environment(AppModel.self) private var model
     let photo: Photo
 
-    @State private var runningPhotoIDs: Set<String> = []
+    @State private var analyzeTasks: [String: Task<Void, Never>] = [:]
     @State private var excludedTags: Set<String> = []
+    @State private var isApplying = false
 
-    private var isRunning: Bool { runningPhotoIDs.contains(photo.id) }
-    private var result: VisionResult? { model.visionResults[photo.id] }
+    private var isRunning: Bool { analyzeTasks[photo.id] != nil }
+
+    private struct ResultFingerprint: Equatable {
+        let model: String
+        let error: String?
+        let summary: String?
+        let suggestedTitle: String?
+        let suggestedTags: [String]?
+        let quality: String?
+        let notes: String?
+        let inputTokens: Int
+        let outputTokens: Int
+
+        init?(result: VisionResult?) {
+            guard let result else { return nil }
+            self.model = result.model
+            self.error = result.error
+            self.summary = result.analysis?.summary
+            self.suggestedTitle = result.analysis?.suggestedTitle
+            self.suggestedTags = result.analysis?.suggestedTags
+            self.quality = result.analysis?.quality
+            self.notes = result.analysis?.notes
+            self.inputTokens = result.inputTokens
+            self.outputTokens = result.outputTokens
+        }
+    }
 
     var body: some View {
+        let currentResult = model.visionResults[photo.id]
+        let currentFingerprint = ResultFingerprint(result: currentResult)
         VStack(alignment: .leading, spacing: 8) {
             HStack {
                 Text("AI Analysis").font(.headline)
                 Spacer()
-                Button {
-                    Task { await run() }
-                } label: {
-                    if isRunning {
+                if isRunning {
+                    HStack(spacing: 6) {
                         ProgressView().controlSize(.mini)
-                    } else {
-                        Text(result == nil ? "Analyze" : "Redo")
+                        Button("Stop") {
+                            cancelAnalysis(for: photo.id)
+                        }
+                        .controlSize(.small)
                     }
+                } else {
+                    Button(currentResult == nil ? "Analyze" : "Redo") {
+                        startAnalysis(for: photo)
+                    }
+                    .disabled(!model.canRunVision)
                 }
-                .disabled(isRunning || !model.canRunVision)
             }
 
             if let unavailable = model.visionUnavailableReason {
                 Text(unavailable)
                     .font(.callout)
                     .foregroundStyle(.secondary)
-            } else if let error = result?.error {
+            } else if let error = currentResult?.error {
                 Label(error, systemImage: "exclamationmark.triangle")
                     .font(.callout)
                     .foregroundStyle(.orange)
                     .textSelection(.enabled)
                     .fixedSize(horizontal: false, vertical: true)
-            } else if let analysis = result?.analysis {
-                content(analysis)
+            } else if let analysis = currentResult?.analysis {
+                VisionPanelAnalysisContent(
+                    photo: photo,
+                    analysis: analysis,
+                    result: currentResult,
+                    activeModelID: model.visionSettings.activeModelID,
+                    canWrite: model.canWrite,
+                    isApplying: isApplying,
+                    excludedTags: $excludedTags,
+                    onApplyDescription: { summary in
+                        Task { await applyDescription(summary) }
+                    },
+                    onApplyTitle: { title in
+                        Task { await applyTitle(title) }
+                    },
+                    onMergeTags: { tags in
+                        Task { await mergeTags(tags) }
+                    }
+                )
             } else if !isRunning {
                 Text("Not analyzed yet.")
                     .font(.callout)
@@ -50,12 +98,87 @@ struct VisionPanel: View {
         .onChange(of: photo.id) {
             excludedTags = []
         }
+        .onChange(of: currentFingerprint) {
+            excludedTags = []
+        }
+        .onDisappear {
+            for task in analyzeTasks.values {
+                task.cancel()
+            }
+            analyzeTasks.removeAll()
+        }
     }
 
-    @ViewBuilder
-    private func content(_ analysis: VisionAnalysis) -> some View {
+    private func startAnalysis(for targetPhoto: Photo) {
+        analyzeTasks[targetPhoto.id]?.cancel()
+        analyzeTasks[targetPhoto.id] = Task {
+            defer { analyzeTasks.removeValue(forKey: targetPhoto.id) }
+            let outcome = await VisionRunner.analyze(photo: targetPhoto, model: model)
+            guard !Task.isCancelled, !VisionRunner.isCancellationResult(outcome) else { return }
+            if let error = outcome.error, model.visionResults[targetPhoto.id]?.analysis != nil {
+                // The earlier analysis stays on screen, so the failure needs its own message.
+                model.report("AI analysis failed: \(error)", kind: .failure)
+            }
+            model.recordVisionResult(outcome)
+        }
+    }
+
+    private func cancelAnalysis(for photoID: String) {
+        analyzeTasks[photoID]?.cancel()
+        analyzeTasks.removeValue(forKey: photoID)
+    }
+
+    private func applyDescription(_ summary: String) async {
+        guard !isApplying, model.canWrite else { return }
+        isApplying = true
+        defer { isApplying = false }
+        await model.saveMetadataAndTags(photoID: photo.id, title: nil, description: summary, tags: nil)
+    }
+
+    private func applyTitle(_ suggestedTitle: String) async {
+        guard !isApplying, model.canWrite else { return }
+        isApplying = true
+        defer { isApplying = false }
+        await model.saveMetadataAndTags(photoID: photo.id, title: suggestedTitle, description: nil, tags: nil)
+    }
+
+    private func mergeTags(_ newTags: [String]) async {
+        guard !isApplying, model.canWrite, !newTags.isEmpty else { return }
+        isApplying = true
+        defer { isApplying = false }
+        await model.bulkEditTags(adding: newTags, removing: [], for: [photo])
+    }
+}
+
+private struct VisionPanelAnalysisContent: View {
+    let photo: Photo
+    let analysis: VisionAnalysis
+    let result: VisionResult?
+    let activeModelID: String
+    let canWrite: Bool
+    let isApplying: Bool
+    @Binding var excludedTags: Set<String>
+    let onApplyDescription: (String) -> Void
+    let onApplyTitle: (String) -> Void
+    let onMergeTags: ([String]) -> Void
+
+    private var uniqueSuggestedTags: [String] {
+        var seen = Set<String>()
+        var result: [String] = []
+        result.reserveCapacity(analysis.suggestedTags.count)
+        for tag in analysis.suggestedTags {
+            let key = tag.lowercased()
+            if seen.insert(key).inserted {
+                result.append(tag)
+            }
+        }
+        return result
+    }
+
+    var body: some View {
         let existingLower = Set(photo.tags.map { $0.lowercased() })
-        let selectedNewTags = analysis.suggestedTags.filter { tag in
+        let dedupedTags = uniqueSuggestedTags
+        let selectedNewTags = dedupedTags.filter { tag in
             let lower = tag.lowercased()
             return !existingLower.contains(lower) && !excludedTags.contains(lower)
         }
@@ -67,16 +190,10 @@ struct VisionPanel: View {
                         Text("Description").font(.caption).foregroundStyle(.secondary)
                         Spacer()
                         Button("Apply") {
-                            Task {
-                                await model.saveMeta(
-                                    photoID: photo.id,
-                                    title: photo.title,
-                                    description: analysis.summary
-                                )
-                            }
+                            onApplyDescription(analysis.summary)
                         }
                         .controlSize(.small)
-                        .disabled(!model.canWrite || photo.description == analysis.summary)
+                        .disabled(!canWrite || isApplying || photo.description == analysis.summary)
                     }
                     Text(analysis.summary)
                         .font(.callout)
@@ -93,38 +210,27 @@ struct VisionPanel: View {
                     }
                     Spacer()
                     Button("Apply") {
-                        Task {
-                            await model.saveMeta(
-                                photoID: photo.id,
-                                title: analysis.suggestedTitle,
-                                description: photo.description
-                            )
-                        }
+                        onApplyTitle(analysis.suggestedTitle)
                     }
                     .controlSize(.small)
-                    .disabled(!model.canWrite || photo.title == analysis.suggestedTitle)
+                    .disabled(!canWrite || isApplying || photo.title == analysis.suggestedTitle)
                 }
             }
 
-            if !analysis.suggestedTags.isEmpty {
+            if !dedupedTags.isEmpty {
                 VStack(alignment: .leading, spacing: 4) {
                     HStack {
                         Text("Suggested tags (click to toggle)").font(.caption).foregroundStyle(.secondary)
                         Spacer()
                         Button("Merge \(selectedNewTags.count)") {
-                            let merged = BulkMetadata.updatedTags(
-                                existing: photo.tags,
-                                adding: selectedNewTags,
-                                removing: []
-                            ) ?? photo.tags
-                            Task { await model.saveTags(photoID: photo.id, tags: merged) }
+                            onMergeTags(selectedNewTags)
                         }
                         .controlSize(.small)
-                        .disabled(!model.canWrite || selectedNewTags.isEmpty)
+                        .disabled(!canWrite || isApplying || selectedNewTags.isEmpty)
                     }
 
                     FlowLayout(spacing: 4) {
-                        ForEach(analysis.suggestedTags, id: \.self) { tag in
+                        ForEach(dedupedTags, id: \.self) { tag in
                             let lower = tag.lowercased()
                             let isExisting = existingLower.contains(lower)
                             let isExcluded = excludedTags.contains(lower)
@@ -199,7 +305,7 @@ struct VisionPanel: View {
             }
 
             if let result {
-                let usedModel = result.model.isEmpty ? model.visionSettings.activeModelID : result.model
+                let usedModel = result.model.isEmpty ? activeModelID : result.model
                 let est = VisionPricing.estimate(model: usedModel, input: result.inputTokens, output: result.outputTokens)
                 if result.inputTokens > 0 {
                     let suffix = est == usedModel ? "" : " · \(est)"
@@ -212,17 +318,6 @@ struct VisionPanel: View {
                         .foregroundStyle(.tertiary)
                 }
             }
-        }
-    }
-
-    private func run() async {
-        let targetPhoto = photo
-        runningPhotoIDs.insert(targetPhoto.id)
-        defer { runningPhotoIDs.remove(targetPhoto.id) }
-        let outcome = await VisionRunner.analyze(photo: targetPhoto, model: model)
-        model.recordVisionResult(outcome)
-        if photo.id == targetPhoto.id {
-            excludedTags = []
         }
     }
 }

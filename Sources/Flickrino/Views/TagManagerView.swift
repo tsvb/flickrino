@@ -34,71 +34,59 @@ struct TagManagerView: View {
         let affectedCount: Int
     }
 
+    private static let maxDisplayedPreviewPhotos = 80
+    private static let maxDisplayedTagChips = 30
+
     @State private var mode: ViewMode = .all
     @State private var sort: TagSort = .mostUsed
     @State private var searchQuery = ""
     @State private var selectedTags: Set<String> = []
     @State private var canonicalInput = ""
     @State private var previewPhotos: [Photo] = []
+    /// Every photo carrying a selected tag; `previewPhotos` is only the part drawn on screen.
+    @State private var affectedPhotos: [Photo] = []
+    @State private var previewAffectedCount = 0
+    @State private var previewCountIsExact = true
     @State private var isLoadingPreview = false
     @State private var pendingMutation: PendingMutation?
+    @State private var isPreparingConfirmation = false
+
+    // Cached derived indices (eliminating O(R*V) body rebuilds & per-keystroke planning)
     @State private var variantGroups: [TagVariantGroup] = []
+    @State private var activeVariantGroups: [TagVariantGroup] = []
+    @State private var filteredVariantGroups: [TagVariantGroup] = []
+    @State private var variantLookup: [String: TagVariantGroup] = [:]
+    @State private var singleUseCount = 0
+    @State private var tagCountsByName: [String: TagCount] = [:]
+    @State private var displayedTags: [TagCount] = []
 
-    private var activeVariantGroups: [TagVariantGroup] {
-        variantGroups.filter { !model.dismissedTagVariantGroupIDs.contains($0.id) }
-    }
+    // Debounced merge plan preview state
+    @State private var mergePreviewCount = 0
+    @State private var isComputingMergePreview = false
 
-    private var filteredVariantGroups: [TagVariantGroup] {
-        let q = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard !q.isEmpty else { return activeVariantGroups }
-        return activeVariantGroups.filter { group in
-            group.tags.contains { $0.tag.lowercased().contains(q) }
-                || group.suggestedCanonical.lowercased().contains(q)
-        }
-    }
-
-    private var variantLookup: [String: TagVariantGroup] {
-        var map: [String: TagVariantGroup] = [:]
-        for group in activeVariantGroups {
-            for item in group.tags {
-                map[item.tag.lowercased()] = group
-            }
-        }
-        return map
-    }
-
-    private var singleUseCount: Int {
-        model.tagCounts.filter { $0.count == 1 }.count
-    }
-
-    private var displayedTags: [TagCount] {
-        let base: [TagCount] = (mode == .singleUse)
-            ? model.tagCounts.filter { $0.count == 1 }
-            : model.tagCounts
-
-        let q = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        var list = q.isEmpty
-            ? base
-            : base.filter { $0.tag.lowercased().contains(q) }
-
-        switch sort {
-        case .mostUsed:
-            list.sort { $0.count == $1.count ? $0.tag.localizedCaseInsensitiveCompare($1.tag) == .orderedAscending : $0.count > $1.count }
-        case .leastUsed:
-            list.sort { $0.count == $1.count ? $0.tag.localizedCaseInsensitiveCompare($1.tag) == .orderedAscending : $0.count < $1.count }
-        case .alphaAsc:
-            list.sort { $0.tag.localizedCaseInsensitiveCompare($1.tag) == .orderedAscending }
-        case .alphaDesc:
-            list.sort { $0.tag.localizedCaseInsensitiveCompare($1.tag) == .orderedDescending }
-        }
-        return list
-    }
+    // Tracked cancellable tasks
+    @State private var filterTask: Task<Void, Never>?
+    @State private var previewLoadTask: Task<Void, Never>?
+    @State private var previewToken = UUID()
+    @State private var mergePlanTask: Task<Void, Never>?
+    @State private var mergePlanToken = UUID()
+    @State private var confirmationTask: Task<Void, Never>?
 
     private var orderedSelectedTagCounts: [TagCount] {
-        let byName = Dictionary(uniqueKeysWithValues: model.tagCounts.map { ($0.tag, $0) })
-        return selectedTags
-            .compactMap { byName[$0] }
+        selectedTags
+            .compactMap { tagCountsByName[$0] }
             .sorted { $0.count == $1.count ? $0.tag < $1.tag : $0.count > $1.count }
+    }
+
+    private var isMutationBusy: Bool {
+        isLoadingPreview || isPreparingConfirmation || model.activity.busyMessage != nil
+    }
+
+    private var affectedCountBadgeText: String {
+        if previewCountIsExact {
+            return "\(previewAffectedCount.formatted())"
+        }
+        return "\(previewAffectedCount.formatted())+"
     }
 
     var body: some View {
@@ -115,16 +103,65 @@ struct TagManagerView: View {
             }
         }
         .background(Color(nsColor: .textBackgroundColor))
+        .onAppear {
+            rebuildTagCountCaches()
+            rebuildVariantCaches()
+            scheduleDisplayRefresh(debounce: false)
+        }
         .task(id: model.tagCounts) {
+            rebuildTagCountCaches()
+            scheduleDisplayRefresh(debounce: false)
             await recomputeVariantGroups()
+            guard !Task.isCancelled else { return }
             // Remove any selected tags that no longer exist after a merge/delete
             let valid = Set(model.tagCounts.map(\.tag))
-            selectedTags = selectedTags.intersection(valid)
-            await loadPreviewPhotos()
+            let pruned = selectedTags.intersection(valid)
+            if pruned != selectedTags {
+                selectedTags = pruned
+            } else {
+                startPreviewLoad()
+            }
+        }
+        .onChange(of: model.dismissedTagVariantGroupIDs) {
+            rebuildVariantCaches()
+            scheduleDisplayRefresh(debounce: false)
+        }
+        .onChange(of: mode) {
+            scheduleDisplayRefresh(debounce: false)
+        }
+        .onChange(of: sort) {
+            scheduleDisplayRefresh(debounce: false)
+        }
+        .onChange(of: searchQuery) {
+            scheduleDisplayRefresh(debounce: true)
         }
         .onChange(of: selectedTags) {
+            confirmationTask?.cancel()
+            confirmationTask = nil
+            isPreparingConfirmation = false
+            pendingMutation = nil
+            mergePlanTask?.cancel()
+            mergePlanTask = nil
+            mergePreviewCount = 0
+            previewPhotos = []
+            affectedPhotos = []
+            previewAffectedCount = 0
+            previewCountIsExact = true
             syncDefaultCanonical()
-            Task { await loadPreviewPhotos() }
+            startPreviewLoad()
+        }
+        .onChange(of: canonicalInput) {
+            scheduleMergePlanPreview(debounce: true)
+        }
+        .onDisappear {
+            filterTask?.cancel()
+            filterTask = nil
+            previewLoadTask?.cancel()
+            previewLoadTask = nil
+            mergePlanTask?.cancel()
+            mergePlanTask = nil
+            confirmationTask?.cancel()
+            confirmationTask = nil
         }
         .confirmationDialog(
             confirmationTitle,
@@ -286,17 +323,10 @@ struct TagManagerView: View {
                         ForEach(filteredVariantGroups) { group in
                             TagVariantCard(
                                 group: group,
-                                canWrite: model.canWrite,
+                                canWrite: model.canWrite && !isMutationBusy,
                                 onMerge: { canonical in
                                     let sources = group.tags.map(\.tag)
-                                    Task {
-                                        let affected = await model.photosWithAnyTag(sources)
-                                        let plan = TagTaxonomy.planMerge(sourceTags: sources, into: canonical, photos: affected)
-                                        pendingMutation = PendingMutation(
-                                            action: .merge(sources: sources, canonical: canonical),
-                                            affectedCount: plan.count
-                                        )
-                                    }
+                                    requestMerge(sources: sources, canonical: canonical)
                                 },
                                 onInspectTag: { tag in
                                     mode = .all
@@ -355,7 +385,7 @@ struct TagManagerView: View {
                     Button("Delete Tag Globally…", role: .destructive) {
                         requestDelete(tags: [item.tag])
                     }
-                    .disabled(!model.canWrite)
+                    .disabled(!model.canWrite || isMutationBusy)
                 }
             }
             .listStyle(.inset(alternatesRowBackgrounds: true))
@@ -397,7 +427,7 @@ struct TagManagerView: View {
                         } else {
                             Text("\(selectedItems.count) Tags Selected")
                                 .font(.title2.bold())
-                            Text("\(previewPhotos.count.formatted()) affected photo\(previewPhotos.count == 1 ? "" : "s")")
+                            Text("\(affectedCountBadgeText) affected photo\(previewAffectedCount == 1 && previewCountIsExact ? "" : "s")")
                                 .font(.callout.monospacedDigit())
                                 .foregroundStyle(.secondary)
                             Spacer()
@@ -408,10 +438,12 @@ struct TagManagerView: View {
                         }
                     }
 
-                    // Selected tag chips (multi-select)
+                    // Selected tag chips (multi-select, capped for smooth FlowLayout)
                     if selectedItems.count > 1 {
+                        let visibleChips = Array(selectedItems.prefix(Self.maxDisplayedTagChips))
+                        let overflowCount = max(0, selectedItems.count - visibleChips.count)
                         FlowLayout(spacing: 6) {
-                            ForEach(selectedItems) { item in
+                            ForEach(visibleChips) { item in
                                 HStack(spacing: 4) {
                                     Text(item.tag)
                                     Text("\(item.count)")
@@ -429,6 +461,14 @@ struct TagManagerView: View {
                                 .padding(.horizontal, 8)
                                 .padding(.vertical, 4)
                                 .background(Color.accentColor.opacity(0.14), in: Capsule())
+                            }
+                            if overflowCount > 0 {
+                                Text("+\(overflowCount.formatted()) more")
+                                    .font(.caption.weight(.medium))
+                                    .foregroundStyle(.secondary)
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 4)
+                                    .background(Color.secondary.opacity(0.12), in: Capsule())
                             }
                         }
                     }
@@ -493,9 +533,12 @@ struct TagManagerView: View {
     private func renameOrMergeCard(selectedItems: [TagCount]) -> some View {
         let sources = selectedItems.map(\.tag)
         let trimmedTarget = canonicalInput.trimmingCharacters(in: .whitespacesAndNewlines)
-        let plan = TagTaxonomy.planMerge(sourceTags: sources, into: trimmedTarget, photos: previewPhotos)
         let isSingle = sources.count == 1
-        let existingTarget = model.tagCounts.first { $0.tag.caseInsensitiveCompare(trimmedTarget) == .orderedSame }
+        let existingTarget = tagCountsByName[trimmedTarget]
+            ?? model.tagCounts.first { $0.tag.caseInsensitiveCompare(trimmedTarget) == .orderedSame }
+        let isNoOpSingle = isSingle && !trimmedTarget.isEmpty && sources[0] == trimmedTarget
+        let visibleCanonicalChoices = Array(selectedItems.prefix(Self.maxDisplayedTagChips))
+        let canonicalOverflow = max(0, selectedItems.count - visibleCanonicalChoices.count)
 
         return VStack(alignment: .leading, spacing: 10) {
             Text(isSingle ? "Rename or Merge Tag" : "Merge \(sources.count) Tags into One")
@@ -507,7 +550,7 @@ struct TagManagerView: View {
                         .font(.caption)
                         .foregroundStyle(.secondary)
                     FlowLayout(spacing: 6) {
-                        ForEach(selectedItems) { item in
+                        ForEach(visibleCanonicalChoices) { item in
                             let chosen = canonicalInput == item.tag
                             Button {
                                 canonicalInput = item.tag
@@ -515,7 +558,7 @@ struct TagManagerView: View {
                                 HStack(spacing: 4) {
                                     Text(item.tag)
                                     Text("\(item.count)")
-                                        .font(.caption2)
+                                        .font(.caption2.monospacedDigit())
                                         .foregroundStyle(.secondary)
                                 }
                                 .font(.caption)
@@ -531,6 +574,13 @@ struct TagManagerView: View {
                             }
                             .buttonStyle(.plain)
                         }
+                        if canonicalOverflow > 0 {
+                            Text("+\(canonicalOverflow.formatted()) more")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 4)
+                        }
                     }
                 }
             }
@@ -538,16 +588,19 @@ struct TagManagerView: View {
             HStack(spacing: 8) {
                 TextField("Canonical tag name", text: $canonicalInput)
                     .textFieldStyle(.roundedBorder)
-                    .disabled(!model.canWrite)
+                    .disabled(!model.canWrite || isMutationBusy)
 
                 Button(isSingle ? "Rename…" : "Merge…") {
-                    pendingMutation = PendingMutation(
-                        action: .merge(sources: sources, canonical: trimmedTarget),
-                        affectedCount: plan.count
-                    )
+                    requestMerge(sources: sources, canonical: trimmedTarget)
                 }
                 .buttonStyle(.borderedProminent)
-                .disabled(!model.canWrite || trimmedTarget.isEmpty || plan.isEmpty)
+                .disabled(
+                    !model.canWrite
+                        || isMutationBusy
+                        || trimmedTarget.isEmpty
+                        || isNoOpSingle
+                        || (!isComputingMergePreview && mergePreviewCount == 0 && previewAffectedCount > 0)
+                )
             }
 
             if !model.canWrite {
@@ -555,7 +608,14 @@ struct TagManagerView: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
             } else if !trimmedTarget.isEmpty {
-                if plan.isEmpty {
+                if isComputingMergePreview || isLoadingPreview {
+                    HStack(spacing: 6) {
+                        ProgressView().controlSize(.mini)
+                        Text("Calculating affected photos…")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                } else if isNoOpSingle || mergePreviewCount == 0 {
                     Text("No changes needed — enter a different target tag name.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
@@ -566,7 +626,7 @@ struct TagManagerView: View {
                         }
                         return ""
                     }()
-                    Text("Preview: \(plan.count.formatted()) photo\(plan.count == 1 ? "" : "s") will be updated\(mergeNote).")
+                    Text("Preview: \(mergePreviewCount.formatted()) photo\(mergePreviewCount == 1 ? "" : "s") will be updated\(mergeNote).")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -580,14 +640,17 @@ struct TagManagerView: View {
     private var affectedPhotosPreviewSection: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack {
-                Text("Affected Photos (\(previewPhotos.count.formatted()))")
+                Text("Affected Photos (\(affectedCountBadgeText))")
                     .font(.headline)
                 if isLoadingPreview {
                     ProgressView().controlSize(.mini)
                 }
                 Spacer()
                 if !previewPhotos.isEmpty {
-                    Text("Click any photo to inspect · double-click for Lightbox")
+                    let showingNote = previewAffectedCount > previewPhotos.count
+                        ? "Showing first \(previewPhotos.count) · "
+                        : ""
+                    Text("\(showingNote)Click any photo to inspect · double-click for Lightbox")
                         .font(.caption)
                         .foregroundStyle(.tertiary)
                 }
@@ -600,7 +663,7 @@ struct TagManagerView: View {
             } else {
                 ScrollView(.horizontal, showsIndicators: true) {
                     LazyHStack(spacing: 8) {
-                        ForEach(previewPhotos.prefix(80)) { photo in
+                        ForEach(previewPhotos) { photo in
                             VStack(spacing: 4) {
                                 RemoteImage(url: photo.url(size: .thumbnail), maxPixelSize: 160)
                                     .frame(width: 80, height: 80)
@@ -642,20 +705,17 @@ struct TagManagerView: View {
             VStack(alignment: .leading, spacing: 2) {
                 Text("Remove Globally")
                     .font(.callout.weight(.semibold))
-                Text("Strips \(tags.count == 1 ? "\u{201C}\(tags[0])\u{201D}" : "these \(tags.count) tags") from \(previewPhotos.count.formatted()) photo\(previewPhotos.count == 1 ? "" : "s") without deleting any photos.")
+                Text("Strips \(tags.count == 1 ? "\u{201C}\(tags[0])\u{201D}" : "these \(tags.count) tags") from \(affectedCountBadgeText) photo\(previewAffectedCount == 1 && previewCountIsExact ? "" : "s") without deleting any photos.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
             Spacer()
             Button(role: .destructive) {
-                pendingMutation = PendingMutation(
-                    action: .delete(tags: tags),
-                    affectedCount: previewPhotos.count
-                )
+                requestDelete(tags: tags)
             } label: {
                 Label(tags.count == 1 ? "Delete Tag…" : "Delete \(tags.count) Tags…", systemImage: "trash")
             }
-            .disabled(!model.canWrite || previewPhotos.isEmpty)
+            .disabled(!model.canWrite || isMutationBusy || previewAffectedCount == 0)
         }
         .padding(14)
         .background(.background.secondary, in: RoundedRectangle(cornerRadius: 10))
@@ -672,12 +732,95 @@ struct TagManagerView: View {
 
     // MARK: - Helpers
 
+    private func rebuildTagCountCaches() {
+        var singles = 0
+        var byName: [String: TagCount] = [:]
+        byName.reserveCapacity(model.tagCounts.count)
+        for item in model.tagCounts {
+            if item.count == 1 { singles += 1 }
+            byName[item.tag] = item
+        }
+        singleUseCount = singles
+        tagCountsByName = byName
+    }
+
+    private func rebuildVariantCaches() {
+        let dismissed = model.dismissedTagVariantGroupIDs
+        let active = variantGroups.filter { !dismissed.contains($0.id) }
+        var lookup: [String: TagVariantGroup] = [:]
+        lookup.reserveCapacity(active.count * 2)
+        for group in active {
+            for item in group.tags {
+                lookup[item.tag.lowercased()] = group
+            }
+        }
+        activeVariantGroups = active
+        variantLookup = lookup
+    }
+
+    private func scheduleDisplayRefresh(debounce: Bool) {
+        filterTask?.cancel()
+        let allCounts = model.tagCounts
+        let activeGroups = activeVariantGroups
+        let currentMode = mode
+        let currentSort = sort
+        let query = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+
+        filterTask = Task {
+            if debounce {
+                try? await Task.sleep(for: .milliseconds(120))
+                guard !Task.isCancelled else { return }
+            }
+
+            let computed = await Task.detached(priority: .userInitiated) { () -> ([TagCount], [TagVariantGroup]) in
+                let filteredGroups: [TagVariantGroup]
+                if query.isEmpty {
+                    filteredGroups = activeGroups
+                } else {
+                    filteredGroups = activeGroups.filter { group in
+                        group.tags.contains { $0.tag.lowercased().contains(query) }
+                            || group.suggestedCanonical.lowercased().contains(query)
+                    }
+                }
+
+                var list: [TagCount]
+                if currentMode == .singleUse {
+                    list = allCounts.filter { $0.count == 1 }
+                } else {
+                    list = allCounts
+                }
+                if !query.isEmpty {
+                    list = list.filter { $0.tag.lowercased().contains(query) }
+                }
+
+                switch currentSort {
+                case .mostUsed:
+                    list.sort { $0.count == $1.count ? $0.tag.localizedCaseInsensitiveCompare($1.tag) == .orderedAscending : $0.count > $1.count }
+                case .leastUsed:
+                    list.sort { $0.count == $1.count ? $0.tag.localizedCaseInsensitiveCompare($1.tag) == .orderedAscending : $0.count < $1.count }
+                case .alphaAsc:
+                    list.sort { $0.tag.localizedCaseInsensitiveCompare($1.tag) == .orderedAscending }
+                case .alphaDesc:
+                    list.sort { $0.tag.localizedCaseInsensitiveCompare($1.tag) == .orderedDescending }
+                }
+                return (list, filteredGroups)
+            }.value
+
+            guard !Task.isCancelled else { return }
+            displayedTags = computed.0
+            filteredVariantGroups = computed.1
+        }
+    }
+
     private func recomputeVariantGroups() async {
         let counts = model.tagCounts
         let computed = await Task.detached(priority: .userInitiated) {
             TagTaxonomy.findVariantGroups(in: counts)
         }.value
+        guard !Task.isCancelled else { return }
         variantGroups = computed
+        rebuildVariantCaches()
+        scheduleDisplayRefresh(debounce: false)
     }
 
     private func syncDefaultCanonical() {
@@ -689,20 +832,92 @@ struct TagManagerView: View {
         }
     }
 
-    private func loadPreviewPhotos() async {
+    private func startPreviewLoad() {
+        previewLoadTask?.cancel()
+        let token = UUID()
+        previewToken = token
         let tags = Array(selectedTags)
         guard !tags.isEmpty else {
             previewPhotos = []
+            affectedPhotos = []
+            previewAffectedCount = 0
+            previewCountIsExact = true
+            isLoadingPreview = false
+            mergePreviewCount = 0
             return
         }
+
         isLoadingPreview = true
-        previewPhotos = await model.photosWithAnyTag(tags)
-        isLoadingPreview = false
+        previewLoadTask = Task {
+            let matched = await model.photosWithAnyTag(tags)
+            guard !Task.isCancelled, previewToken == token else { return }
+            previewAffectedCount = matched.count
+            previewCountIsExact = true
+            affectedPhotos = matched
+            previewPhotos = Array(matched.prefix(Self.maxDisplayedPreviewPhotos))
+            isLoadingPreview = false
+            scheduleMergePlanPreview(debounce: false)
+        }
+    }
+
+    private func scheduleMergePlanPreview(debounce: Bool) {
+        mergePlanTask?.cancel()
+        let token = UUID()
+        mergePlanToken = token
+        let sources = orderedSelectedTagCounts.map(\.tag)
+        let target = canonicalInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        let photos = affectedPhotos
+
+        guard !sources.isEmpty, !target.isEmpty, !photos.isEmpty else {
+            isComputingMergePreview = false
+            mergePreviewCount = 0
+            return
+        }
+
+        isComputingMergePreview = true
+        mergePlanTask = Task {
+            if debounce {
+                try? await Task.sleep(for: .milliseconds(140))
+                guard !Task.isCancelled, mergePlanToken == token else { return }
+            }
+            let count = await Task.detached(priority: .userInitiated) {
+                TagTaxonomy.planMerge(sourceTags: sources, into: target, photos: photos).count
+            }.value
+            guard !Task.isCancelled, mergePlanToken == token else { return }
+            mergePreviewCount = count
+            isComputingMergePreview = false
+        }
+    }
+
+    private func requestMerge(sources: [String], canonical: String) {
+        let trimmed = canonical.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !sources.isEmpty, !trimmed.isEmpty, !isMutationBusy else { return }
+
+        confirmationTask?.cancel()
+        isPreparingConfirmation = true
+        confirmationTask = Task {
+            defer { isPreparingConfirmation = false }
+            let affected = await model.photosWithAnyTag(sources)
+            guard !Task.isCancelled else { return }
+            let exactCount = await Task.detached(priority: .userInitiated) {
+                TagTaxonomy.planMerge(sourceTags: sources, into: trimmed, photos: affected).count
+            }.value
+            guard !Task.isCancelled, exactCount > 0 else { return }
+            pendingMutation = PendingMutation(
+                action: .merge(sources: sources, canonical: trimmed),
+                affectedCount: exactCount
+            )
+        }
     }
 
     private func requestDelete(tags: [String]) {
-        Task {
+        guard !tags.isEmpty, !isMutationBusy else { return }
+        confirmationTask?.cancel()
+        isPreparingConfirmation = true
+        confirmationTask = Task {
+            defer { isPreparingConfirmation = false }
             let affected = await model.photosWithAnyTag(tags)
+            guard !Task.isCancelled, !affected.isEmpty else { return }
             pendingMutation = PendingMutation(
                 action: .delete(tags: tags),
                 affectedCount: affected.count

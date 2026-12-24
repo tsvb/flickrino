@@ -9,9 +9,11 @@ struct SidebarView: View {
     @AppStorage("flickrino.albumSort") private var albumSort = AlbumSort.defaultOrder
     @State private var albumQuery = ""
     @State private var showAlbumSearch = false
+    @State private var cachedAlbums: [Album] = []
     @State private var targetedAlbumID: String?
     @State private var renaming: Album?
     @State private var deleting: Album?
+    @State private var showDeleteAlbumConfirmation = false
     @State private var editingSmartView: SavedSmartView?
     @State private var showNewSmartViewSheet = false
 
@@ -22,11 +24,11 @@ struct SidebarView: View {
         var id: String { rawValue }
     }
 
-    private var displayedAlbums: [Album] {
-        let trimmed = albumQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    private func recomputeCachedAlbums() {
+        let trimmed = albumQuery.trimmingCharacters(in: .whitespacesAndNewlines)
         var list = trimmed.isEmpty
             ? model.albums
-            : model.albums.filter { $0.title.lowercased().contains(trimmed) }
+            : model.albums.filter { $0.title.localizedCaseInsensitiveContains(trimmed) }
 
         switch albumSort {
         case .defaultOrder:
@@ -34,9 +36,13 @@ struct SidebarView: View {
         case .alphabetical:
             list.sort { $0.title.localizedCaseInsensitiveCompare($1.title) == .orderedAscending }
         case .mostItems:
-            list.sort { $0.totalCount == $1.totalCount ? $0.title < $1.title : $0.totalCount > $1.totalCount }
+            list.sort {
+                $0.totalCount == $1.totalCount
+                    ? $0.title.localizedCaseInsensitiveCompare($1.title) == .orderedAscending
+                    : $0.totalCount > $1.totalCount
+            }
         }
-        return list
+        cachedAlbums = list
     }
 
     var body: some View {
@@ -52,121 +58,26 @@ struct SidebarView: View {
             }
 
             Section("Workspace") {
-                HStack {
-                    Label("Places", systemImage: "map")
-                    Spacer()
-                    if model.indexStats.geotaggedCount > 0 {
-                        Text(model.indexStats.geotaggedCount.formatted())
-                            .font(.caption2.monospacedDigit())
-                            .foregroundStyle(.secondary)
-                    }
-                }
-                .tag(PhotoSource.places)
+                SidebarPlacesRow()
+                    .tag(PhotoSource.places)
 
-                HStack {
-                    Label("Duplicates", systemImage: "square.on.square")
-                    Spacer()
-                    if model.isScanningDuplicates {
-                        ProgressView().controlSize(.mini)
-                    } else if !model.duplicateGroups.isEmpty {
-                        Text("\(model.duplicateGroups.count)")
-                            .font(.caption2.monospacedDigit())
-                            .foregroundStyle(.orange)
-                    }
-                }
-                .tag(PhotoSource.duplicates)
+                SidebarDuplicatesRow()
+                    .tag(PhotoSource.duplicates)
 
-                HStack {
-                    Label("Tags", systemImage: "tag")
-                    Spacer()
-                    if !model.tagCounts.isEmpty {
-                        Text(model.tagCounts.count.formatted())
-                            .font(.caption2.monospacedDigit())
-                            .foregroundStyle(.secondary)
-                    }
-                }
-                .tag(PhotoSource.tags)
+                SidebarTagsRow()
+                    .tag(PhotoSource.tags)
 
-                HStack {
-                    Label("AI Queue", systemImage: "sparkles")
-                    Spacer()
-                    if model.visionQueue.isRunning {
-                        ProgressView()
-                            .controlSize(.mini)
-                    }
-                    if model.visionQueue.totalCount > 0 {
-                        Text("\(model.visionQueue.completedCount)/\(model.visionQueue.totalCount)")
-                            .font(.caption2.monospacedDigit())
-                            .foregroundStyle(.secondary)
-                    }
-                }
-                .tag(PhotoSource.aiQueue)
+                SidebarAIQueueRow()
+                    .tag(PhotoSource.aiQueue)
 
                 Label("Analytics", systemImage: "chart.bar.xaxis")
                     .tag(PhotoSource.analytics)
             }
 
-            if model.isLocalIndexReady || !model.savedSmartViews.isEmpty || model.filter.isActive {
-                Section {
-                    if model.filter.isActive {
-                        Button {
-                            let effective = model.effectiveFilter(for: model.source, base: model.filter)
-                            let name = SavedSmartView.suggestedName(for: effective)
-                            let icon = SavedSmartView.suggestedIcon(for: effective)
-                            model.saveSmartView(name: name, icon: icon, filter: effective)
-                        } label: {
-                            Label("Save Search as Smart View", systemImage: "plus.circle.fill")
-                                .foregroundStyle(Color.accentColor)
-                        }
-                        .buttonStyle(.plain)
-                        .help("Save the active search and filters as a reusable Smart View")
-                    }
-
-                    ForEach(model.savedSmartViews) { saved in
-                        Label(saved.name, systemImage: saved.icon)
-                            .help(saved.summary)
-                            .tag(PhotoSource.customSmart(saved.id))
-                            .contextMenu {
-                                Button("Edit Smart View…") {
-                                    editingSmartView = saved
-                                }
-                                Button("Duplicate") {
-                                    model.duplicateSavedSmartView(saved)
-                                }
-                                if !saved.filter.text.trimmingCharacters(in: .whitespaces).isEmpty {
-                                    Button("Copy Query") {
-                                        NSPasteboard.general.clearContents()
-                                        NSPasteboard.general.setString(saved.filter.text, forType: .string)
-                                    }
-                                }
-                                Divider()
-                                Button("Delete Smart View", role: .destructive) {
-                                    model.deleteSavedSmartView(id: saved.id)
-                                }
-                            }
-                    }
-
-                    if model.isLocalIndexReady {
-                        ForEach(SmartView.allCases) { view in
-                            Label(view.title, systemImage: view.systemImage)
-                                .tag(PhotoSource.smart(view))
-                        }
-                    }
-                } header: {
-                    HStack {
-                        Text("Smart Views")
-                        Spacer()
-                        Button {
-                            showNewSmartViewSheet = true
-                        } label: {
-                            Image(systemName: "plus")
-                        }
-                        .buttonStyle(.plain)
-                        .foregroundStyle(.secondary)
-                        .help("Create or save a custom Smart View")
-                    }
-                }
-            }
+            SidebarSmartViewsSection(
+                onEditSmartView: { editingSmartView = $0 },
+                onNewSmartView: { showNewSmartViewSheet = true }
+            )
 
             Section {
                 if showAlbumSearch {
@@ -191,9 +102,9 @@ struct SidebarView: View {
                     .background(.quaternary.opacity(0.6), in: RoundedRectangle(cornerRadius: 6))
                 }
 
-                ForEach(displayedAlbums) { album in
+                ForEach(cachedAlbums) { album in
                     HStack(spacing: 8) {
-                        RemoteImage(url: album.coverURL)
+                        RemoteImage(url: album.coverURL, maxPixelSize: 120)
                             .frame(width: 26, height: 26)
                             .clipShape(RoundedRectangle(cornerRadius: 4))
                         VStack(alignment: .leading, spacing: 1) {
@@ -214,10 +125,9 @@ struct SidebarView: View {
                             .strokeBorder(targetedAlbumID == album.id ? Color.accentColor : Color.clear, lineWidth: 1.5)
                     )
                     .tag(PhotoSource.album(album.id))
-                    .dropDestination(for: String.self) { items, _ in
+                    .dropDestination(for: PhotoDragPayload.self) { payloads, _ in
                         guard model.canWrite,
-                              let raw = items.first,
-                              let ids = AppModel.decodeDragPayload(raw) else { return false }
+                              let ids = PhotoDragPayload.validatedIDs(from: payloads) else { return false }
                         Task { await model.addPhotoIDs(ids, toAlbum: album) }
                         return true
                     } isTargeted: { targeted in
@@ -230,13 +140,19 @@ struct SidebarView: View {
                         Button("Rename…") { renaming = album }
                             .disabled(!model.canWrite)
                         Button("Open on Flickr") {
-                            if let url = URL(string: "https://www.flickr.com/photos/\(model.token?.userID ?? "")/albums/\(album.id)") {
+                            if let url = URLValidator.buildFlickrAlbumWebURL(
+                                userID: model.token?.userID ?? "",
+                                albumID: album.id
+                            ) {
                                 NSWorkspace.shared.open(url)
                             }
                         }
                         Divider()
-                        Button("Delete Album…", role: .destructive) { deleting = album }
-                            .disabled(!model.canWrite)
+                        Button("Delete Album…", role: .destructive) {
+                            deleting = album
+                            showDeleteAlbumConfirmation = true
+                        }
+                        .disabled(!model.canWrite)
                     }
                 }
             } header: {
@@ -269,18 +185,15 @@ struct SidebarView: View {
                     .fixedSize()
                     .help("Sort albums")
 
-                    Button(action: onNewAlbum) {
-                        Image(systemName: "plus")
-                    }
-                    .buttonStyle(.plain)
-                    .foregroundStyle(.secondary)
-                    .help("Create an album from the selected photos")
-                    .disabled(!model.canWrite || model.selection.isEmpty)
+                    SidebarNewAlbumButton(onNewAlbum: onNewAlbum)
                 }
             }
         }
         .listStyle(.sidebar)
-        .safeAreaInset(edge: .bottom) { accountFooter }
+        .safeAreaInset(edge: .bottom) { SidebarAccountFooter() }
+        .onChange(of: model.albums, initial: true) { recomputeCachedAlbums() }
+        .onChange(of: albumQuery) { recomputeCachedAlbums() }
+        .onChange(of: albumSort) { recomputeCachedAlbums() }
         .sheet(item: $renaming) { album in
             RenameAlbumSheet(album: album)
         }
@@ -295,23 +208,186 @@ struct SidebarView: View {
         }
         .confirmationDialog(
             "Delete the album \u{201C}\(deleting?.title ?? "")\u{201D}?",
-            isPresented: Binding(get: { deleting != nil }, set: { if !$0 { deleting = nil } }),
+            isPresented: $showDeleteAlbumConfirmation,
             titleVisibility: .visible
         ) {
             Button("Delete Album", role: .destructive) {
-                if let album = deleting {
+                let target = deleting
+                deleting = nil
+                if let album = target {
                     Task { await model.deleteAlbum(album) }
                 }
-                deleting = nil
             }
             Button("Cancel", role: .cancel) { deleting = nil }
         } message: {
             Text("Only the album is removed. Every photo in it stays in your photostream.")
         }
     }
+}
+
+// MARK: - Isolated Sidebar Rows & Controls
+
+private struct SidebarPlacesRow: View {
+    @Environment(AppModel.self) private var model
+
+    var body: some View {
+        HStack {
+            Label("Places", systemImage: "map")
+            Spacer()
+            if model.indexStats.geotaggedCount > 0 {
+                Text(model.indexStats.geotaggedCount.formatted())
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(.secondary)
+            }
+        }
+    }
+}
+
+private struct SidebarDuplicatesRow: View {
+    @Environment(AppModel.self) private var model
+    @Environment(ActivityProgressStore.self) private var activity
+
+    var body: some View {
+        HStack {
+            Label("Duplicates", systemImage: "square.on.square")
+            Spacer()
+            if activity.isScanningDuplicates {
+                ProgressView().controlSize(.mini)
+            } else if !model.duplicateGroups.isEmpty {
+                Text("\(model.duplicateGroups.count)")
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(.orange)
+            }
+        }
+    }
+}
+
+private struct SidebarTagsRow: View {
+    @Environment(AppModel.self) private var model
+
+    var body: some View {
+        HStack {
+            Label("Tags", systemImage: "tag")
+            Spacer()
+            if !model.tagCounts.isEmpty {
+                Text(model.tagCounts.count.formatted())
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(.secondary)
+            }
+        }
+    }
+}
+
+private struct SidebarAIQueueRow: View {
+    @Environment(AppModel.self) private var model
+
+    var body: some View {
+        let queue = model.visionQueue
+        HStack {
+            Label("AI Queue", systemImage: "sparkles")
+            Spacer()
+            if queue.isRunning || queue.activeCount > 0 {
+                ProgressView()
+                    .controlSize(.mini)
+            }
+            if queue.totalCount > 0 {
+                Text("\(queue.completedCount)/\(queue.totalCount)")
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(.secondary)
+            }
+        }
+    }
+}
+
+private struct SidebarSmartViewsSection: View {
+    @Environment(AppModel.self) private var model
+    let onEditSmartView: (SavedSmartView) -> Void
+    let onNewSmartView: () -> Void
 
     @ViewBuilder
-    private var accountFooter: some View {
+    var body: some View {
+        if model.isLocalIndexReady || !model.savedSmartViews.isEmpty || model.filter.isActive {
+            Section {
+                if model.filter.isActive {
+                    Button {
+                        let effective = model.effectiveFilter(for: model.source, base: model.filter)
+                        let name = SavedSmartView.suggestedName(for: effective)
+                        let icon = SavedSmartView.suggestedIcon(for: effective)
+                        model.saveSmartView(name: name, icon: icon, filter: effective)
+                    } label: {
+                        Label("Save Search as Smart View", systemImage: "plus.circle.fill")
+                            .foregroundStyle(Color.accentColor)
+                    }
+                    .buttonStyle(.plain)
+                    .help("Save the active search and filters as a reusable Smart View")
+                }
+
+                ForEach(model.savedSmartViews) { saved in
+                    Label(saved.name, systemImage: saved.icon)
+                        .help(saved.summary)
+                        .tag(PhotoSource.customSmart(saved.id))
+                        .contextMenu {
+                            Button("Edit Smart View…") {
+                                onEditSmartView(saved)
+                            }
+                            Button("Duplicate") {
+                                model.duplicateSavedSmartView(saved)
+                            }
+                            if !saved.filter.text.trimmingCharacters(in: .whitespaces).isEmpty {
+                                Button("Copy Query") {
+                                    NSPasteboard.general.clearContents()
+                                    NSPasteboard.general.setString(saved.filter.text, forType: .string)
+                                }
+                            }
+                            Divider()
+                            Button("Delete Smart View", role: .destructive) {
+                                model.deleteSavedSmartView(id: saved.id)
+                            }
+                        }
+                }
+
+                if model.isLocalIndexReady {
+                    ForEach(SmartView.allCases) { view in
+                        Label(view.title, systemImage: view.systemImage)
+                            .tag(PhotoSource.smart(view))
+                    }
+                }
+            } header: {
+                HStack {
+                    Text("Smart Views")
+                    Spacer()
+                    Button(action: onNewSmartView) {
+                        Image(systemName: "plus")
+                    }
+                    .buttonStyle(.plain)
+                    .foregroundStyle(.secondary)
+                    .help("Create or save a custom Smart View")
+                }
+            }
+        }
+    }
+}
+
+private struct SidebarNewAlbumButton: View {
+    @Environment(AppModel.self) private var model
+    let onNewAlbum: () -> Void
+
+    var body: some View {
+        Button(action: onNewAlbum) {
+            Image(systemName: "plus")
+        }
+        .buttonStyle(.plain)
+        .foregroundStyle(.secondary)
+        .help("Create an album from the selected photos")
+        .disabled(!model.canWrite || model.selection.isEmpty)
+    }
+}
+
+private struct SidebarAccountFooter: View {
+    @Environment(AppModel.self) private var model
+
+    @ViewBuilder
+    var body: some View {
         if let token = model.token {
             Divider()
             HStack(spacing: 8) {
@@ -426,7 +502,7 @@ struct AddToAlbumSheet: View {
             } else {
                 List(model.albums, selection: $chosen) { album in
                     HStack(spacing: 8) {
-                        RemoteImage(url: album.coverURL)
+                        RemoteImage(url: album.coverURL, maxPixelSize: 120)
                             .frame(width: 28, height: 28)
                             .clipShape(RoundedRectangle(cornerRadius: 4))
                         Text(album.title)

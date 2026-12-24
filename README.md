@@ -107,9 +107,8 @@ If you'd rather the app *could not* delete, reconnect and choose
 |---|---|
 | API keys, OAuth tokens, account info, Anthropic key | login keychain (`com.flickrino.credentials`) |
 | UI & AI vision preferences | `UserDefaults` |
-| Local search index (SQLite + FTS5 + Vision results) | `~/Library/Application Support/Flickrino/library.sqlite` |
+| Local index (SQLite + FTS5: metadata, EXIF, AI results) | `~/Library/Application Support/Flickrino/library.sqlite` |
 | Thumbnail cache (SHA256-keyed, 500 MB LRU) | `~/Library/Caches/Flickrino/thumbnails` |
-| EXIF cache | `~/Library/Application Support/Flickrino/exif-cache.json` |
 
 Both caches can be cleared from Settings → Storage.
 

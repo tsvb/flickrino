@@ -344,26 +344,23 @@ public actor BackupExporter {
             else { continue }
 
             let stem = file.deletingPathExtension().lastPathComponent
-            if index[stem] == nil {
-                index[stem] = file
+            let isVideo = DownloadSource.isVideoFile(file)
+            // A video can sit beside the poster frame an earlier version saved; the video wins.
+            func record(_ key: String) {
+                if let known = index[key], !isVideo || DownloadSource.isVideoFile(known) { return }
+                index[key] = file
             }
+            record(stem)
             var searchStart = stem.startIndex
             while let underscore = stem[searchStart...].firstIndex(of: "_") {
                 let next = stem.index(after: underscore)
                 if next < stem.endIndex {
-                    let suffix = String(stem[next...])
-                    if index[suffix] == nil {
-                        index[suffix] = file
-                    }
+                    record(String(stem[next...]))
                 }
                 searchStart = next
             }
         }
         return index
-    }
-
-    private nonisolated static func isAllowedDownloadURL(_ url: URL, isVideo: Bool) -> Bool {
-        isVideo ? URLValidator.isValidFlickrVideoURL(url) : URLValidator.isValidFlickrMediaURL(url)
     }
 
     private nonisolated static func isSymlink(_ url: URL) -> Bool {
@@ -411,7 +408,10 @@ public actor BackupExporter {
                let dirIndex = existingByDir[primaryDir],
                let existingFile = dirIndex[item.photo.id] ?? dirIndex[safePhotoID],
                !isSymlink(existingFile),
-               SecureFileIO.isContained(existingFile, inside: rootDirectory) {
+               SecureFileIO.isContained(existingFile, inside: rootDirectory),
+               // Earlier versions saved a video's poster frame; that must not count as backed up.
+               !DownloadSource.expectsVideo(item.photo, size: options.size)
+                   || DownloadSource.isVideoFile(existingFile) {
                 try mirrorExistingFileAndSidecars(
                     existingFile: existingFile,
                     extraDirs: Array(targetDirs.dropFirst()),
@@ -424,15 +424,11 @@ public actor BackupExporter {
                 return .skipped(name: existingFile.lastPathComponent)
             }
 
-            let isVideo = item.photo.media.lowercased() == "video"
-            let url = try await resolveURL(client: client, for: item.photo, size: options.size, isVideo: isVideo)
-            guard isAllowedDownloadURL(url, isVideo: isVideo) else {
-                return .failed(item.photo, "Untrusted download URL")
-            }
+            let source = try await DownloadSource.resolve(client: client, photo: item.photo, size: options.size)
 
-            let (temp, response) = try await client.session.download(from: url)
+            let (temp, response) = try await client.downloadSession.download(from: source.url)
             do {
-                if let finalURL = response.url, !isAllowedDownloadURL(finalURL, isVideo: isVideo) {
+                if let finalURL = response.url, !source.allows(finalURL) {
                     try? FileManager.default.removeItem(at: temp)
                     return .failed(item.photo, "Blocked redirect to untrusted host")
                 }
@@ -441,8 +437,7 @@ public actor BackupExporter {
                     return .failed(item.photo, "HTTP \(http.statusCode)")
                 }
 
-                let ext = SecureFileIO.sanitizedExtension(url.pathExtension, fallback: "jpg")
-                let filename = canonicalFilename(for: item.photo, extension: ext)
+                let filename = canonicalFilename(for: item.photo, extension: source.fileExtension(for: response))
                 let fileSize = try finalizeDownloadedFile(
                     tempFile: temp,
                     filename: filename,
@@ -460,7 +455,7 @@ public actor BackupExporter {
                 throw error
             }
         } catch is CancellationError {
-            return .failed(item.photo, "Cancelled")
+            return .failed(item.photo, "Canceled")
         } catch {
             return .failed(item.photo, error.localizedDescription)
         }
@@ -510,10 +505,18 @@ public actor BackupExporter {
         let primaryDest = primaryDir.appendingPathComponent(filename)
         try validateDestination(primaryDest, inside: rootDirectory)
 
-        if fm.fileExists(atPath: primaryDest.path) {
-            try fm.removeItem(at: primaryDest)
+        // Stage on the destination volume, then rename over the old file in one step, so a full disk
+        // or an unplugged drive can't leave the backup without either copy.
+        let staged = primaryDir.appendingPathComponent(".flickrino-\(UUID().uuidString).partial")
+        do {
+            try fm.moveItem(at: tempFile, to: staged)
+            guard rename(staged.path, primaryDest.path) == 0 else {
+                throw CocoaError(.fileWriteUnknown, userInfo: [NSFilePathErrorKey: primaryDest.path])
+            }
+        } catch {
+            try? fm.removeItem(at: staged)
+            throw error
         }
-        try fm.moveItem(at: tempFile, to: primaryDest)
 
         let fileSize = Int64((try? fm.attributesOfItem(atPath: primaryDest.path)[.size] as? Int64) ?? 0)
 
@@ -572,40 +575,6 @@ public actor BackupExporter {
         } catch {
             return nil
         }
-    }
-
-    private nonisolated static func resolveURL(
-        client: FlickrClient,
-        for photo: Photo,
-        size: PhotoSize,
-        isVideo: Bool
-    ) async throws -> URL {
-        if let direct = photo.url(size: size), isAllowedDownloadURL(direct, isVideo: isVideo) {
-            return direct
-        }
-
-        let available = try await client.sizes(for: photo.id)
-        let preferred: [String]
-        switch size {
-        case .original: preferred = ["Original", "Large 2048", "Large 1600", "Large"]
-        case .large: preferred = ["Large", "Large 1600", "Medium 800", "Medium"]
-        case .medium: preferred = ["Medium 640", "Medium", "Small 320"]
-        case .small: preferred = ["Small 320", "Small", "Thumbnail"]
-        case .thumbnail: preferred = ["Large Square", "Square", "Thumbnail"]
-        }
-        for label in preferred {
-            if let match = available.first(where: { $0.label == label }),
-               let url = URL(string: match.url),
-               isAllowedDownloadURL(url, isVideo: isVideo) {
-                return url
-            }
-        }
-        if let fallback = available.reversed().compactMap({ URL(string: $0.url) }).first(where: {
-            isAllowedDownloadURL($0, isVideo: isVideo)
-        }) {
-            return fallback
-        }
-        throw FlickrError.malformedResponse("no valid downloadable size for photo \(photo.id)")
     }
 
     // MARK: - Deterministic Naming, Sidecars & Manifest

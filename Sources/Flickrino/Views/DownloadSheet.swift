@@ -5,6 +5,8 @@ struct DownloadSheet: View {
     @Environment(AppModel.self) private var model
     @Environment(\.dismiss) private var dismiss
 
+    private static let backupBookmarkKey = "flickrino.lastBackupBookmark.v1"
+
     var initialAlbum: Album? = nil
 
     enum BackupScope: String, CaseIterable, Identifiable {
@@ -28,28 +30,21 @@ struct DownloadSheet: View {
     @State private var isPreparingPlan = false
     @State private var isRunning = false
     @State private var progress: BackupProgress?
-    @State private var lastPlan: [BackupPlanItem] = []
+    @State private var failedPlanItems: [BackupPlanItem] = []
     @State private var lastSummary: BackupSummary?
     @State private var downloadTask: Task<Void, Never>?
+    @State private var showOverwriteConfirmation = false
+    @State private var pendingRetryFailuresOnly = false
+
+    private var isBusy: Bool { isRunning || isPreparingPlan }
 
     private var selectedAlbum: Album? {
         guard let selectedAlbumID else { return nil }
         return model.albums.first { $0.id == selectedAlbumID }
     }
 
-    private var estimatedCount: Int {
-        switch scope {
-        case .selected:
-            return model.selection.count
-        case .album:
-            return selectedAlbum?.totalCount ?? 0
-        case .fullLibrary:
-            return model.isLocalIndexReady ? model.indexStats.photoCount : model.totalPhotos
-        }
-    }
-
     private var canStart: Bool {
-        guard destination != nil, !isRunning, !isPreparingPlan else { return false }
+        guard destination != nil, !isBusy else { return false }
         switch scope {
         case .selected: return !model.selection.isEmpty
         case .album: return selectedAlbum != nil
@@ -97,7 +92,7 @@ struct DownloadSheet: View {
                         : "Entire Library")
                         .tag(BackupScope.fullLibrary)
                 }
-                .disabled(isRunning)
+                .disabled(isBusy)
 
                 if scope == .album, !model.albums.isEmpty {
                     Picker("Album", selection: $selectedAlbumID) {
@@ -106,7 +101,7 @@ struct DownloadSheet: View {
                                 .tag(Optional(album.id))
                         }
                     }
-                    .disabled(isRunning)
+                    .disabled(isBusy)
                 }
 
                 Picker("Size", selection: $size) {
@@ -114,7 +109,7 @@ struct DownloadSheet: View {
                         Text(option.label).tag(option)
                     }
                 }
-                .disabled(isRunning)
+                .disabled(isBusy)
 
                 LabeledContent("Folder") {
                     HStack {
@@ -123,7 +118,7 @@ struct DownloadSheet: View {
                             .truncationMode(.head)
                             .foregroundStyle(destination == nil ? .secondary : .primary)
                         Button("Choose…") { showPicker = true }
-                            .disabled(isRunning)
+                            .disabled(isBusy)
                     }
                 }
 
@@ -134,7 +129,7 @@ struct DownloadSheet: View {
                         Toggle("Organize into album folders", isOn: $organizeByAlbum)
                     }
                 }
-                .disabled(isRunning)
+                .disabled(isBusy)
             }
             .formStyle(.grouped)
 
@@ -169,13 +164,13 @@ struct DownloadSheet: View {
                         NSWorkspace.shared.activateFileViewerSelecting([destination])
                     }
                 }
-                if !isRunning, let summary = lastSummary, !summary.failures.isEmpty {
+                if !isBusy, let summary = lastSummary, !summary.failures.isEmpty, !failedPlanItems.isEmpty {
                     Button("Retry Failed (\(summary.failures.count))") {
-                        downloadTask = Task { await start(retryFailuresOnly: true) }
+                        requestStart(retryFailuresOnly: true)
                     }
                 }
                 Spacer()
-                if isRunning {
+                if isBusy {
                     Button("Stop", role: .cancel) {
                         downloadTask?.cancel()
                     }
@@ -183,7 +178,7 @@ struct DownloadSheet: View {
                     Button(lastSummary != nil ? "Done" : "Cancel") { dismiss() }
                 }
                 Button(primaryActionLabel) {
-                    downloadTask = Task { await start(retryFailuresOnly: false) }
+                    requestStart(retryFailuresOnly: false)
                 }
                 .buttonStyle(.borderedProminent)
                 .disabled(!canStart)
@@ -194,8 +189,21 @@ struct DownloadSheet: View {
         .fileImporter(isPresented: $showPicker, allowedContentTypes: [.folder]) { result in
             if case let .success(url) = result {
                 destination = url
-                lastBackupPath = url.path(percentEncoded: false)
+                persistDestinationBookmark(url)
             }
+        }
+        .confirmationDialog(
+            "Overwrite existing files in \(destination?.lastPathComponent ?? "destination")?",
+            isPresented: $showOverwriteConfirmation,
+            titleVisibility: .visible
+        ) {
+            Button("Overwrite & Start", role: .destructive) {
+                let retryFlag = pendingRetryFailuresOnly
+                launchExport(retryFailuresOnly: retryFlag)
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("Incremental skip is turned off and the chosen folder already contains files. Matching photo files and metadata sidecars will be replaced.")
         }
         .onAppear {
             configureDefaults()
@@ -266,12 +274,46 @@ struct DownloadSheet: View {
         .background(.quaternary.opacity(0.4), in: RoundedRectangle(cornerRadius: 8))
     }
 
-    private func configureDefaults() {
-        if !lastBackupPath.isEmpty, FileManager.default.fileExists(atPath: lastBackupPath) {
-            destination = URL(fileURLWithPath: lastBackupPath, isDirectory: true)
+    private func persistDestinationBookmark(_ url: URL) {
+        let scoped = url.startAccessingSecurityScopedResource()
+        defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+        if let bookmark = try? url.bookmarkData(
+            options: [.withSecurityScope],
+            includingResourceValuesForKeys: nil,
+            relativeTo: nil
+        ) {
+            UserDefaults.standard.set(bookmark, forKey: Self.backupBookmarkKey)
+            lastBackupPath = ""
         } else {
-            destination = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first
+            lastBackupPath = url.path(percentEncoded: false)
         }
+    }
+
+    private func restoreDestinationFromBookmark() -> URL? {
+        if let data = UserDefaults.standard.data(forKey: Self.backupBookmarkKey) {
+            var isStale = false
+            if let resolved = try? URL(
+                resolvingBookmarkData: data,
+                options: [.withSecurityScope],
+                relativeTo: nil,
+                bookmarkDataIsStale: &isStale
+            ) {
+                if isStale {
+                    persistDestinationBookmark(resolved)
+                }
+                if FileManager.default.fileExists(atPath: resolved.path) {
+                    return resolved
+                }
+            }
+        }
+        if !lastBackupPath.isEmpty, FileManager.default.fileExists(atPath: lastBackupPath) {
+            return URL(fileURLWithPath: lastBackupPath, isDirectory: true)
+        }
+        return FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first
+    }
+
+    private func configureDefaults() {
+        destination = restoreDestinationFromBookmark()
 
         let currentAlbum = initialAlbum ?? model.albumForCurrentSource ?? albumFromLastLibrarySource
         selectedAlbumID = currentAlbum?.id ?? model.albums.first?.id
@@ -294,45 +336,87 @@ struct DownloadSheet: View {
         return nil
     }
 
+    private func destinationHasExistingContents(_ folder: URL) -> Bool {
+        let scoped = folder.startAccessingSecurityScopedResource()
+        defer { if scoped { folder.stopAccessingSecurityScopedResource() } }
+        guard let entries = try? FileManager.default.contentsOfDirectory(
+            at: folder,
+            includingPropertiesForKeys: nil,
+            options: [.skipsHiddenFiles]
+        ) else { return false }
+        return !entries.isEmpty
+    }
+
+    private func requestStart(retryFailuresOnly: Bool) {
+        guard let destination, !isBusy else { return }
+        if !skipExisting && destinationHasExistingContents(destination) {
+            pendingRetryFailuresOnly = retryFailuresOnly
+            showOverwriteConfirmation = true
+            return
+        }
+        launchExport(retryFailuresOnly: retryFailuresOnly)
+    }
+
+    private func launchExport(retryFailuresOnly: Bool) {
+        downloadTask?.cancel()
+        downloadTask = Task { await start(retryFailuresOnly: retryFailuresOnly) }
+    }
+
     private func start(retryFailuresOnly: Bool) async {
         guard let client = model.client, let destination else { return }
 
         let plan: [BackupPlanItem]
-        if retryFailuresOnly, let failed = lastSummary?.failures, !failed.isEmpty {
-            let failedIDs = Set(failed.map(\.photo.id))
-            plan = lastPlan.filter { failedIDs.contains($0.photo.id) }
+        if retryFailuresOnly, !failedPlanItems.isEmpty {
+            plan = failedPlanItems
         } else {
             isPreparingPlan = true
-            switch scope {
-            case .selected:
-                plan = await model.buildBackupPlan(
-                    album: nil,
-                    fullLibrary: false,
-                    organizeIntoAlbumFolders: false
-                )
-            case .album:
-                plan = await model.buildBackupPlan(
-                    album: selectedAlbum,
-                    fullLibrary: false,
-                    organizeIntoAlbumFolders: organizeByAlbum
-                )
-            case .fullLibrary:
-                plan = await model.buildBackupPlan(
-                    album: nil,
-                    fullLibrary: true,
-                    organizeIntoAlbumFolders: organizeByAlbum
-                )
+            let built: [BackupPlanItem]
+            do {
+                switch scope {
+                case .selected:
+                    built = try await model.buildBackupPlan(
+                        album: nil,
+                        fullLibrary: false,
+                        organizeIntoAlbumFolders: false
+                    )
+                case .album:
+                    built = try await model.buildBackupPlan(
+                        album: selectedAlbum,
+                        fullLibrary: false,
+                        organizeIntoAlbumFolders: organizeByAlbum
+                    )
+                case .fullLibrary:
+                    built = try await model.buildBackupPlan(
+                        album: nil,
+                        fullLibrary: true,
+                        organizeIntoAlbumFolders: organizeByAlbum
+                    )
+                }
+            } catch {
+                isPreparingPlan = false
+                downloadTask = nil
+                if !(error is CancellationError), !Task.isCancelled {
+                    let reason = HardenedSession.redactSensitiveText(error.localizedDescription)
+                    model.report("Backup not started: couldn\u{2019}t list every photo. \(reason)", kind: .failure)
+                }
+                return
             }
             isPreparingPlan = false
+            guard !Task.isCancelled else {
+                downloadTask = nil
+                return
+            }
+            plan = built
         }
 
         guard !plan.isEmpty else {
             model.report("No photos matched the selected export scope.", kind: .info)
+            downloadTask = nil
             return
         }
 
-        lastPlan = plan
         lastSummary = nil
+        failedPlanItems = []
         isRunning = true
         progress = BackupProgress(
             completed: 0,
@@ -359,9 +443,27 @@ struct DownloadSheet: View {
             organizeIntoAlbumFolders: scope != .selected && organizeByAlbum
         )
 
-        let exifSnapshot = writeSidecars ? await model.exifCache.allEntries() : [:]
-        let visionSnapshot = writeSidecars ? model.visionResults : [:]
+        let planIDs = Set(plan.map(\.photo.id))
+        let exifSnapshot: [String: [ExifEntry]]
+        let visionSnapshot: [String: VisionResult]
+        if writeSidecars {
+            exifSnapshot = await model.exifCache.allEntries(for: planIDs)
+            var filteredVision: [String: VisionResult] = [:]
+            filteredVision.reserveCapacity(min(planIDs.count, model.visionResults.count))
+            for id in planIDs {
+                if let res = model.visionResults[id] {
+                    filteredVision[id] = res
+                }
+            }
+            visionSnapshot = filteredVision
+        } else {
+            exifSnapshot = [:]
+            visionSnapshot = [:]
+        }
 
+        guard !Task.isCancelled else { return }
+
+        let gate = BackupProgressGate()
         let exporter = BackupExporter(client: client)
         let summary = await exporter.export(
             plan: plan,
@@ -370,9 +472,20 @@ struct DownloadSheet: View {
             exifByPhotoID: exifSnapshot,
             visionByPhotoID: visionSnapshot
         ) { update in
+            guard gate.shouldEmit(completed: update.completed, total: update.total) else { return }
             Task { @MainActor in
+                guard !gate.isFinished else { return }
                 progress = update
             }
+        }
+
+        gate.markFinished()
+
+        if !summary.failures.isEmpty {
+            let failedIDs = Set(summary.failures.map(\.photo.id))
+            failedPlanItems = plan.filter { failedIDs.contains($0.photo.id) }
+        } else {
+            failedPlanItems = []
         }
 
         lastSummary = summary
@@ -395,5 +508,35 @@ struct DownloadSheet: View {
             "Backup finished: \(detail)",
             kind: summary.failures.isEmpty ? .success : .failure
         )
+    }
+}
+
+private final class BackupProgressGate: @unchecked Sendable {
+    private let lock = NSLock()
+    private var lastEmit: CFAbsoluteTime = 0
+    private var finished = false
+
+    var isFinished: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return finished
+    }
+
+    func markFinished() {
+        lock.lock()
+        finished = true
+        lock.unlock()
+    }
+
+    func shouldEmit(completed: Int, total: Int) -> Bool {
+        let now = CFAbsoluteTimeGetCurrent()
+        lock.lock()
+        defer { lock.unlock() }
+        guard !finished else { return false }
+        if completed >= total || now - lastEmit >= 0.1 {
+            lastEmit = now
+            return true
+        }
+        return false
     }
 }

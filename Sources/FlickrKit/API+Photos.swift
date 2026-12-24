@@ -113,7 +113,21 @@ public extension FlickrClient {
         return raw.flatMap(FlickrPermission.init(rawValue:))
     }
 
+    /// Picks the stream to play: the best web rendition, falling back to the uploaded file.
     static func selectBestVideoURL(from entries: [PhotoSizeInfo]) -> URL? {
+        selectVideoURL(from: entries, preferring: playbackLabels + ["Video Original"])
+    }
+
+    /// Picks the file to save. `original` prefers the bytes that were uploaded over a transcode.
+    static func selectVideoDownloadURL(from entries: [PhotoSizeInfo], original: Bool) -> URL? {
+        original
+            ? selectVideoURL(from: entries, preferring: ["Video Original"] + playbackLabels)
+            : selectBestVideoURL(from: entries)
+    }
+
+    private static let playbackLabels = ["1080p", "720p", "HD MP4", "Site MP4", "Mobile MP4"]
+
+    private static func selectVideoURL(from entries: [PhotoSizeInfo], preferring labels: [String]) -> URL? {
         let videoEntries = entries.compactMap { entry -> (entry: PhotoSizeInfo, url: URL)? in
             guard entry.media.lowercased() == "video",
                   !entry.source.isEmpty,
@@ -124,16 +138,14 @@ public extension FlickrClient {
             }
             return (entry, url)
         }
-        let preferredLabels = ["1080p", "720p", "HD MP4", "Site MP4", "Mobile MP4", "Video Original"]
-        for label in preferredLabels {
+        for label in labels {
             if let match = videoEntries.first(where: { $0.entry.label.caseInsensitiveCompare(label) == .orderedSame }) {
                 return match.url
             }
         }
-        if let largest = videoEntries.max(by: { ($0.entry.width * $0.entry.height) < ($1.entry.width * $1.entry.height) }) {
-            return largest.url
-        }
-        return nil
+        return videoEntries.max {
+            ($0.entry.width * $0.entry.height) < ($1.entry.width * $1.entry.height)
+        }?.url
     }
 
     // MARK: - Mutations
@@ -155,6 +167,31 @@ public extension FlickrClient {
             "photo_id": photoID,
             "tags": FlickrTags.encodeForAPI(tags),
         ], httpMethod: "POST")
+    }
+
+    /// Adds tags without touching the ones already on the photo.
+    func addTags(photoID: String, tags: [String]) async throws {
+        try require(.write)
+        let encoded = FlickrTags.encodeForAPI(tags)
+        guard !encoded.isEmpty else { return }
+        try await call("flickr.photos.addTags", ["photo_id": photoID, "tags": encoded], httpMethod: "POST")
+    }
+
+    /// Applies a tag change as a delta against what is on Flickr now.
+    ///
+    /// Prefer this to `setTags` with a locally cached list: the local index holds normalized tags
+    /// and may be stale, so resending it can undo web edits and flatten "New York" into "newyork".
+    func updateTags(photoID: String, adding: [String], removing: [String]) async throws {
+        guard !removing.isEmpty else {
+            try await addTags(photoID: photoID, tags: adding)
+            return
+        }
+        try require(.write)
+        let live = try await photo(for: photoID)
+        guard let next = BulkMetadata.updatedRawTags(existing: live.tags, adding: adding, removing: removing) else {
+            return
+        }
+        try await setTags(photoID: photoID, tags: next)
     }
 
     /// Updates visibility flags. `permComment` and `permAddMeta` are omitted unless

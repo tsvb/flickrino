@@ -294,6 +294,12 @@ final class AppModel {
         indexStats.isPopulated && (indexStats.userID == nil || indexStats.userID == token?.userID)
     }
 
+    /// True only once a full sync has finished. `isLocalIndexReady` turns true after the first page so
+    /// the grid can paint early; anything that claims to cover the whole library must check this instead.
+    var isLocalIndexComplete: Bool {
+        isLocalIndexReady && indexStats.lastFullSync != nil
+    }
+
     // MARK: Per-photo detail
 
     var exifEntries: [ExifEntry] = []
@@ -357,6 +363,10 @@ final class AppModel {
     @ObservationIgnored private var geocodeTask: Task<Void, Never>?
     @ObservationIgnored private var singlePlaceTask: Task<Void, Never>?
     @ObservationIgnored private var duplicateScanTask: Task<Void, Never>?
+    @ObservationIgnored private var duplicateScanGeneration = 0
+    @ObservationIgnored private var isVisualDuplicateScanRunning = false
+    /// Scope and options chosen while a visual scan was running, applied when it ends.
+    @ObservationIgnored private var deferredDuplicateScan: (photos: [Photo], options: DuplicateFinder.Options)?
 
     init() {
         let index = LibraryIndex()
@@ -456,6 +466,21 @@ final class AppModel {
             return remote
         }
         return fallback
+    }
+
+    /// Resolves a photo for `flickr.photos.setMeta`, which replaces title and description together.
+    /// The field that is not being edited has to come from Flickr: the local index only knows about
+    /// web edits up to the last sync, and resending a stale value would silently revert them.
+    nonisolated func resolvePhotoForMetaWrite(
+        for photoID: String,
+        client: FlickrClient,
+        fallback: Photo
+    ) async throws -> Photo {
+        var photo = await resolveAuthoritativePhotoOffMain(for: photoID, client: client, fallback: fallback)
+        let live = try await client.photo(for: photoID)
+        photo.title = live.title
+        photo.description = live.description
+        return photo
     }
 
     /// Releases heavy workspace arrays when switching away from `Places` or `Duplicates`,
@@ -1061,7 +1086,21 @@ final class AppModel {
 
     func signOut() {
         let signedOutUserID = token?.userID
+        tearDownAccount()
 
+        // Scrub persisted Smart View queries for this account.
+        if let signedOutUserID, !signedOutUserID.isEmpty {
+            UserDefaults.standard.removeObject(forKey: SavedSmartView.defaultsKey(forUserID: signedOutUserID))
+        }
+        UserDefaults.standard.removeObject(forKey: SavedSmartView.legacyDefaultsKey)
+
+        enqueuePersist {
+            self.report("Signed out of Flickr.")
+        }
+    }
+
+    /// Stops all work for the current account and clears its data from memory, SQLite, and disk caches.
+    private func tearDownAccount() {
         // Clear auth state immediately so any tear-down callbacks (e.g. VisionQueue.stop())
         // see `isConnected == false` and skip touching SQLite/stats during cleanup.
         token = nil
@@ -1091,6 +1130,9 @@ final class AppModel {
         geocodeTask?.cancel(); geocodeTask = nil
         singlePlaceTask?.cancel(); singlePlaceTask = nil
         duplicateScanTask?.cancel(); duplicateScanTask = nil
+        duplicateScanGeneration += 1
+        isVisualDuplicateScanRunning = false
+        deferredDuplicateScan = nil
 
         pendingVisionPersistence.removeAll()
         visionQueue.clearAll()
@@ -1132,14 +1174,10 @@ final class AppModel {
         lastSearchDurationMs = nil
         indexStats = IndexStats()
 
-        // Clear account-scoped Smart Views in memory and scrub persisted queries for this account.
+        // Clear account-scoped Smart Views in memory only.
         isSuppressingSmartViewPersist = true
         savedSmartViews = []
         isSuppressingSmartViewPersist = false
-        if let signedOutUserID, !signedOutUserID.isEmpty {
-            UserDefaults.standard.removeObject(forKey: SavedSmartView.defaultsKey(forUserID: signedOutUserID))
-        }
-        UserDefaults.standard.removeObject(forKey: SavedSmartView.legacyDefaultsKey)
 
         // Drain cancelled background tasks before wiping SQLite, EXIF, and thumbnail disk caches
         // so a late task cannot re-populate cleared storage and subsequent sign-ins await completion.
@@ -1153,14 +1191,15 @@ final class AppModel {
             await ImageStore.shared.clearDisk()
         }
         signOutCleanupTask = cleanup
-
-        enqueuePersist {
-            self.report("Signed out of Flickr.")
-        }
     }
 
     func adopt(token: FlickrAccessToken, permission: FlickrPermission) {
         let previousUserID = self.token?.userID
+        if let previousUserID, previousUserID != token.userID {
+            // Switching accounts without signing out first: the old account's AI queue would
+            // otherwise keep sending its private photos to the provider.
+            tearDownAccount()
+        }
         self.token = token
         self.permission = permission
         if previousUserID != token.userID {
@@ -1192,7 +1231,9 @@ final class AppModel {
         }
     }
 
-    private func hydrateFromLocalIndex() async {
+    /// - Parameter preservingPosition: reloads as many photos as are already shown and keeps the
+    ///   selection, so a background sync does not throw the user back to the top of the grid.
+    private func hydrateFromLocalIndex(preservingPosition: Bool = false) async {
         if let cachedAlbums = try? await libraryIndex.loadAlbums() {
             albums = cachedAlbums
         }
@@ -1201,12 +1242,17 @@ final class AppModel {
             availableTags = counts.map(\.tag)
         }
         if let savedVision = try? await libraryIndex.loadVisionResults() {
-            visionResults = savedVision
+            // Memory is at least as fresh as SQLite: recent results wait up to two seconds to be written.
+            visionResults = savedVision.merging(visionResults.filter { $0.value.analysis != nil }) { _, recent in recent }
         }
         if let places = try? await libraryIndex.placeCounts() {
             placeCounts = places
         }
-        await loadPhotos(reset: true)
+        if preservingPosition, !source.isWorkspace, isLocalIndexReady {
+            await loadPhotosLocally(reset: true, minimumCount: photos.count)
+        } else {
+            await loadPhotos(reset: true)
+        }
     }
 
     func startIndexSync(forceFull: Bool = false) {
@@ -1240,7 +1286,8 @@ final class AppModel {
                         guard self.syncStatus.syncGeneration == generation else { return }
                         if let updatedStats { self.indexStats = updatedStats }
                         if let loadedAlbums { self.albums = loadedAlbums }
-                        self.schedulePhotoLoad(reset: true)
+                        // During a rebuild the grid is already showing the existing index.
+                        if !wasIndexReady { self.schedulePhotoLoad(reset: true) }
                     }
                 } onProgress: { progress in
                     Task { @MainActor in
@@ -1255,7 +1302,7 @@ final class AppModel {
                 guard !Task.isCancelled, self.syncStatus.syncGeneration == generation else { return }
                 self.indexStats = stats
                 if stats.lastSyncHadChanges || !wasIndexReady {
-                    await self.hydrateFromLocalIndex()
+                    await self.hydrateFromLocalIndex(preservingPosition: wasIndexReady)
                 }
                 if forceFull {
                     self.report("Indexed \(stats.photoCount.formatted()) photos and \(stats.albumCount) albums.", kind: .success)
@@ -1276,20 +1323,11 @@ final class AppModel {
         }
     }
 
+    /// Refetches every photo and album, then prunes what is gone. It deliberately does not clear the
+    /// index first: EXIF, AI analyses, and visual fingerprints live there too, and recreating them
+    /// takes hours of rate-limited calls or paid requests.
     func rebuildIndex() {
-        let previousSync = syncTask
-        previousSync?.cancel()
-        syncTask = nil
-        syncStatus.cancelSync()
-
-        trackMutationTask {
-            await self.waitForPendingSignOutCleanup()
-            if let previousSync { await previousSync.value }
-            guard !Task.isCancelled else { return }
-            try? await self.libraryIndex.clear()
-            self.indexStats = IndexStats()
-            self.startIndexSync(forceFull: true)
-        }
+        startIndexSync(forceFull: true)
     }
 
     func refreshIndexStats() async {
@@ -1645,7 +1683,18 @@ final class AppModel {
         runVisualExtraction: Bool,
         options: DuplicateFinder.Options
     ) {
+        if !runVisualExtraction, isVisualDuplicateScanRunning {
+            // A visual scan can take hours. Reopening the workspace or changing the sensitivity
+            // must not throw it away; re-cluster with the new settings once it ends.
+            deferredDuplicateScan = (targetPhotos, options)
+            return
+        }
+
         duplicateScanTask?.cancel()
+        duplicateScanGeneration += 1
+        let generation = duplicateScanGeneration
+        isVisualDuplicateScanRunning = runVisualExtraction
+        deferredDuplicateScan = nil
         activity.isScanningDuplicates = true
         activity.setDuplicateScanProgressThrottled(
             nil,
@@ -1657,10 +1706,17 @@ final class AppModel {
 
         duplicateScanTask = Task {
             defer {
-                self.activity.isScanningDuplicates = false
-                self.activity.duplicateScanLabel = nil
-                self.activity.duplicateScanProgress = nil
-                self.duplicateScanTask = nil
+                // A newer scan owns this state once it has started.
+                if self.duplicateScanGeneration == generation {
+                    self.activity.isScanningDuplicates = false
+                    self.activity.duplicateScanLabel = nil
+                    self.activity.duplicateScanProgress = nil
+                    self.duplicateScanTask = nil
+                    self.isVisualDuplicateScanRunning = false
+                    if let next = self.deferredDuplicateScan {
+                        self.startDuplicateScan(in: next.photos, runVisualExtraction: false, options: next.options)
+                    }
+                }
             }
 
             let targetIDs = Set(targetPhotos.map(\.id))
@@ -1721,11 +1777,13 @@ final class AppModel {
                         }
                     }
 
-                    guard !Task.isCancelled else { return }
+                    // Stop keeps what was extracted so far; signing out or a newer scan does not.
+                    guard self.duplicateScanGeneration == generation, self.isConnected else { return }
                     if !pendingSave.isEmpty {
                         try? await self.libraryIndex.saveEmbeddings(pendingSave)
                     }
                     await self.refreshIndexStats()
+                    guard self.deferredDuplicateScan == nil else { return }
 
                     // Re-cluster using all extracted embeddings (even if stopped early)
                     self.activity.duplicateScanLabel = "Clustering visual matches…"
@@ -1738,7 +1796,7 @@ final class AppModel {
                             options: options
                         )
                     }.value
-                    guard !Task.isCancelled else { return }
+                    guard self.duplicateScanGeneration == generation, self.isConnected else { return }
                     await self.adoptDuplicateGroups(finalGroups)
                 }
             }
@@ -1796,12 +1854,12 @@ final class AppModel {
             if mergeTags && self.canWrite {
                 var extraTags: [String] = []
                 for other in others {
-                    let authoritativeOther = await self.resolveAuthoritativePhotoOffMain(
-                        for: other.id,
-                        client: client,
-                        fallback: other
-                    )
-                    extraTags.append(contentsOf: authoritativeOther.tags)
+                    // Read tags live: the copy may be deleted next, and only Flickr has their raw spelling.
+                    do {
+                        extraTags.append(contentsOf: try await client.photo(for: other.id).tags)
+                    } catch let FlickrError.api(code, _) where code == 1 {
+                        continue // Already deleted on Flickr, so it has no tags left to keep.
+                    }
                 }
                 let collectedExtraTags = extraTags
                 let keeperSnapshot = currentKeeper
@@ -1816,7 +1874,7 @@ final class AppModel {
                         adding: collectedExtraTags,
                         removing: []
                     ) else { return nil }
-                    try await client.setTags(photoID: keeper.id, tags: merged)
+                    try await client.addTags(photoID: keeper.id, tags: collectedExtraTags)
                     try? await index.updatePhotoTags(photoID: keeper.id, tags: merged)
                     return merged
                 }
@@ -1863,6 +1921,20 @@ final class AppModel {
 
             // 3. Delete or flag the non-keeper duplicates
             if deleteOthers {
+                // Sync never learns about photos deleted on flickr.com, so the keeper shown here may
+                // already be gone. Deleting the others would then destroy the last copy.
+                do {
+                    _ = try await client.info(for: keeper.id)
+                } catch is CancellationError {
+                    return
+                } catch {
+                    let reason = HardenedSession.redactSensitiveText(error.localizedDescription)
+                    self.report(
+                        "Nothing was deleted: couldn\u{2019}t confirm that the photo you\u{2019}re keeping is still on Flickr. \(reason)",
+                        kind: .failure
+                    )
+                    return
+                }
                 var deletedIDs: [String] = []
                 var failed = 0
                 for (i, photo) in others.enumerated() {
@@ -1916,7 +1988,7 @@ final class AppModel {
                                 adding: [flagTag],
                                 removing: []
                             ) else { return nil }
-                            try await client.setTags(photoID: photo.id, tags: nextTags)
+                            try await client.addTags(photoID: photo.id, tags: [flagTag])
                             try? await index.updatePhotoTags(photoID: photo.id, tags: nextTags)
                             return nextTags
                         }
@@ -2044,7 +2116,7 @@ final class AppModel {
         await loadPhotosFromFlickr(reset: reset)
     }
 
-    private func loadPhotosLocally(reset: Bool) async {
+    private func loadPhotosLocally(reset: Bool, minimumCount: Int = 0) async {
         if reset {
             photoLoadGeneration += 1
             page = 1
@@ -2070,13 +2142,18 @@ final class AppModel {
             let result = try await libraryIndex.search(
                 scope: activeSource.indexScope,
                 filter: effectiveFilter,
-                limit: Self.localPageSize,
+                limit: reset ? max(Self.localPageSize, minimumCount) : Self.localPageSize,
                 offset: offset
             )
             guard !Task.isCancelled, generation == photoLoadGeneration else { return }
 
             if reset {
                 photos = result.photos
+                if minimumCount > 0 {
+                    // Never leave photos selected that bulk actions can no longer see.
+                    let remaining = selection.filter { photoIndexByID[$0] != nil }
+                    if remaining.count != selection.count { selection = remaining }
+                }
             } else {
                 let fresh = result.photos.filter { photoIndexByID[$0.id] == nil }
                 if !fresh.isEmpty {
@@ -2319,6 +2396,10 @@ final class AppModel {
         let trimmedCanonical = canonical.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedCanonical.isEmpty, !sources.isEmpty else { return }
 
+        guard isLocalIndexComplete else {
+            report("Tags can be changed library-wide once indexing finishes.", kind: .info)
+            return
+        }
         let affected = await photosWithAnyTag(sources)
         let plan = TagTaxonomy.planMerge(sourceTags: sources, into: trimmedCanonical, photos: affected)
         guard !plan.isEmpty else {
@@ -2353,7 +2434,11 @@ final class AppModel {
                             into: trimmedCanonical,
                             photos: [authoritative]
                         ).first?.newTags else { return nil }
-                        try await client.setTags(photoID: item.photo.id, tags: nextTags)
+                        try await client.updateTags(
+                            photoID: item.photo.id,
+                            adding: [trimmedCanonical],
+                            removing: sources
+                        )
                         try? await index.updatePhotoTags(photoID: item.photo.id, tags: nextTags)
                         return nextTags
                     }
@@ -2403,6 +2488,10 @@ final class AppModel {
     func globalDeleteTags(_ tags: [String]) async {
         guard let client, canWrite, !tags.isEmpty else { return }
 
+        guard isLocalIndexComplete else {
+            report("Tags can be changed library-wide once indexing finishes.", kind: .info)
+            return
+        }
         let affected = await photosWithAnyTag(tags)
         let plan = TagTaxonomy.planDelete(tags: tags, photos: affected)
         guard !plan.isEmpty else {
@@ -2432,7 +2521,7 @@ final class AppModel {
                             tags: tags,
                             photos: [authoritative]
                         ).first?.newTags else { return nil }
-                        try await client.setTags(photoID: item.photo.id, tags: nextTags)
+                        try await client.updateTags(photoID: item.photo.id, adding: [], removing: tags)
                         try? await index.updatePhotoTags(photoID: item.photo.id, tags: nextTags)
                         return nextTags
                     }
@@ -2568,7 +2657,10 @@ final class AppModel {
 
     /// Persists an AI Vision result in memory immediately, buffers SQLite persistence in batches
     /// (flushing every 20 items or 2 seconds), and throttles `refreshIndexStats()` to ≤ 0.5 Hz.
+    ///
+    /// A failed re-analysis never replaces an earlier successful one.
     func recordVisionResult(_ result: VisionResult) {
+        if result.analysis == nil, visionResults[result.photo.id]?.analysis != nil { return }
         visionResults[result.photo.id] = result
         guard result.analysis != nil else { return }
 
@@ -2639,12 +2731,6 @@ final class AppModel {
             }
         }
         activeVisionWriteTask = writeTask
-    }
-
-    /// Syncs newly fetched bulk EXIF entries into SQLite FTS5 so camera/lens/ISO search works immediately.
-    func indexExifEntries(_ entriesByPhotoID: [String: [ExifEntry]]) async {
-        try? await libraryIndex.updateExif(entriesByPhotoID)
-        await refreshIndexStats()
     }
 
     // MARK: - In-Memory Batch Mutators & Cleanup Helpers
@@ -2935,42 +3021,6 @@ final class AppModel {
         }
     }
 
-    func saveMeta(photoID: String, title: String, description: String) async {
-        guard let client, canWrite else { return }
-        let coordinator = mutationCoordinator
-        let index = libraryIndex
-
-        await run("Saving…") {
-            try await coordinator.serialized(for: photoID) {
-                try await client.setMeta(photoID: photoID, title: title, description: description)
-                try? await index.updatePhotoMeta(photoID: photoID, title: title, description: description)
-            }
-            guard !Task.isCancelled else { return }
-            self.applyInMemoryBatch([photoID: (title, description)]) { photo, meta in
-                photo.title = meta.0
-                photo.description = meta.1
-            }
-            self.report("Saved.", kind: .success)
-        }
-    }
-
-    func saveTags(photoID: String, tags: [String]) async {
-        guard let client, canWrite else { return }
-        let coordinator = mutationCoordinator
-        let index = libraryIndex
-
-        await run("Saving tags…") {
-            try await coordinator.serialized(for: photoID) {
-                try await client.setTags(photoID: photoID, tags: tags)
-                try? await index.updatePhotoTags(photoID: photoID, tags: tags)
-            }
-            guard !Task.isCancelled else { return }
-            self.applyInMemoryBatch([photoID: tags]) { $0.tags = $1 }
-            await self.refreshLocalTagCounts()
-            self.report("Tags saved.", kind: .success)
-        }
-    }
-
     func saveMetadataAndTags(
         photoID: String,
         title: String?,
@@ -2981,7 +3031,8 @@ final class AppModel {
         guard title != nil || description != nil || tags != nil else { return }
         let coordinator = mutationCoordinator
         let index = libraryIndex
-        let fallbackPhoto = inMemoryPhoto(for: photoID) ?? Photo(id: photoID)
+        let knownPhoto = inMemoryPhoto(for: photoID)
+        let fallbackPhoto = knownPhoto ?? Photo(id: photoID)
 
         await run("Saving…") {
             let appliedMeta: (String, String)? = try await coordinator.serialized(for: photoID) {
@@ -2993,7 +3044,7 @@ final class AppModel {
                         finalTitle = title
                         finalDescription = description
                     } else {
-                        let authoritative = await self.resolveAuthoritativePhotoOffMain(
+                        let authoritative = try await self.resolvePhotoForMetaWrite(
                             for: photoID,
                             client: client,
                             fallback: fallbackPhoto
@@ -3006,7 +3057,18 @@ final class AppModel {
                     resolvedMeta = (finalTitle, finalDescription)
                 }
                 if let tags {
-                    try await client.setTags(photoID: photoID, tags: tags)
+                    if let known = try? await index.photo(id: photoID) ?? knownPhoto {
+                        // Send only what changed; see `updateTags` for why the full list is unsafe.
+                        let before = Set(known.tags.map { $0.lowercased() })
+                        let after = Set(tags.map { $0.lowercased() })
+                        try await client.updateTags(
+                            photoID: photoID,
+                            adding: tags.filter { !before.contains($0.lowercased()) },
+                            removing: known.tags.filter { !after.contains($0.lowercased()) }
+                        )
+                    } else {
+                        try await client.setTags(photoID: photoID, tags: tags)
+                    }
                     try? await index.updatePhotoTags(photoID: photoID, tags: tags)
                 }
                 return resolvedMeta
@@ -3319,7 +3381,7 @@ final class AppModel {
                             adding: adding,
                             removing: removing
                         ) else { return nil }
-                        try await client.setTags(photoID: item.photo.id, tags: nextTags)
+                        try await client.updateTags(photoID: item.photo.id, adding: adding, removing: removing)
                         try? await index.updatePhotoTags(photoID: item.photo.id, tags: nextTags)
                         return nextTags
                     }
@@ -3399,7 +3461,7 @@ final class AppModel {
             _ = await runConcurrent(plan, maxConcurrent: 3) { item -> (String, (String, String)?, Bool) in
                 do {
                     let applied: (String, String)? = try await coordinator.serialized(for: item.photo.id) {
-                        let authoritative = await self.resolveAuthoritativePhotoOffMain(
+                        let authoritative = try await self.resolvePhotoForMetaWrite(
                             for: item.photo.id,
                             client: client,
                             fallback: item.photo
@@ -3797,9 +3859,9 @@ final class AppModel {
             _ = await runConcurrent(updates, maxConcurrent: 3) { item -> (String, (String, String)?, Bool) in
                 do {
                     let applied: (String, String) = try await coordinator.serialized(for: item.photoID) {
-                        // Resolve authoritative description (SQLite -> memory -> live Flickr -> result.photo);
+                        // Read the description live from Flickr;
                         // NEVER default a missing description to "" on full-replace `setMeta`.
-                        let authoritative = await self.resolveAuthoritativePhotoOffMain(
+                        let authoritative = try await self.resolvePhotoForMetaWrite(
                             for: item.photoID,
                             client: client,
                             fallback: item.photo
@@ -3883,7 +3945,7 @@ final class AppModel {
             _ = await runConcurrent(updates, maxConcurrent: 3) { item -> (String, (String, String)?, Bool) in
                 do {
                     let applied: (String, String)? = try await coordinator.serialized(for: item.photo.id) {
-                        let authoritative = await self.resolveAuthoritativePhotoOffMain(
+                        let authoritative = try await self.resolvePhotoForMetaWrite(
                             for: item.photo.id,
                             client: client,
                             fallback: item.photo
@@ -3975,7 +4037,7 @@ final class AppModel {
                             adding: item.suggestedTags,
                             removing: []
                         ) else { return nil }
-                        try await client.setTags(photoID: item.photoID, tags: merged)
+                        try await client.addTags(photoID: item.photoID, tags: item.suggestedTags)
                         try? await index.updatePhotoTags(photoID: item.photoID, tags: merged)
                         return merged
                     }
@@ -4251,63 +4313,79 @@ final class AppModel {
     }
 
     /// Builds a `BackupExporter` plan for selected photos, a single album, or the entire library.
+    /// Throws rather than returning a partial plan, so a backup never looks complete when it is not.
     func buildBackupPlan(
         album: Album? = nil,
         fullLibrary: Bool = false,
         organizeIntoAlbumFolders: Bool = true
-    ) async -> [BackupPlanItem] {
-        if fullLibrary {
-            var allPhotos = await photosInScope(.photostream)
-            if !isLocalIndexReady, let client {
-                var fetched: [Photo] = []
-                var currentPage = 1
-                var totalPages = 1
-                repeat {
-                    guard let pageResult = try? await client.myPhotos(page: currentPage) else { break }
-                    fetched.append(contentsOf: pageResult.photos)
-                    totalPages = pageResult.pages
-                    currentPage += 1
-                } while currentPage <= totalPages && !Task.isCancelled
-                if !fetched.isEmpty { allPhotos = fetched }
-            }
-            let memberships = (try? await libraryIndex.allAlbumMemberships()) ?? [:]
-            return BackupExporter.buildPlan(
-                photos: allPhotos,
-                albums: albums,
-                albumMemberships: memberships,
-                organizeIntoAlbumFolders: organizeIntoAlbumFolders
-            )
+    ) async throws -> [BackupPlanItem] {
+        guard fullLibrary || album != nil else {
+            return BackupExporter.buildPlan(photos: selectedPhotos, organizeIntoAlbumFolders: false)
         }
-        if let album {
-            var albumPhotos: [Photo]
-            if isLocalIndexReady {
-                albumPhotos = await photosInScope(.album(album.id))
-            } else if let client {
-                var fetched: [Photo] = []
-                var currentPage = 1
-                var totalPages = 1
-                repeat {
-                    guard let pageResult = try? await client.photos(inAlbum: album.id, page: currentPage) else { break }
-                    fetched.append(contentsOf: pageResult.photos)
-                    totalPages = pageResult.pages
-                    currentPage += 1
-                } while currentPage <= totalPages && !Task.isCancelled
-                albumPhotos = fetched
-            } else {
-                albumPhotos = photos
+
+        if isLocalIndexComplete {
+            let photos = try await libraryIndex.search(
+                scope: fullLibrary ? .all : .album(album?.id ?? ""),
+                filter: PhotoFilter(),
+                limit: .max,
+                includeTotal: false
+            ).photos
+            if fullLibrary {
+                return BackupExporter.buildPlan(
+                    photos: photos,
+                    albums: albums,
+                    albumMemberships: try await libraryIndex.allAlbumMemberships(),
+                    organizeIntoAlbumFolders: organizeIntoAlbumFolders
+                )
             }
-            let memberships = [album.id: albumPhotos.map(\.id)]
-            return BackupExporter.buildPlan(
-                photos: albumPhotos,
-                albums: [album],
-                albumMemberships: memberships,
-                organizeIntoAlbumFolders: organizeIntoAlbumFolders
-            )
+            return Self.albumBackupPlan(album, photos: photos, organize: organizeIntoAlbumFolders)
+        }
+
+        // The index is still being built, so ask Flickr directly.
+        guard let client else { throw FlickrError.notAuthenticated }
+        if let album, !fullLibrary {
+            let photos = try await Self.allPages { try await client.photos(inAlbum: album.id, page: $0, perPage: 500) }
+            return Self.albumBackupPlan(album, photos: photos, organize: organizeIntoAlbumFolders)
+        }
+        let photos = try await Self.allPages { try await client.myPhotos(page: $0, perPage: 500) }
+        guard organizeIntoAlbumFolders else {
+            return BackupExporter.buildPlan(photos: photos, organizeIntoAlbumFolders: false)
+        }
+        let liveAlbums = try await client.albums()
+        var memberships: [String: [String]] = [:]
+        for album in liveAlbums {
+            memberships[album.id] = try await client.albumPhotoIDs(inAlbum: album.id)
         }
         return BackupExporter.buildPlan(
-            photos: selectedPhotos,
-            organizeIntoAlbumFolders: false
+            photos: photos,
+            albums: liveAlbums,
+            albumMemberships: memberships,
+            organizeIntoAlbumFolders: true
         )
+    }
+
+    private static func albumBackupPlan(_ album: Album?, photos: [Photo], organize: Bool) -> [BackupPlanItem] {
+        BackupExporter.buildPlan(
+            photos: photos,
+            albums: album.map { [$0] } ?? [],
+            albumMemberships: album.map { [$0.id: photos.map(\.id)] } ?? [:],
+            organizeIntoAlbumFolders: organize
+        )
+    }
+
+    private static func allPages(_ fetch: (Int) async throws -> PhotoPage) async throws -> [Photo] {
+        var photos: [Photo] = []
+        var page = 1
+        while true {
+            try Task.checkCancellation()
+            let result = try await fetch(page)
+            photos.append(contentsOf: result.photos)
+            guard page < result.pages else { return photos }
+            guard !result.photos.isEmpty else {
+                throw FlickrError.malformedResponse("Flickr returned an incomplete photo list")
+            }
+            page += 1
+        }
     }
 
     func removeSelectedFromCurrentAlbum() async {
@@ -4318,9 +4396,11 @@ final class AppModel {
             try await client.removePhotos(ids, fromAlbum: album.id)
             try? await self.libraryIndex.removePhotos(ids, fromAlbum: album.id)
             guard !Task.isCancelled else { return }
-            self.photos.removeAll { idSet.contains($0.id) }
-            self.totalPhotos = max(0, self.totalPhotos - ids.count)
-            self.selection = []
+            if self.source == .album(album.id) {
+                self.photos.removeAll { idSet.contains($0.id) }
+                self.totalPhotos = max(0, self.totalPhotos - ids.count)
+                self.selection = []
+            }
             await self.loadAlbums()
             self.report("Removed \(ids.count) from \(album.title).", kind: .success)
         }

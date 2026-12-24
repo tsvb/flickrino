@@ -80,20 +80,226 @@ struct InspectorView: View {
     }
 }
 
-// MARK: - Bulk Editor
+// MARK: - Bulk Editor Summary & Isolated Sections
+
+private struct SelectionSummary: Equatable, Sendable {
+    var count: Int = 0
+    var totalViews: Int = 0
+    var taggedCount: Int = 0
+    var geotaggedCount: Int = 0
+    var visibilitySummary: String = "—"
+    var visibilityCounts: [PhotoVisibility: Int] = [:]
+    var licenseCounts: [String: Int] = [:]
+    var firstVisibility: PhotoVisibility? = nil
+    var firstLicense: FlickrLicense? = nil
+    var commonTags: [TagCount] = []
+    var emptyTrimmedDescriptionCount: Int = 0
+    var exactEmptyDescriptionCount: Int = 0
+    var datedCount: Int = 0
+    var firstDatedPhotoID: String? = nil
+    var firstDatedTitle: String? = nil
+    var firstDatedDateTaken: Date? = nil
+    var lastDatedDateTaken: Date? = nil
+
+    static func compute(from photos: [Photo]) -> SelectionSummary {
+        var summary = SelectionSummary()
+        summary.count = photos.count
+        guard !photos.isEmpty else { return summary }
+
+        var visCounts: [PhotoVisibility: Int] = [:]
+        var licCounts: [String: Int] = [:]
+        var tagCounts: [String: Int] = [:]
+
+        for photo in photos {
+            summary.totalViews += photo.views
+            if !photo.tags.isEmpty {
+                summary.taggedCount += 1
+                var seenPhotoTags = Set<String>()
+                seenPhotoTags.reserveCapacity(photo.tags.count)
+                for tag in photo.tags where seenPhotoTags.insert(tag).inserted {
+                    tagCounts[tag, default: 0] += 1
+                }
+            }
+            if photo.hasLocation {
+                summary.geotaggedCount += 1
+            }
+            visCounts[photo.visibility, default: 0] += 1
+            licCounts[photo.license, default: 0] += 1
+
+            if photo.description.isEmpty {
+                summary.exactEmptyDescriptionCount += 1
+                summary.emptyTrimmedDescriptionCount += 1
+            } else if photo.description.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                summary.emptyTrimmedDescriptionCount += 1
+            }
+
+            if let taken = photo.dateTaken {
+                summary.datedCount += 1
+                if summary.firstDatedDateTaken == nil {
+                    summary.firstDatedPhotoID = photo.id
+                    summary.firstDatedTitle = photo.title
+                    summary.firstDatedDateTaken = taken
+                }
+                summary.lastDatedDateTaken = taken
+            }
+        }
+
+        summary.visibilityCounts = visCounts
+        summary.licenseCounts = licCounts
+        if let first = photos.first {
+            summary.firstVisibility = first.visibility
+            summary.firstLicense = FlickrLicense(rawValue: first.license)
+        }
+        if visCounts.count == 1, let only = visCounts.keys.first {
+            summary.visibilitySummary = "All \(only.label)"
+        } else if visCounts.isEmpty {
+            summary.visibilitySummary = "—"
+        } else {
+            summary.visibilitySummary = "Mixed (\(visCounts.count) levels)"
+        }
+
+        var items: [TagCount] = []
+        items.reserveCapacity(tagCounts.count)
+        for (tag, tally) in tagCounts {
+            items.append(TagCount(tag: tag, count: tally))
+        }
+        items.sort { lhs, rhs in
+            lhs.count == rhs.count ? lhs.tag < rhs.tag : lhs.count > rhs.count
+        }
+        summary.commonTags = Array(items.prefix(20))
+        return summary
+    }
+}
 
 private struct MultiSelectionView: View {
     @Environment(AppModel.self) private var model
     let count: Int
 
+    @State private var summary = SelectionSummary()
+
+    var body: some View {
+        let selectedSnapshot = model.selectedPhotos
+
+        Form {
+            Section("\(count) photos selected") {
+                LabeledContent("Total views", value: summary.totalViews.formatted())
+                LabeledContent("Tagged", value: "\(summary.taggedCount) of \(count)")
+                LabeledContent("Visibility", value: summary.visibilitySummary)
+                LabeledContent("Geotagged", value: "\(summary.geotaggedCount)")
+            }
+
+            if !model.canWrite {
+                Section {
+                    Text("Reconnect with write access in Settings to bulk-edit metadata.")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                }
+            } else {
+                BatchTagsSection(summary: summary)
+                BatchVisibilityLicenseSection(summary: summary, count: count)
+                BatchDescriptionSection(summary: summary)
+                BatchDateShiftSection(summary: summary, count: count)
+                BatchLocationSection(summary: summary, count: count)
+            }
+        }
+        .formStyle(.grouped)
+        .task(id: selectedSnapshot) {
+            let photos = selectedSnapshot
+            if photos.count <= 300 {
+                summary = SelectionSummary.compute(from: photos)
+                return
+            }
+            let computed = await Task.detached(priority: .userInitiated) {
+                SelectionSummary.compute(from: photos)
+            }.value
+            guard !Task.isCancelled else { return }
+            summary = computed
+        }
+    }
+}
+
+private struct BatchTagsSection: View {
+    @Environment(AppModel.self) private var model
+    let summary: SelectionSummary
+
     @State private var addTagText = ""
     @State private var removeTagText = ""
-    @State private var targetVisibility: PhotoVisibility = .privateOnly
-    @State private var targetLicense: FlickrLicense = .allRightsReserved
-    @State private var targetContentType: FlickrContentType = .photo
-    @State private var targetSafetyLevel: FlickrSafetyLevel = .safe
-    @State private var safetyHiddenChoice: SafetyHiddenChoice = .unchanged
-    @State private var descriptionMode: BulkMetadata.DescriptionMode = .fillEmpty
+
+    var body: some View {
+        let parsedAdd = FlickrTags.parse(addTagText)
+        let parsedRemove = FlickrTags.parse(removeTagText)
+        let removeSet = Set(parsedRemove.map { $0.lowercased() })
+
+        Section("Batch Tags") {
+            TextField("Add tags (comma separated)", text: $addTagText)
+            TextField("Remove tags (comma separated)", text: $removeTagText)
+
+            if !summary.commonTags.isEmpty {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Present in selection (click to remove)")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    FlowLayout(spacing: 4) {
+                        ForEach(summary.commonTags, id: \.tag) { item in
+                            let queued = removeSet.contains(item.tag.lowercased())
+                            Button {
+                                toggleRemoveTag(item.tag, current: parsedRemove)
+                            } label: {
+                                HStack(spacing: 3) {
+                                    Text(item.tag)
+                                    Text("\(item.count)").foregroundStyle(.secondary)
+                                    if queued {
+                                        Image(systemName: "minus.circle.fill")
+                                            .foregroundStyle(.orange)
+                                    }
+                                }
+                                .font(.caption)
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 3)
+                                .background(
+                                    (queued ? Color.orange : Color.secondary).opacity(0.16),
+                                    in: Capsule()
+                                )
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+            }
+
+            HStack {
+                Spacer()
+                Button("Apply Tag Changes") {
+                    let add = parsedAdd
+                    let remove = parsedRemove
+                    let targets = model.selectedPhotos
+                    Task {
+                        await model.bulkEditTags(adding: add, removing: remove, for: targets)
+                        addTagText = ""
+                        removeTagText = ""
+                    }
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(parsedAdd.isEmpty && parsedRemove.isEmpty)
+            }
+        }
+    }
+
+    private func toggleRemoveTag(_ tag: String, current parsed: [String]) {
+        var updated = parsed
+        if let idx = updated.firstIndex(where: { $0.caseInsensitiveCompare(tag) == .orderedSame }) {
+            updated.remove(at: idx)
+        } else {
+            updated.append(tag)
+        }
+        removeTagText = updated.joined(separator: ", ")
+    }
+}
+
+private struct BatchVisibilityLicenseSection: View {
+    @Environment(AppModel.self) private var model
+    let summary: SelectionSummary
+    let count: Int
 
     enum SafetyHiddenChoice: String, CaseIterable, Identifiable {
         case unchanged = "Keep current"
@@ -108,10 +314,211 @@ private struct MultiSelectionView: View {
             }
         }
     }
+
+    @State private var targetVisibility: PhotoVisibility = .privateOnly
+    @State private var targetLicense: FlickrLicense = .allRightsReserved
+    @State private var targetContentType: FlickrContentType = .photo
+    @State private var targetSafetyLevel: FlickrSafetyLevel = .safe
+    @State private var safetyHiddenChoice: SafetyHiddenChoice = .unchanged
+    @State private var hasInitializedDefaults = false
+
+    private var visibilityChangeCount: Int {
+        max(0, summary.count - (summary.visibilityCounts[targetVisibility] ?? 0))
+    }
+
+    private var licenseChangeCount: Int {
+        max(0, summary.count - (summary.licenseCounts[targetLicense.rawValue] ?? 0))
+    }
+
+    var body: some View {
+        Section("Batch Visibility") {
+            Picker("Set visibility to", selection: $targetVisibility) {
+                ForEach(PhotoVisibility.allCases, id: \.self) { level in
+                    Text(level.label).tag(level)
+                }
+            }
+
+            HStack {
+                if visibilityChangeCount == 0 {
+                    Text("Already \(targetVisibility.label.lowercased())")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                } else {
+                    Text("Will update \(visibilityChangeCount) of \(count)")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                Button("Apply Visibility") {
+                    let vis = targetVisibility
+                    let targets = model.selectedPhotos
+                    Task { await model.bulkSetVisibility(vis, for: targets) }
+                }
+                .disabled(visibilityChangeCount == 0)
+            }
+        }
+        .onChange(of: summary.firstVisibility, initial: true) { _, firstVis in
+            guard !hasInitializedDefaults, let firstVis else { return }
+            targetVisibility = firstVis
+            if let lic = summary.firstLicense {
+                targetLicense = lic
+            }
+            hasInitializedDefaults = true
+        }
+
+        Section("Batch License, Type & Safety") {
+            Picker("License", selection: $targetLicense) {
+                ForEach(FlickrLicense.allCases) { lic in
+                    Text(lic.shortLabel).tag(lic)
+                }
+            }
+            HStack {
+                Text(licenseChangeCount == 0
+                    ? "Already \(targetLicense.shortLabel)"
+                    : "Will update \(licenseChangeCount) of \(count)")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Button("Apply License") {
+                    let lic = targetLicense
+                    let targets = model.selectedPhotos
+                    Task { await model.bulkSetLicense(lic, for: targets) }
+                }
+                .disabled(licenseChangeCount == 0)
+            }
+
+            Divider()
+
+            Picker("Content type", selection: $targetContentType) {
+                ForEach(FlickrContentType.allCases) { type in
+                    Text(type.label).tag(type)
+                }
+            }
+            HStack {
+                Text("Applies to all \(count) selected")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Button("Apply Type") {
+                    let type = targetContentType
+                    let targets = model.selectedPhotos
+                    Task { await model.bulkSetContentType(type, for: targets) }
+                }
+            }
+
+            Divider()
+
+            Picker("Safety level", selection: $targetSafetyLevel) {
+                ForEach(FlickrSafetyLevel.allCases) { level in
+                    Text(level.label).tag(level)
+                }
+            }
+            Picker("Public search", selection: $safetyHiddenChoice) {
+                ForEach(SafetyHiddenChoice.allCases) { choice in
+                    Text(choice.rawValue).tag(choice)
+                }
+            }
+            HStack {
+                Text("Applies to all \(count) selected")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Button("Apply Safety") {
+                    let safety = targetSafetyLevel
+                    let hidden = safetyHiddenChoice.boolValue
+                    let targets = model.selectedPhotos
+                    Task { await model.bulkSetSafetyLevel(safety, hidden: hidden, for: targets) }
+                }
+            }
+        }
+    }
+}
+
+private struct BatchDescriptionSection: View {
+    @Environment(AppModel.self) private var model
+    let summary: SelectionSummary
+
+    @State private var descriptionMode: BulkMetadata.DescriptionMode = .fillEmpty
     @State private var descriptionText = ""
     @State private var confirmClearDescriptions = false
 
-    // Batch Date-Shift state
+    private var descriptionChangeCount: Int {
+        switch descriptionMode {
+        case .fillEmpty:
+            return descriptionText.isEmpty ? 0 : summary.emptyTrimmedDescriptionCount
+        case .append:
+            return descriptionText.isEmpty ? 0 : summary.count
+        case .replace:
+            if descriptionText.isEmpty {
+                return max(0, summary.count - summary.exactEmptyDescriptionCount)
+            }
+            let target = descriptionText
+            return model.selectedPhotos.reduce(0) { $0 + ($1.description == target ? 0 : 1) }
+        }
+    }
+
+    var body: some View {
+        let changeCount = descriptionChangeCount
+
+        Section("Batch Description") {
+            Picker("Mode", selection: $descriptionMode) {
+                ForEach(BulkMetadata.DescriptionMode.allCases) { mode in
+                    Text(mode.rawValue).tag(mode)
+                }
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+
+            TextField(
+                descriptionMode == .replace ? "New description (blank clears all)" : "Description text",
+                text: $descriptionText,
+                axis: .vertical
+            )
+            .lineLimit(2...5)
+
+            HStack {
+                Text("\(changeCount) photo\(changeCount == 1 ? "" : "s") affected")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Button("Apply Description") {
+                    if descriptionMode == .replace && descriptionText.isEmpty {
+                        confirmClearDescriptions = true
+                    } else {
+                        applyDescription()
+                    }
+                }
+                .disabled(changeCount == 0)
+            }
+        }
+        .confirmationDialog(
+            "Clear descriptions on \(changeCount) photo\(changeCount == 1 ? "" : "s")?",
+            isPresented: $confirmClearDescriptions,
+            titleVisibility: .visible
+        ) {
+            Button("Clear Descriptions", role: .destructive) { applyDescription() }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("This replaces existing descriptions with blank text on Flickr.")
+        }
+    }
+
+    private func applyDescription() {
+        let mode = descriptionMode
+        let text = descriptionText
+        let targets = model.selectedPhotos
+        Task {
+            await model.bulkEditDescription(mode: mode, text: text, for: targets)
+            descriptionText = ""
+        }
+    }
+}
+
+private struct BatchDateShiftSection: View {
+    @Environment(AppModel.self) private var model
+    let summary: SelectionSummary
+    let count: Int
+
     enum DateShiftMode: String, CaseIterable, Identifiable {
         case offset = "Shift by Offset"
         case reference = "Match Reference"
@@ -125,75 +532,11 @@ private struct MultiSelectionView: View {
     @State private var shiftMinutes = 0
     @State private var shiftSeconds = 0
     @State private var referenceDate = Date()
-    @State private var referencePhotoID: String?
     @State private var confirmDateShift = false
 
-    // Batch Location & GPX state
-    @State private var placeQuery = ""
-    @State private var placeResults: [PlaceSearchResult] = []
-    @State private var isSearchingPlaces = false
-    @State private var placeSearchTask: Task<Void, Never>?
-    @State private var showLocationPicker = false
-    @State private var showGPXSheet = false
-    @State private var confirmRemoveLocations = false
-
-    private var selected: [Photo] { model.selectedPhotos }
-
-    private var parsedAddTags: [String] { FlickrTags.parse(addTagText) }
-    private var parsedRemoveTags: [String] { FlickrTags.parse(removeTagText) }
-
-    /// Tags shared across multiple selected photos, sorted by frequency so removing a
-    /// common or mistyped tag takes one click.
-    private var commonTags: [TagCount] {
-        var counts: [String: Int] = [:]
-        for photo in selected {
-            for tag in Set(photo.tags) {
-                counts[tag, default: 0] += 1
-            }
-        }
-        var items: [TagCount] = []
-        items.reserveCapacity(counts.count)
-        for (tag, tally) in counts {
-            items.append(TagCount(tag: tag, count: tally))
-        }
-        items.sort { lhs, rhs in
-            lhs.count == rhs.count ? lhs.tag < rhs.tag : lhs.count > rhs.count
-        }
-        return Array(items.prefix(20))
-    }
-
-    private var currentVisibilitySummary: String {
-        let levels = Set(selected.map(\.visibility))
-        if levels.count == 1, let only = levels.first {
-            return "All \(only.label)"
-        }
-        return "Mixed (\(levels.count) levels)"
-    }
-
-    private var visibilityChangeCount: Int {
-        selected.filter { $0.visibility != targetVisibility }.count
-    }
-
-    private var licenseChangeCount: Int {
-        selected.filter { $0.license != targetLicense.rawValue }.count
-    }
-
-    private var descriptionChangeCount: Int {
-        selected.compactMap {
-            BulkMetadata.updatedDescription(
-                existing: $0.description,
-                mode: descriptionMode,
-                text: descriptionText
-            )
-        }.count
-    }
-
-    private var datedSelected: [Photo] {
-        selected.filter { $0.dateTaken != nil }
-    }
-
-    private var referencePhoto: Photo? {
-        datedSelected.first
+    private struct ReferenceSource: Equatable {
+        let photoID: String?
+        let date: Date?
     }
 
     private var activeDateShift: BulkMetadata.DateShift {
@@ -207,476 +550,160 @@ private struct MultiSelectionView: View {
                 seconds: shiftSeconds
             )
         case .reference:
-            guard let old = referencePhoto?.dateTaken else {
+            guard let old = summary.firstDatedDateTaken else {
                 return BulkMetadata.DateShift()
             }
             return BulkMetadata.DateShift.between(from: old, to: referenceDate)
         }
     }
 
-    private var dateShiftPlan: [BulkMetadata.DateShiftEntry] {
-        BulkMetadata.dateShiftPlan(for: selected, shift: activeDateShift)
-    }
-
-    private func formatWallClock(_ date: Date) -> String {
+    private static let wallClockFormatStyle: Date.FormatStyle = {
         var style = Date.FormatStyle(date: .abbreviated, time: .shortened)
         style.timeZone = .gmt
-        return date.formatted(style)
+        return style
+    }()
+
+    private func formatWallClock(_ date: Date) -> String {
+        date.formatted(Self.wallClockFormatStyle)
     }
 
     var body: some View {
-        let views = selected.reduce(0) { $0 + $1.views }
-        let tagged = selected.filter { !$0.tags.isEmpty }.count
+        let shift = activeDateShift
+        let affectedCount = shift.isZero ? 0 : summary.datedCount
 
-        Form {
-            Section("\(count) photos selected") {
-                LabeledContent("Total views", value: views.formatted())
-                LabeledContent("Tagged", value: "\(tagged) of \(count)")
-                LabeledContent("Visibility", value: currentVisibilitySummary)
-                LabeledContent("Geotagged", value: "\(selected.filter(\.hasLocation).count)")
-            }
-
-            if !model.canWrite {
-                Section {
-                    Text("Reconnect with write access in Settings to bulk-edit metadata.")
-                        .font(.callout)
-                        .foregroundStyle(.secondary)
-                }
+        Section("Batch Shift Capture Date") {
+            if summary.datedCount == 0 {
+                Text("None of the selected photos have a capture date.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
             } else {
-                Section("Batch Tags") {
-                    TextField("Add tags (comma separated)", text: $addTagText)
-                    TextField("Remove tags (comma separated)", text: $removeTagText)
-
-                    if !commonTags.isEmpty {
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text("Present in selection (click to remove)")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                            FlowLayout(spacing: 4) {
-                                ForEach(commonTags, id: \.tag) { item in
-                                    let queued = parsedRemoveTags.contains { $0.caseInsensitiveCompare(item.tag) == .orderedSame }
-                                    Button {
-                                        toggleRemoveTag(item.tag)
-                                    } label: {
-                                        HStack(spacing: 3) {
-                                            Text(item.tag)
-                                            Text("\(item.count)").foregroundStyle(.secondary)
-                                            if queued {
-                                                Image(systemName: "minus.circle.fill")
-                                                    .foregroundStyle(.orange)
-                                            }
-                                        }
-                                        .font(.caption)
-                                        .padding(.horizontal, 7)
-                                        .padding(.vertical, 3)
-                                        .background(
-                                            (queued ? Color.orange : Color.secondary).opacity(0.16),
-                                            in: Capsule()
-                                        )
-                                    }
-                                    .buttonStyle(.plain)
-                                }
-                            }
-                        }
-                    }
-
-                    HStack {
-                        Spacer()
-                        Button("Apply Tag Changes") {
-                            let add = parsedAddTags
-                            let remove = parsedRemoveTags
-                            let targets = selected
-                            Task {
-                                await model.bulkEditTags(adding: add, removing: remove, for: targets)
-                                addTagText = ""
-                                removeTagText = ""
-                            }
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .disabled(parsedAddTags.isEmpty && parsedRemoveTags.isEmpty)
+                Picker("Shift mode", selection: $dateShiftMode) {
+                    ForEach(DateShiftMode.allCases) { mode in
+                        Text(mode.rawValue).tag(mode)
                     }
                 }
+                .pickerStyle(.segmented)
+                .labelsHidden()
 
-                Section("Batch Visibility") {
-                    Picker("Set visibility to", selection: $targetVisibility) {
-                        ForEach(PhotoVisibility.allCases, id: \.self) { level in
-                            Text(level.label).tag(level)
-                        }
-                    }
-
-                    HStack {
-                        if visibilityChangeCount == 0 {
-                            Text("Already \(targetVisibility.label.lowercased())")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        } else {
-                            Text("Will update \(visibilityChangeCount) of \(count)")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-                        Spacer()
-                        Button("Apply Visibility") {
-                            let vis = targetVisibility
-                            let targets = selected
-                            Task { await model.bulkSetVisibility(vis, for: targets) }
-                        }
-                        .disabled(visibilityChangeCount == 0)
-                    }
-                }
-
-                Section("Batch License, Type & Safety") {
-                    Picker("License", selection: $targetLicense) {
-                        ForEach(FlickrLicense.allCases) { lic in
-                            Text(lic.shortLabel).tag(lic)
-                        }
-                    }
-                    HStack {
-                        Text(licenseChangeCount == 0
-                            ? "Already \(targetLicense.shortLabel)"
-                            : "Will update \(licenseChangeCount) of \(count)")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                        Spacer()
-                        Button("Apply License") {
-                            let lic = targetLicense
-                            let targets = selected
-                            Task { await model.bulkSetLicense(lic, for: targets) }
-                        }
-                        .disabled(licenseChangeCount == 0)
-                    }
-
-                    Divider()
-
-                    Picker("Content type", selection: $targetContentType) {
-                        ForEach(FlickrContentType.allCases) { type in
-                            Text(type.label).tag(type)
-                        }
-                    }
-                    HStack {
-                        Text("Applies to all \(count) selected")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                        Spacer()
-                        Button("Apply Type") {
-                            let type = targetContentType
-                            let targets = selected
-                            Task { await model.bulkSetContentType(type, for: targets) }
-                        }
-                    }
-
-                    Divider()
-
-                    Picker("Safety level", selection: $targetSafetyLevel) {
-                        ForEach(FlickrSafetyLevel.allCases) { level in
-                            Text(level.label).tag(level)
-                        }
-                    }
-                    Picker("Public search", selection: $safetyHiddenChoice) {
-                        ForEach(SafetyHiddenChoice.allCases) { choice in
-                            Text(choice.rawValue).tag(choice)
-                        }
-                    }
-                    HStack {
-                        Text("Applies to all \(count) selected")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                        Spacer()
-                        Button("Apply Safety") {
-                            let safety = targetSafetyLevel
-                            let hidden = safetyHiddenChoice.boolValue
-                            let targets = selected
-                            Task { await model.bulkSetSafetyLevel(safety, hidden: hidden, for: targets) }
-                        }
-                    }
-                }
-
-                Section("Batch Description") {
-                    Picker("Mode", selection: $descriptionMode) {
-                        ForEach(BulkMetadata.DescriptionMode.allCases) { mode in
-                            Text(mode.rawValue).tag(mode)
+                if dateShiftMode == .offset {
+                    Picker("Direction", selection: $shiftDirection) {
+                        ForEach(BulkMetadata.DateShift.Direction.allCases) { dir in
+                            Text(dir.label).tag(dir)
                         }
                     }
                     .pickerStyle(.segmented)
                     .labelsHidden()
 
-                    TextField(
-                        descriptionMode == .replace ? "New description (blank clears all)" : "Description text",
-                        text: $descriptionText,
-                        axis: .vertical
-                    )
-                    .lineLimit(2...5)
-
-                    HStack {
-                        Text("\(descriptionChangeCount) photo\(descriptionChangeCount == 1 ? "" : "s") affected")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                        Spacer()
-                        Button("Apply Description") {
-                            if descriptionMode == .replace && descriptionText.isEmpty {
-                                confirmClearDescriptions = true
-                            } else {
-                                applyDescription()
-                            }
+                    Grid(horizontalSpacing: 8, verticalSpacing: 6) {
+                        GridRow {
+                            shiftStepper("Days", value: $shiftDays, range: 0...3650)
+                            shiftStepper("Hours", value: $shiftHours, range: 0...23)
                         }
-                        .disabled(descriptionChangeCount == 0)
+                        GridRow {
+                            shiftStepper("Min", value: $shiftMinutes, range: 0...59)
+                            shiftStepper("Sec", value: $shiftSeconds, range: 0...59)
+                        }
                     }
-                }
 
-                Section("Batch Shift Capture Date") {
-                    if datedSelected.isEmpty {
-                        Text("None of the selected photos have a capture date.")
+                    FlowLayout(spacing: 4) {
+                        ForEach([-12, -3, -1, 1, 3, 12], id: \.self) { deltaHours in
+                            Button(deltaHours > 0 ? "+\(deltaHours)h" : "\(deltaHours)h") {
+                                shiftDirection = deltaHours >= 0 ? .forward : .backward
+                                shiftDays = 0
+                                shiftHours = abs(deltaHours)
+                                shiftMinutes = 0
+                                shiftSeconds = 0
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.mini)
+                        }
+                    }
+                } else if let refOld = summary.firstDatedDateTaken {
+                    let refTitle = summary.firstDatedTitle ?? ""
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("Reference: \(refTitle.isEmpty ? "Untitled" : refTitle)")
                             .font(.caption)
                             .foregroundStyle(.secondary)
-                    } else {
-                        Picker("Shift mode", selection: $dateShiftMode) {
-                            ForEach(DateShiftMode.allCases) { mode in
-                                Text(mode.rawValue).tag(mode)
-                            }
-                        }
-                        .pickerStyle(.segmented)
+                            .lineLimit(1)
+                        Text("Current: \(formatWallClock(refOld))")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                        DatePicker(
+                            "True capture time",
+                            selection: $referenceDate,
+                            displayedComponents: [.date, .hourAndMinute]
+                        )
+                        .environment(\.timeZone, .gmt)
                         .labelsHidden()
+                    }
+                }
 
-                        if dateShiftMode == .offset {
-                            Picker("Direction", selection: $shiftDirection) {
-                                ForEach(BulkMetadata.DateShift.Direction.allCases) { dir in
-                                    Text(dir.label).tag(dir)
-                                }
-                            }
-                            .pickerStyle(.segmented)
-                            .labelsHidden()
-
-                            Grid(horizontalSpacing: 8, verticalSpacing: 6) {
-                                GridRow {
-                                    shiftStepper("Days", value: $shiftDays, range: 0...3650)
-                                    shiftStepper("Hours", value: $shiftHours, range: 0...23)
-                                }
-                                GridRow {
-                                    shiftStepper("Min", value: $shiftMinutes, range: 0...59)
-                                    shiftStepper("Sec", value: $shiftSeconds, range: 0...59)
-                                }
-                            }
-
-                            FlowLayout(spacing: 4) {
-                                ForEach([-12, -3, -1, 1, 3, 12], id: \.self) { deltaHours in
-                                    Button(deltaHours > 0 ? "+\(deltaHours)h" : "\(deltaHours)h") {
-                                        shiftDirection = deltaHours >= 0 ? .forward : .backward
-                                        shiftDays = 0
-                                        shiftHours = abs(deltaHours)
-                                        shiftMinutes = 0
-                                        shiftSeconds = 0
-                                    }
-                                    .buttonStyle(.bordered)
-                                    .controlSize(.mini)
-                                }
-                            }
-                        } else if let ref = referencePhoto, let refOld = ref.dateTaken {
-                            VStack(alignment: .leading, spacing: 4) {
-                                Text("Reference: \(ref.title.isEmpty ? "Untitled" : ref.title)")
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                                    .lineLimit(1)
-                                Text("Current: \(formatWallClock(refOld))")
-                                    .font(.caption2)
-                                    .foregroundStyle(.secondary)
-                                DatePicker(
-                                    "True capture time",
-                                    selection: $referenceDate,
-                                    displayedComponents: [.date, .hourAndMinute]
-                                )
-                                .environment(\.timeZone, .gmt)
-                                .labelsHidden()
-                            }
-                        }
-
-                        if let firstEntry = dateShiftPlan.first {
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text("Preview (\(activeDateShift.summary))")
-                                    .font(.caption.weight(.medium))
-                                Text("\(formatWallClock(firstEntry.oldDate)) → \(formatWallClock(firstEntry.newDate))")
-                                    .font(.caption2.monospacedDigit())
-                                    .foregroundStyle(.secondary)
-                                if dateShiftPlan.count > 1, let lastEntry = dateShiftPlan.last {
-                                    Text("\(formatWallClock(lastEntry.oldDate)) → \(formatWallClock(lastEntry.newDate))")
-                                        .font(.caption2.monospacedDigit())
-                                        .foregroundStyle(.tertiary)
-                                }
-                            }
-                            .padding(7)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .background(Color.accentColor.opacity(0.08), in: RoundedRectangle(cornerRadius: 6))
-                        }
-
-                        HStack {
-                            let skipped = count - datedSelected.count
-                            Text(
-                                skipped > 0
-                                    ? "\(datedSelected.count) dated (\(skipped) skipped)"
-                                    : "\(datedSelected.count) photo\(datedSelected.count == 1 ? "" : "s")"
-                            )
-                            .font(.caption)
+                if !shift.isZero, let firstOld = summary.firstDatedDateTaken {
+                    let firstNew = shift.applying(to: firstOld)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Preview (\(shift.summary))")
+                            .font(.caption.weight(.medium))
+                        Text("\(formatWallClock(firstOld)) → \(formatWallClock(firstNew))")
+                            .font(.caption2.monospacedDigit())
                             .foregroundStyle(.secondary)
-                            Spacer()
-                            if !activeDateShift.isZero {
-                                Button("Reset") { resetDateShift() }
-                                    .controlSize(.small)
-                            }
-                            Button("Shift Dates…") {
-                                confirmDateShift = true
-                            }
-                            .buttonStyle(.borderedProminent)
-                            .disabled(dateShiftPlan.isEmpty)
+                        if summary.datedCount > 1, let lastOld = summary.lastDatedDateTaken {
+                            let lastNew = shift.applying(to: lastOld)
+                            Text("\(formatWallClock(lastOld)) → \(formatWallClock(lastNew))")
+                                .font(.caption2.monospacedDigit())
+                                .foregroundStyle(.tertiary)
                         }
                     }
+                    .padding(7)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(Color.accentColor.opacity(0.08), in: RoundedRectangle(cornerRadius: 6))
                 }
 
-                Section("Batch Location & GPX") {
-                    HStack(spacing: 6) {
-                        TextField("Search place to assign…", text: $placeQuery)
-                            .onSubmit { runQuickPlaceSearch() }
-                        if isSearchingPlaces {
-                            ProgressView().controlSize(.mini)
-                        } else {
-                            Button {
-                                runQuickPlaceSearch()
-                            } label: {
-                                Image(systemName: "magnifyingglass")
-                            }
-                            .disabled(placeQuery.trimmingCharacters(in: .whitespaces).isEmpty)
-                        }
-                    }
-
-                    if !placeResults.isEmpty {
-                        VStack(alignment: .leading, spacing: 4) {
-                            ForEach(placeResults.prefix(5)) { item in
-                                Button {
-                                    let targets = selected
-                                    placeResults = []
-                                    placeQuery = ""
-                                    Task {
-                                        await model.bulkSetLocation(
-                                            latitude: item.coordinate.latitude,
-                                            longitude: item.coordinate.longitude,
-                                            place: item.placeInfo,
-                                            for: targets
-                                        )
-                                    }
-                                } label: {
-                                    VStack(alignment: .leading, spacing: 1) {
-                                        Text(item.name)
-                                            .font(.callout.weight(.medium))
-                                            .foregroundStyle(.primary)
-                                        if !item.subtitle.isEmpty {
-                                            Text(item.subtitle)
-                                                .font(.caption2)
-                                                .foregroundStyle(.secondary)
-                                        }
-                                    }
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                                    .padding(.vertical, 3)
-                                    .contentShape(Rectangle())
-                                }
-                                .buttonStyle(.plain)
-                                Divider()
-                            }
-                        }
-                    }
-
-                    HStack(spacing: 8) {
-                        Button {
-                            showLocationPicker = true
-                        } label: {
-                            Label("Pick on Map…", systemImage: "mappin.and.ellipse")
-                        }
-                        .controlSize(.small)
-
-                        Button {
-                            showGPXSheet = true
-                        } label: {
-                            Label("Match GPX…", systemImage: "point.topleft.down.to.point.bottomright.curvepath")
-                        }
-                        .controlSize(.small)
-                    }
-
-                    let geotaggedCount = selected.filter(\.hasLocation).count
-                    if geotaggedCount > 0 {
-                        HStack {
-                            Text("\(geotaggedCount) of \(count) geotagged")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                            Spacer()
-                            Button("Remove Locations…", role: .destructive) {
-                                confirmRemoveLocations = true
-                            }
+                HStack {
+                    let skipped = max(0, count - summary.datedCount)
+                    Text(
+                        skipped > 0
+                            ? "\(summary.datedCount) dated (\(skipped) skipped)"
+                            : "\(summary.datedCount) photo\(summary.datedCount == 1 ? "" : "s")"
+                    )
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    Spacer()
+                    if !shift.isZero {
+                        Button("Reset") { resetDateShift() }
                             .controlSize(.small)
-                        }
                     }
+                    Button("Shift Dates…") {
+                        confirmDateShift = true
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(affectedCount == 0)
                 }
             }
         }
-        .formStyle(.grouped)
-        .onDisappear {
-            placeSearchTask?.cancel()
-        }
-        .sheet(isPresented: $showLocationPicker) {
-            LocationPickerSheet(targetPhotos: selected)
-                .environment(model)
-        }
-        .sheet(isPresented: $showGPXSheet) {
-            GPXImportSheet(targetPhotos: selected)
-                .environment(model)
+        .onChange(of: ReferenceSource(photoID: summary.firstDatedPhotoID, date: summary.firstDatedDateTaken), initial: true) {
+            // Also follows the date itself: after a shift, a stale reference would preload the
+            // reverse shift for the same photo.
+            if let taken = summary.firstDatedDateTaken { referenceDate = taken }
         }
         .confirmationDialog(
-            "Remove GPS coordinates from \(selected.filter(\.hasLocation).count) photos?",
-            isPresented: $confirmRemoveLocations,
-            titleVisibility: .visible
-        ) {
-            Button("Remove Locations", role: .destructive) {
-                let targets = selected
-                Task { await model.bulkRemoveLocation(for: targets) }
-            }
-            Button("Cancel", role: .cancel) {}
-        } message: {
-            Text("Calls flickr.photos.geo.removeLocation on each geotagged photo in the selection.")
-        }
-        .onAppear {
-            if let first = selected.first {
-                targetVisibility = first.visibility
-                if let lic = FlickrLicense(rawValue: first.license) {
-                    targetLicense = lic
-                }
-            }
-            syncReferenceDateIfNeeded()
-        }
-        .onChange(of: referencePhoto?.id) {
-            syncReferenceDateIfNeeded()
-        }
-        .confirmationDialog(
-            "Clear descriptions on \(descriptionChangeCount) photos?",
-            isPresented: $confirmClearDescriptions,
-            titleVisibility: .visible
-        ) {
-            Button("Clear Descriptions", role: .destructive) { applyDescription() }
-            Button("Cancel", role: .cancel) {}
-        } message: {
-            Text("This replaces existing descriptions with blank text on Flickr.")
-        }
-        .confirmationDialog(
-            "Shift capture date by \(activeDateShift.summary) on \(dateShiftPlan.count) photo\(dateShiftPlan.count == 1 ? "" : "s")?",
+            "Shift capture date by \(shift.summary) on \(affectedCount) photo\(affectedCount == 1 ? "" : "s")?",
             isPresented: $confirmDateShift,
             titleVisibility: .visible
         ) {
             Button("Shift Capture Dates") {
-                let shift = activeDateShift
-                let targets = selected
+                let shiftToApply = shift
+                let targets = model.selectedPhotos
                 Task {
-                    await model.bulkShiftCaptureDate(shift, for: targets)
-                    resetDateShift()
+                    await model.bulkShiftCaptureDate(shiftToApply, for: targets)
+                    // `summary` is the pre-shift value in this closure; `onChange` updates the reference.
+                    clearShiftOffset()
                 }
             }
             Button("Cancel", role: .cancel) {}
         } message: {
-            if let sample = dateShiftPlan.first {
-                Text("Calls flickr.photos.setDates on each photo. Example: \(formatWallClock(sample.oldDate)) → \(formatWallClock(sample.newDate)).")
+            if let firstOld = summary.firstDatedDateTaken {
+                let firstNew = shift.applying(to: firstOld)
+                Text("Calls flickr.photos.setDates on each photo. Example: \(formatWallClock(firstOld)) → \(formatWallClock(firstNew)).")
             } else {
                 Text("Updates each photo's capture date on Flickr via flickr.photos.setDates.")
             }
@@ -699,56 +726,176 @@ private struct MultiSelectionView: View {
         }
     }
 
-    private func syncReferenceDateIfNeeded() {
-        if let ref = referencePhoto, let taken = ref.dateTaken, referencePhotoID != ref.id {
-            referencePhotoID = ref.id
-            referenceDate = taken
-        }
-    }
-
-    private func resetDateShift() {
+    private func clearShiftOffset() {
         shiftDays = 0
         shiftHours = 0
         shiftMinutes = 0
         shiftSeconds = 0
-        if let taken = referencePhoto?.dateTaken {
+    }
+
+    private func resetDateShift() {
+        clearShiftOffset()
+        if let taken = summary.firstDatedDateTaken {
             referenceDate = taken
+        }
+    }
+}
+
+private struct BatchLocationSection: View {
+    @Environment(AppModel.self) private var model
+    let summary: SelectionSummary
+    let count: Int
+
+    @State private var placeQuery = ""
+    @State private var placeResults: [PlaceSearchResult] = []
+    @State private var isSearchingPlaces = false
+    @State private var placeSearchTask: Task<Void, Never>?
+    @State private var activeSearchToken: UUID?
+    @State private var showLocationPicker = false
+    @State private var showGPXSheet = false
+    @State private var confirmRemoveLocations = false
+    @State private var pendingRemoveLocationTargets: [Photo] = []
+
+    var body: some View {
+        Section("Batch Location & GPX") {
+            HStack(spacing: 6) {
+                TextField("Search place to assign…", text: $placeQuery)
+                    .onSubmit { runQuickPlaceSearch() }
+                if isSearchingPlaces {
+                    ProgressView().controlSize(.mini)
+                } else {
+                    Button {
+                        runQuickPlaceSearch()
+                    } label: {
+                        Image(systemName: "magnifyingglass")
+                    }
+                    .disabled(placeQuery.trimmingCharacters(in: .whitespaces).isEmpty)
+                }
+            }
+
+            if !placeResults.isEmpty {
+                VStack(alignment: .leading, spacing: 4) {
+                    ForEach(placeResults.prefix(5)) { item in
+                        Button {
+                            let targets = model.selectedPhotos
+                            placeResults = []
+                            placeQuery = ""
+                            Task {
+                                await model.bulkSetLocation(
+                                    latitude: item.coordinate.latitude,
+                                    longitude: item.coordinate.longitude,
+                                    place: item.placeInfo,
+                                    for: targets
+                                )
+                            }
+                        } label: {
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text(item.name)
+                                    .font(.callout.weight(.medium))
+                                    .foregroundStyle(.primary)
+                                if !item.subtitle.isEmpty {
+                                    Text(item.subtitle)
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(.vertical, 3)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        Divider()
+                    }
+                }
+            }
+
+            HStack(spacing: 8) {
+                Button {
+                    showLocationPicker = true
+                } label: {
+                    Label("Pick on Map…", systemImage: "mappin.and.ellipse")
+                }
+                .controlSize(.small)
+
+                Button {
+                    showGPXSheet = true
+                } label: {
+                    Label("Match GPX…", systemImage: "point.topleft.down.to.point.bottomright.curvepath")
+                }
+                .controlSize(.small)
+            }
+
+            if summary.geotaggedCount > 0 {
+                HStack {
+                    Text("\(summary.geotaggedCount) of \(count) geotagged")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Button("Remove Locations…", role: .destructive) {
+                        pendingRemoveLocationTargets = model.selectedPhotos.filter(\.hasLocation)
+                        guard !pendingRemoveLocationTargets.isEmpty else { return }
+                        confirmRemoveLocations = true
+                    }
+                    .controlSize(.small)
+                }
+            }
+        }
+        .onDisappear {
+            placeSearchTask?.cancel()
+            placeSearchTask = nil
+            activeSearchToken = nil
+            isSearchingPlaces = false
+        }
+        .sheet(isPresented: $showLocationPicker) {
+            LocationPickerSheet(targetPhotos: model.selectedPhotos)
+                .environment(model)
+        }
+        .sheet(isPresented: $showGPXSheet) {
+            GPXImportSheet(targetPhotos: model.selectedPhotos)
+                .environment(model)
+        }
+        .confirmationDialog(
+            "Remove GPS coordinates from \(pendingRemoveLocationTargets.count) photo\(pendingRemoveLocationTargets.count == 1 ? "" : "s")?",
+            isPresented: $confirmRemoveLocations,
+            titleVisibility: .visible
+        ) {
+            Button("Remove Locations", role: .destructive) {
+                let targets = pendingRemoveLocationTargets
+                pendingRemoveLocationTargets = []
+                guard !targets.isEmpty else { return }
+                Task { await model.bulkRemoveLocation(for: targets) }
+            }
+            Button("Cancel", role: .cancel) {
+                pendingRemoveLocationTargets = []
+            }
+        } message: {
+            Text("Calls flickr.photos.geo.removeLocation on each geotagged photo in the selection.")
         }
     }
 
     private func runQuickPlaceSearch() {
         placeSearchTask?.cancel()
+        placeSearchTask = nil
         let trimmed = placeQuery.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
+            activeSearchToken = nil
+            isSearchingPlaces = false
             placeResults = []
             return
         }
+        let token = UUID()
+        activeSearchToken = token
         isSearchingPlaces = true
         placeSearchTask = Task {
+            defer {
+                if activeSearchToken == token {
+                    isSearchingPlaces = false
+                    placeSearchTask = nil
+                }
+            }
             let hits = await PlaceSearchService.search(query: trimmed)
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled, activeSearchToken == token else { return }
             placeResults = hits
-            isSearchingPlaces = false
-        }
-    }
-
-    private func toggleRemoveTag(_ tag: String) {
-        var current = parsedRemoveTags
-        if let idx = current.firstIndex(where: { $0.caseInsensitiveCompare(tag) == .orderedSame }) {
-            current.remove(at: idx)
-        } else {
-            current.append(tag)
-        }
-        removeTagText = current.joined(separator: ", ")
-    }
-
-    private func applyDescription() {
-        let mode = descriptionMode
-        let text = descriptionText
-        let targets = selected
-        Task {
-            await model.bulkEditDescription(mode: mode, text: text, for: targets)
-            descriptionText = ""
         }
     }
 }
@@ -760,21 +907,9 @@ struct PhotoDetailView: View {
     let photo: Photo
     var onUnsavedDraft: (UnsavedPhotoDraft?) -> Void = { _ in }
 
-    @State private var title = ""
-    @State private var description = ""
-    @State private var tagText = ""
-    @State private var loadedPhoto: Photo?
-    @State private var showSingleDateShift = false
-    @State private var showLocationPicker = false
-    @State private var confirmRemoveLocation = false
-
-    /// Computes dirtiness against the live `photo` rather than a fragile flag, so
-    /// switching photos never falsely enables Save and external updates stay in sync.
-    private var hasUnsavedChanges: Bool {
-        guard let loadedPhoto, loadedPhoto.id == photo.id else { return false }
-        return title != photo.title
-            || description != photo.description
-            || FlickrTags.parse(tagText) != photo.tags
+    private struct DetailLoadKey: Equatable {
+        let photoID: String
+        let isLightboxOpen: Bool
     }
 
     var body: some View {
@@ -793,94 +928,112 @@ struct PhotoDetailView: View {
                 .onTapGesture { model.openLightbox(for: photo.id) }
                 .help("Click to view full size (Space)")
 
-                editor
+                PhotoMetadataEditorView(
+                    photo: photo,
+                    onUnsavedDraft: onUnsavedDraft
+                )
                 Divider()
-                facts
+                PhotoFactsSection(photo: photo)
                 Divider()
-                locationSection
+                PhotoLocationSection(photo: photo)
                 Divider()
                 VisionPanel(photo: photo)
                 Divider()
-                exifSection
+                PhotoExifSection()
             }
             .padding(14)
         }
-        .task(id: photo.id) {
-            stashUnsavedDraftIfNeeded(beforeSwitchingTo: photo)
-            syncFields(from: photo)
-            model.prefetchAdjacentPreviews(around: photo.id)
+        .task(id: DetailLoadKey(photoID: photo.id, isLightboxOpen: model.lightboxPhotoID != nil)) {
+            // Pause hidden Inspector prefetch/EXIF/place work while Lightbox is active;
+            // automatically fires once Lightbox closes and isLightboxOpen returns to false.
+            guard model.lightboxPhotoID == nil else { return }
+            prefetchDetailNeighbors(around: photo.id)
             async let exifTask: Void = model.loadExif(for: photo)
             async let placeTask: Void = model.loadPlaceInfo(for: photo)
             _ = await (exifTask, placeTask)
         }
-        .sheet(isPresented: $showLocationPicker) {
-            LocationPickerSheet(
-                targetPhotos: [photo],
-                initialCoordinate: (photo.latitude != nil && photo.longitude != nil)
-                    ? GeoCoordinate(latitude: photo.latitude!, longitude: photo.longitude!)
-                    : nil
-            )
-            .environment(model)
-        }
-        .confirmationDialog(
-            "Remove location from this photo?",
-            isPresented: $confirmRemoveLocation,
-            titleVisibility: .visible
-        ) {
-            Button("Remove Location", role: .destructive) {
-                Task { await model.bulkRemoveLocation(for: [photo]) }
-            }
-            Button("Cancel", role: .cancel) {}
-        } message: {
-            Text("Removes the GPS coordinates on Flickr via flickr.photos.geo.removeLocation.")
-        }
         .onDisappear {
-            stashUnsavedDraftIfNeeded(beforeSwitchingTo: nil)
+            ImageStore.shared.cancelPrefetch(scope: .detail)
         }
-        .onChange(of: photo.title) { oldValue, newValue in
-            if title == oldValue { title = newValue }
-        }
-        .onChange(of: photo.description) { oldValue, newValue in
-            if description == oldValue { description = newValue }
-        }
-        .onChange(of: photo.tags) { oldValue, newValue in
-            if FlickrTags.parse(tagText) == oldValue {
-                tagText = newValue.joined(separator: ", ")
+    }
+
+    private func prefetchDetailNeighbors(around photoID: String) {
+        guard let index = model.photoIndex(for: photoID) else { return }
+        let neighbors = [index - 1, index + 1, index + 2]
+            .filter { model.photos.indices.contains($0) }
+            .compactMap { model.photos[$0].url(size: .medium) }
+        ImageStore.shared.prefetch(urls: neighbors, maxPixelSize: 1280, scope: .detail)
+    }
+}
+
+// MARK: - Isolated Single-Photo Sections
+
+/// Isolates title/description/tag editing state from facts, mini-map, VisionPanel, and EXIF,
+/// and tracks per-field dirtiness so external edits stay synced and saves never clobber untouched fields.
+private struct PhotoMetadataEditorView: View {
+    @Environment(AppModel.self) private var model
+    let photo: Photo
+    let onUnsavedDraft: (UnsavedPhotoDraft?) -> Void
+
+    @State private var title = ""
+    @State private var description = ""
+    @State private var tagText = ""
+    @State private var loadedPhoto: Photo?
+    @State private var isTitleDirty = false
+    @State private var isDescriptionDirty = false
+    @State private var isTagsDirty = false
+
+    private var hasUnsavedChanges: Bool {
+        guard let loadedPhoto, loadedPhoto.id == photo.id else { return false }
+        return (isTitleDirty && title != photo.title)
+            || (isDescriptionDirty && description != photo.description)
+            || (isTagsDirty && FlickrTags.parse(tagText) != photo.tags)
+    }
+
+    private var titleBinding: Binding<String> {
+        Binding(
+            get: { title },
+            set: { newValue in
+                title = newValue
+                if let base = loadedPhoto, base.id == photo.id {
+                    isTitleDirty = (newValue != base.title)
+                }
             }
-        }
+        )
     }
 
-    private func stashUnsavedDraftIfNeeded(beforeSwitchingTo next: Photo?) {
-        guard let prev = loadedPhoto, prev.id != next?.id else { return }
-        let metaChanged = title != prev.title || description != prev.description
-        let parsedTags = FlickrTags.parse(tagText)
-        let tagsChanged = parsedTags != prev.tags
-        guard metaChanged || tagsChanged else { return }
-
-        onUnsavedDraft(UnsavedPhotoDraft(
-            photoID: prev.id,
-            displayTitle: prev.title.isEmpty ? "Untitled (\(prev.id))" : prev.title,
-            title: metaChanged ? title : nil,
-            description: metaChanged ? description : nil,
-            tags: tagsChanged ? parsedTags : nil
-        ))
+    private var descriptionBinding: Binding<String> {
+        Binding(
+            get: { description },
+            set: { newValue in
+                description = newValue
+                if let base = loadedPhoto, base.id == photo.id {
+                    isDescriptionDirty = (newValue != base.description)
+                }
+            }
+        )
     }
 
-    private func syncFields(from photo: Photo) {
-        loadedPhoto = photo
-        title = photo.title
-        description = photo.description
-        tagText = photo.tags.joined(separator: ", ")
+    private var tagTextBinding: Binding<String> {
+        Binding(
+            get: { tagText },
+            set: { newValue in
+                tagText = newValue
+                if let base = loadedPhoto, base.id == photo.id {
+                    isTagsDirty = (FlickrTags.parse(newValue) != base.tags)
+                }
+            }
+        )
     }
 
-    private var editor: some View {
+    var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             Text("Metadata").font(.headline)
 
-            TextField("Title", text: $title)
-            TextField("Description", text: $description, axis: .vertical)
+            TextField("Title", text: titleBinding)
+            TextField("Description", text: descriptionBinding, axis: .vertical)
                 .lineLimit(2...5)
-            TextField("Tags, comma separated", text: $tagText, axis: .vertical)
+            TextField("Tags, comma separated", text: tagTextBinding, axis: .vertical)
                 .lineLimit(1...4)
 
             Picker("Visibility", selection: Binding(
@@ -907,16 +1060,23 @@ struct PhotoDetailView: View {
                 Spacer()
 
                 Button("Save") {
-                    let metaChanged = title != photo.title || description != photo.description
+                    let titleChanged = isTitleDirty && title != photo.title
+                    let descriptionChanged = isDescriptionDirty && description != photo.description
                     let parsedTags = FlickrTags.parse(tagText)
-                    let tagsChanged = parsedTags != photo.tags
+                    let tagsChanged = isTagsDirty && parsedTags != photo.tags
+                    guard titleChanged || descriptionChanged || tagsChanged else { return }
+
+                    let targetPhotoID = photo.id
+                    let titleToSave = titleChanged ? title : nil
+                    let descriptionToSave = descriptionChanged ? description : nil
+                    let tagsToSave = tagsChanged ? parsedTags : nil
                     onUnsavedDraft(nil)
                     Task {
                         await model.saveMetadataAndTags(
-                            photoID: photo.id,
-                            title: metaChanged ? title : nil,
-                            description: metaChanged ? description : nil,
-                            tags: tagsChanged ? parsedTags : nil
+                            photoID: targetPhotoID,
+                            title: titleToSave,
+                            description: descriptionToSave,
+                            tags: tagsToSave
                         )
                     }
                 }
@@ -929,9 +1089,87 @@ struct PhotoDetailView: View {
                     .foregroundStyle(.secondary)
             }
         }
+        .onChange(of: photo.id, initial: true) {
+            stashUnsavedDraftIfNeeded(beforeSwitchingTo: photo)
+            syncFields(from: photo)
+        }
+        .onDisappear {
+            stashUnsavedDraftIfNeeded(beforeSwitchingTo: nil)
+        }
+        .onChange(of: photo.title) { _, newValue in
+            guard loadedPhoto?.id == photo.id else { return }
+            loadedPhoto?.title = newValue
+            if !isTitleDirty {
+                title = newValue
+            } else {
+                isTitleDirty = (title != newValue)
+            }
+        }
+        .onChange(of: photo.description) { _, newValue in
+            guard loadedPhoto?.id == photo.id else { return }
+            loadedPhoto?.description = newValue
+            if !isDescriptionDirty {
+                description = newValue
+            } else {
+                isDescriptionDirty = (description != newValue)
+            }
+        }
+        .onChange(of: photo.tags) { _, newValue in
+            guard loadedPhoto?.id == photo.id else { return }
+            loadedPhoto?.tags = newValue
+            if !isTagsDirty {
+                tagText = newValue.joined(separator: ", ")
+            } else {
+                isTagsDirty = (FlickrTags.parse(tagText) != newValue)
+            }
+        }
     }
 
-    private var facts: some View {
+    private func stashUnsavedDraftIfNeeded(beforeSwitchingTo next: Photo?) {
+        guard let prev = loadedPhoto, prev.id != next?.id else { return }
+        let titleChanged = isTitleDirty && title != prev.title
+        let descriptionChanged = isDescriptionDirty && description != prev.description
+        let parsedTags = FlickrTags.parse(tagText)
+        let tagsChanged = isTagsDirty && parsedTags != prev.tags
+        guard titleChanged || descriptionChanged || tagsChanged else { return }
+
+        onUnsavedDraft(UnsavedPhotoDraft(
+            photoID: prev.id,
+            displayTitle: prev.title.isEmpty ? "Untitled (\(prev.id))" : prev.title,
+            title: titleChanged ? title : nil,
+            description: descriptionChanged ? description : nil,
+            tags: tagsChanged ? parsedTags : nil
+        ))
+    }
+
+    private func syncFields(from photo: Photo) {
+        loadedPhoto = photo
+        title = photo.title
+        description = photo.description
+        tagText = photo.tags.joined(separator: ", ")
+        isTitleDirty = false
+        isDescriptionDirty = false
+        isTagsDirty = false
+    }
+}
+
+private struct PhotoFactsSection: View {
+    @Environment(AppModel.self) private var model
+    let photo: Photo
+    @State private var showSingleDateShift = false
+
+    private var uniquePhotoTags: [String] {
+        var seen = Set<String>()
+        seen.reserveCapacity(photo.tags.count)
+        var result: [String] = []
+        result.reserveCapacity(photo.tags.count)
+        for tag in photo.tags where seen.insert(tag).inserted {
+            result.append(tag)
+        }
+        return result
+    }
+
+    var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             Text("Details").font(.headline)
             Grid(alignment: .leading, horizontalSpacing: 10, verticalSpacing: 4) {
@@ -998,11 +1236,12 @@ struct PhotoDetailView: View {
                 .padding(.top, 4)
             }
 
-            if !photo.tags.isEmpty {
+            let tags = uniquePhotoTags
+            if !tags.isEmpty {
                 VStack(alignment: .leading, spacing: 4) {
                     Text("Tags (click to filter)").font(.caption).foregroundStyle(.secondary)
                     FlowLayout(spacing: 4) {
-                        ForEach(photo.tags, id: \.self) { tag in
+                        ForEach(tags, id: \.self) { tag in
                             Button {
                                 model.filterByTag(tag)
                             } label: {
@@ -1027,41 +1266,81 @@ struct PhotoDetailView: View {
             Text(value).textSelection(.enabled)
         }
     }
+}
 
-    @ViewBuilder
-    private var locationSection: some View {
-        if let latitude = photo.latitude, let longitude = photo.longitude {
-            InspectorMiniMap(
-                photo: photo,
-                latitude: latitude,
-                longitude: longitude,
-                placeLabel: model.selectedPhotoPlace?.displayLabel,
-                onEditLocation: model.canWrite ? { showLocationPicker = true } : nil,
-                onRemoveLocation: model.canWrite ? { confirmRemoveLocation = true } : nil
-            )
-        } else {
-            VStack(alignment: .leading, spacing: 6) {
-                HStack {
-                    Text("Location").font(.headline)
-                    Spacer()
-                    if model.canWrite {
-                        Button {
-                            showLocationPicker = true
-                        } label: {
-                            Label("Add Location…", systemImage: "mappin.and.ellipse")
+private struct PhotoLocationSection: View {
+    @Environment(AppModel.self) private var model
+    let photo: Photo
+
+    @State private var showLocationPicker = false
+    @State private var confirmRemoveLocation = false
+
+    var body: some View {
+        Group {
+            if let latitude = photo.latitude, let longitude = photo.longitude {
+                InspectorMiniMap(
+                    photo: photo,
+                    latitude: latitude,
+                    longitude: longitude,
+                    placeLabel: model.selectedPhotoPlace?.displayLabel,
+                    onEditLocation: model.canWrite ? { showLocationPicker = true } : nil,
+                    onRemoveLocation: model.canWrite ? { confirmRemoveLocation = true } : nil
+                )
+            } else {
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        Text("Location").font(.headline)
+                        Spacer()
+                        if model.canWrite {
+                            Button {
+                                showLocationPicker = true
+                            } label: {
+                                Label("Add Location…", systemImage: "mappin.and.ellipse")
+                            }
+                            .controlSize(.small)
                         }
-                        .controlSize(.small)
                     }
+                    Text("No GPS coordinates on this photo.")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
                 }
-                Text("No GPS coordinates on this photo.")
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
             }
         }
+        .sheet(isPresented: $showLocationPicker) {
+            LocationPickerSheet(
+                targetPhotos: [photo],
+                initialCoordinate: (photo.latitude != nil && photo.longitude != nil)
+                    ? GeoCoordinate(latitude: photo.latitude!, longitude: photo.longitude!)
+                    : nil
+            )
+            .environment(model)
+        }
+        .confirmationDialog(
+            "Remove location from this photo?",
+            isPresented: $confirmRemoveLocation,
+            titleVisibility: .visible
+        ) {
+            Button("Remove Location", role: .destructive) {
+                Task { await model.bulkRemoveLocation(for: [photo]) }
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("Removes the GPS coordinates on Flickr via flickr.photos.geo.removeLocation.")
+        }
     }
+}
 
-    @ViewBuilder
-    private var exifSection: some View {
+private struct PhotoExifSection: View {
+    @Environment(AppModel.self) private var model
+    @State private var highlights: [ExifEntry] = []
+
+    private static let wantedTags = [
+        "Make", "Model", "LensModel", "Lens", "FocalLength", "FNumber",
+        "ExposureTime", "ISO", "ISOSpeedRatings", "ExposureProgram", "Flash", "WhiteBalance"
+    ]
+    private static let wantedTagSet = Set(wantedTags)
+
+    var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack {
                 Text("EXIF").font(.headline)
@@ -1083,33 +1362,36 @@ struct PhotoDetailView: View {
                     .font(.callout)
                 }
                 DisclosureGroup("All \(model.exifEntries.count) tags") {
-                    ForEach(model.exifEntries, id: \.uniqueKey) { entry in
-                        HStack(alignment: .top) {
-                            Text(entry.label.isEmpty ? entry.tag : entry.label)
-                                .foregroundStyle(.secondary)
-                                .frame(width: 120, alignment: .leading)
-                            Text(entry.displayValue).textSelection(.enabled)
+                    LazyVStack(alignment: .leading, spacing: 4) {
+                        ForEach(model.exifEntries, id: \.uniqueKey) { entry in
+                            HStack(alignment: .top) {
+                                Text(entry.label.isEmpty ? entry.tag : entry.label)
+                                    .foregroundStyle(.secondary)
+                                    .frame(width: 120, alignment: .leading)
+                                Text(entry.displayValue).textSelection(.enabled)
+                            }
+                            .font(.caption)
                         }
-                        .font(.caption)
                     }
+                    .padding(.top, 4)
                 }
                 .font(.callout)
             }
         }
+        .onChange(of: model.exifEntries, initial: true) { _, entries in
+            highlights = Self.computeHighlights(from: entries)
+        }
     }
 
-    /// The tags a photographer actually looks at first.
-    private var highlights: [ExifEntry] {
-        let wanted = ["Make", "Model", "LensModel", "Lens", "FocalLength", "FNumber",
-                      "ExposureTime", "ISO", "ISOSpeedRatings", "ExposureProgram", "Flash", "WhiteBalance"]
-        var seen = Set<String>()
-        var result: [ExifEntry] = []
-        for tag in wanted {
-            guard let entry = model.exifEntries.first(where: { $0.tag == tag }), !seen.contains(tag) else { continue }
-            seen.insert(tag)
-            result.append(entry)
+    /// Precomputes the photographer-relevant EXIF tags in a single O(E) pass.
+    private static func computeHighlights(from entries: [ExifEntry]) -> [ExifEntry] {
+        guard !entries.isEmpty else { return [] }
+        var firstByTag: [String: ExifEntry] = [:]
+        firstByTag.reserveCapacity(min(entries.count, wantedTags.count))
+        for entry in entries where wantedTagSet.contains(entry.tag) && firstByTag[entry.tag] == nil {
+            firstByTag[entry.tag] = entry
         }
-        return result
+        return wantedTags.compactMap { firstByTag[$0] }
     }
 }
 

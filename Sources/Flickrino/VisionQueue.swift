@@ -984,7 +984,9 @@ final class VisionQueue {
                 }
                 guard let fallbackInfo else { return .skipped }
 
-                let livePhoto = await model.authoritativePhoto(for: photoID, fallback: fallbackInfo.photo)
+                let livePhoto = options.applyTitle || options.fillEmptyDescription
+                    ? try await model.resolvePhotoForMetaWrite(for: photoID, client: client, fallback: fallbackInfo.photo)
+                    : await model.authoritativePhoto(for: photoID, fallback: fallbackInfo.photo)
                 try Task.checkCancellation()
 
                 let nextTitle: String
@@ -1045,7 +1047,7 @@ final class VisionQueue {
                 async let tagsCall: Result<[String]?, Error> = {
                     guard let nextTags else { return .success(nil) }
                     do {
-                        try await client.setTags(photoID: photoID, tags: nextTags)
+                        try await client.addTags(photoID: photoID, tags: analysis.suggestedTags)
                         return .success(nextTags)
                     } catch {
                         return .failure(error)

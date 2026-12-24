@@ -95,7 +95,7 @@ public extension FlickrClient {
         request.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
         request.timeoutInterval = 300
 
-        let (data, response) = try await session.upload(for: request, fromFile: tempURL)
+        let (data, response) = try await uploadSession.upload(for: request, fromFile: tempURL)
         guard let http = response as? HTTPURLResponse else {
             throw FlickrError.malformedResponse("no HTTP response from upload")
         }

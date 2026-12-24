@@ -38,15 +38,21 @@ private final class LocalThumbnailCache {
 
     private init() {
         cache.countLimit = 400
+        cache.totalCostLimit = 64 * 1024 * 1024 // 64 MB cap
     }
 
     func cached(for url: URL) -> NSImage? {
         cache.object(forKey: url as NSURL)
     }
 
+    func clear() {
+        cache.removeAllObjects()
+    }
+
     func thumbnail(for url: URL, isVideo: Bool, maxPixelSize: Int = 128) async -> NSImage? {
         if let hit = cached(for: url) { return hit }
         let cgImage: CGImage? = await Task.detached(priority: .utility) {
+            guard SecureFileIO.isRegularNonSymlinkFile(url) else { return nil }
             if isVideo {
                 let asset = AVURLAsset(url: url)
                 let generator = AVAssetImageGenerator(asset: asset)
@@ -74,7 +80,8 @@ private final class LocalThumbnailCache {
 
         guard let cgImage else { return nil }
         let image = NSImage(cgImage: cgImage, size: NSSize(width: cgImage.width, height: cgImage.height))
-        cache.setObject(image, forKey: url as NSURL)
+        let cost = max(1, cgImage.bytesPerRow * cgImage.height)
+        cache.setObject(image, forKey: url as NSURL, cost: cost)
         return image
     }
 }
@@ -134,61 +141,64 @@ struct UploadSheet: View {
     @Environment(AppModel.self) private var model
     @Environment(\.dismiss) private var dismiss
 
+    private struct QueueSummary {
+        var completedCount = 0
+        var pendingCount = 0
+        var totalBytes: Int64 = 0
+        var flaggedDuplicateCount = 0
+
+        var formattedSize: String {
+            ByteCountFormatter.string(fromByteCount: totalBytes, countStyle: .file)
+        }
+    }
+
     @State private var items: [UploadItem] = []
     @State private var options = UploadOptions()
     @State private var tagText = ""
     @State private var targetAlbumID: String?
     @State private var isUploading = false
-    @State private var isScanning = false
-    @State private var isCheckingDuplicates = false
+    @State private var pendingScans = 0
+    @State private var pendingDuplicateChecks = 0
     @State private var showFileImporter = false
     @State private var showFolderImporter = false
     @State private var isTargeted = false
     @State private var scanNote: String?
     @State private var uploadTask: Task<Void, Never>?
     @State private var scanTask: Task<Void, Never>?
+    /// Changes when the queue is cleared or closed; scans started before that are discarded.
+    @State private var scanGeneration: UInt64 = 0
     @State private var duplicateCheckTask: Task<Void, Never>?
-    @State private var activeSecurityScopedURLs: [URL] = []
+    @State private var activeSecurityScopedURLs: Set<URL> = []
 
     @AppStorage("flickrino.upload.sendToAIQueue") private var sendToAIQueue = false
-    @AppStorage("flickrino.upload.autoApplyAI") private var autoApplyAI = true
+    @AppStorage("flickrino.upload.autoApplyAI.v2") private var autoApplyAI = false
 
-    private var completedCount: Int {
-        items.filter { if case .done = $0.state { return true } else { return false } }.count
-    }
+    private var isScanning: Bool { pendingScans > 0 }
+    private var isCheckingDuplicates: Bool { pendingDuplicateChecks > 0 }
 
-    private var pendingCount: Int {
-        items.filter {
-            switch $0.state {
-            case .waiting, .failed: return true
-            default: return false
-            }
-        }.count
-    }
-
-    private var totalQueueBytes: Int64 {
-        items.reduce(0) { $0 + $1.fileSize }
-    }
-
-    private var formattedTotalSize: String {
-        ByteCountFormatter.string(fromByteCount: totalQueueBytes, countStyle: .file)
-    }
-
-    private var batchTags: [String] {
-        FlickrTags.parse(tagText)
-    }
-
-    private var flaggedDuplicateCount: Int {
-        items.filter { item in
-            guard item.hasPotentialDuplicate else { return false }
+    private func computeSummary() -> QueueSummary {
+        var summary = QueueSummary()
+        for item in items {
+            summary.totalBytes += item.fileSize
             switch item.state {
-            case .waiting, .failed: return true
-            case .uploading, .done: return false
+            case .done:
+                summary.completedCount += 1
+            case .waiting, .failed:
+                summary.pendingCount += 1
+                if item.hasPotentialDuplicate {
+                    summary.flaggedDuplicateCount += 1
+                }
+            case .uploading:
+                break
             }
-        }.count
+        }
+        return summary
     }
 
     var body: some View {
+        let summary = computeSummary()
+        let parsedBatchTags = FlickrTags.parse(tagText)
+
         VStack(alignment: .leading, spacing: 14) {
             HStack(alignment: .firstTextBaseline) {
                 Text("Upload Photos & Videos").font(.title2.bold())
@@ -201,13 +211,15 @@ struct UploadSheet: View {
                             .foregroundStyle(.secondary)
                     }
                 } else if !items.isEmpty {
-                    Text("\(items.count) file\(items.count == 1 ? "" : "s") · \(formattedTotalSize)")
+                    Text("\(items.count) file\(items.count == 1 ? "" : "s") · \(summary.formattedSize)")
                         .font(.callout.monospacedDigit())
                         .foregroundStyle(.secondary)
                     if !isUploading {
                         Button("Clear") {
+                            discardPendingScans()
                             items.removeAll()
                             scanNote = nil
+                            releaseUnusedSecurityScopes()
                         }
                         .buttonStyle(.link)
                         .controlSize(.small)
@@ -236,11 +248,11 @@ struct UploadSheet: View {
                         .foregroundStyle(.secondary)
                     Spacer()
                 }
-            } else if flaggedDuplicateCount > 0 {
+            } else if summary.flaggedDuplicateCount > 0 {
                 HStack(spacing: 8) {
                     Image(systemName: "exclamationmark.triangle.fill")
                         .foregroundStyle(.orange)
-                    Text("\(flaggedDuplicateCount) staged file\(flaggedDuplicateCount == 1 ? "" : "s") may already exist in your Flickr library.")
+                    Text("\(summary.flaggedDuplicateCount) staged file\(summary.flaggedDuplicateCount == 1 ? "" : "s") may already exist in your Flickr library.")
                         .font(.caption.weight(.medium))
                     Spacer()
                     if !isUploading {
@@ -252,6 +264,7 @@ struct UploadSheet: View {
                                 case .uploading, .done: return false
                                 }
                             }
+                            releaseUnusedSecurityScopes()
                         }
                         .controlSize(.mini)
                     }
@@ -263,7 +276,7 @@ struct UploadSheet: View {
             }
 
             if !items.isEmpty {
-                queueList
+                queueList(batchTags: parsedBatchTags)
             }
 
             Form {
@@ -323,8 +336,8 @@ struct UploadSheet: View {
                     if sendToAIQueue {
                         Toggle(isOn: $autoApplyAI) {
                             VStack(alignment: .leading, spacing: 2) {
-                                Text("Auto-apply AI tags and descriptions to Flickr")
-                                Text("Merges suggested tags and fills empty descriptions as each upload finishes.")
+                                Text("Auto-apply AI tags and empty descriptions to these uploads")
+                                Text("Applies only to files uploaded in this batch; leaves existing queue settings untouched.")
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
                             }
@@ -350,9 +363,9 @@ struct UploadSheet: View {
                 Button("Add Folder…") { showFolderImporter = true }
                     .disabled(isUploading)
                 if isUploading {
-                    ProgressView(value: Double(completedCount), total: Double(max(items.count, 1)))
+                    ProgressView(value: Double(summary.completedCount), total: Double(max(items.count, 1)))
                         .frame(width: 130)
-                    Text("\(completedCount)/\(items.count)")
+                    Text("\(summary.completedCount)/\(items.count)")
                         .font(.caption.monospacedDigit())
                         .foregroundStyle(.secondary)
                 }
@@ -364,11 +377,12 @@ struct UploadSheet: View {
                 } else {
                     Button("Close") { dismiss() }
                 }
-                Button("Upload \(pendingCount) File\(pendingCount == 1 ? "" : "s")") {
-                    uploadTask = Task { await upload() }
+                Button("Upload \(summary.pendingCount) File\(summary.pendingCount == 1 ? "" : "s")") {
+                    let tagsSnapshot = parsedBatchTags
+                    uploadTask = Task { await upload(batchTags: tagsSnapshot) }
                 }
                 .buttonStyle(.borderedProminent)
-                .disabled(pendingCount == 0 || isUploading || isScanning || !model.canWrite)
+                .disabled(summary.pendingCount == 0 || isUploading || isScanning || !model.canWrite)
             }
         }
         .padding(20)
@@ -389,29 +403,29 @@ struct UploadSheet: View {
         }
         .onDisappear {
             uploadTask?.cancel()
-            scanTask?.cancel()
-            duplicateCheckTask?.cancel()
+            discardPendingScans()
             for url in activeSecurityScopedURLs {
                 url.stopAccessingSecurityScopedResource()
             }
             activeSecurityScopedURLs.removeAll()
+            LocalThumbnailCache.shared.clear()
         }
     }
 
     private var dropZone: some View {
         RoundedRectangle(cornerRadius: 10)
             .strokeBorder(style: StrokeStyle(lineWidth: 2, dash: [6]))
-            .foregroundStyle(isTargeted ? Color.accentColor : Color.secondary.opacity(0.45))
+            .foregroundStyle(isTargeted && !isUploading ? Color.accentColor : Color.secondary.opacity(0.45))
             .background(
-                (isTargeted ? Color.accentColor.opacity(0.08) : Color.clear),
+                (isTargeted && !isUploading ? Color.accentColor.opacity(0.08) : Color.clear),
                 in: RoundedRectangle(cornerRadius: 10)
             )
             .frame(height: items.isEmpty ? 92 : 64)
             .overlay {
                 VStack(spacing: 4) {
-                    Image(systemName: isTargeted ? "folder.fill.badge.plus" : "arrow.down.doc")
+                    Image(systemName: isTargeted && !isUploading ? "folder.fill.badge.plus" : "arrow.down.doc")
                         .font(items.isEmpty ? .title2 : .headline)
-                    Text("Drop photos, videos, or entire folders here")
+                    Text(isUploading ? "Upload in progress…" : "Drop photos, videos, or entire folders here")
                         .font(.callout)
                     if items.isEmpty {
                         Text("Folders are scanned recursively for supported images and videos.")
@@ -419,15 +433,19 @@ struct UploadSheet: View {
                             .foregroundStyle(.tertiary)
                     }
                 }
-                .foregroundStyle(isTargeted ? Color.accentColor : .secondary)
+                .foregroundStyle(isTargeted && !isUploading ? Color.accentColor : .secondary)
             }
+            .opacity(isUploading ? 0.55 : 1.0)
             .dropDestination(for: URL.self) { urls, _ in
+                guard !isUploading else { return false }
                 enqueueScanned(urls)
                 return true
-            } isTargeted: { isTargeted = $0 }
+            } isTargeted: { targeted in
+                isTargeted = !isUploading && targeted
+            }
     }
 
-    private var queueList: some View {
+    private func queueList(batchTags: [String]) -> some View {
         List {
             ForEach($items) { $item in
                 UploadQueueRow(
@@ -437,12 +455,14 @@ struct UploadSheet: View {
                     isUploading: isUploading,
                     onRemove: {
                         items.removeAll { $0.id == item.id }
+                        releaseUnusedSecurityScopes()
                     }
                 )
             }
             .onDelete { offsets in
                 guard !isUploading else { return }
                 items.remove(atOffsets: offsets)
+                releaseUnusedSecurityScopes()
             }
         }
         .listStyle(.inset(alternatesRowBackgrounds: true))
@@ -454,57 +474,101 @@ struct UploadSheet: View {
         )
     }
 
+    private func discardPendingScans() {
+        scanTask?.cancel()
+        duplicateCheckTask?.cancel()
+        scanGeneration &+= 1
+        pendingScans = 0
+        pendingDuplicateChecks = 0
+    }
+
+    private func releaseUnusedSecurityScopes() {
+        // A folder still waiting to be scanned has no items yet but needs its scope.
+        guard pendingScans == 0, !activeSecurityScopedURLs.isEmpty else { return }
+        if items.isEmpty {
+            for url in activeSecurityScopedURLs {
+                url.stopAccessingSecurityScopedResource()
+            }
+            activeSecurityScopedURLs.removeAll()
+            return
+        }
+
+        let livePaths = items.map { $0.url.standardizedFileURL.path }
+        var toRelease: [URL] = []
+        for scopedURL in activeSecurityScopedURLs {
+            let rootPath = scopedURL.standardizedFileURL.path
+            let prefix = rootPath.hasSuffix("/") ? rootPath : rootPath + "/"
+            let stillUsed = livePaths.contains { $0 == rootPath || $0.hasPrefix(prefix) }
+            if !stillUsed {
+                toRelease.append(scopedURL)
+            }
+        }
+        for url in toRelease {
+            url.stopAccessingSecurityScopedResource()
+            activeSecurityScopedURLs.remove(url)
+        }
+    }
+
     private func enqueueScanned(_ incomingURLs: [URL]) {
-        guard !incomingURLs.isEmpty else { return }
-        // Retain security-scoped access for dropped/picked roots until the sheet closes.
+        guard !incomingURLs.isEmpty, !isUploading else { return }
         for url in incomingURLs {
-            if url.startAccessingSecurityScopedResource() {
-                activeSecurityScopedURLs.append(url)
+            if !activeSecurityScopedURLs.contains(url), url.startAccessingSecurityScopedResource() {
+                activeSecurityScopedURLs.insert(url)
             }
         }
 
-        let existing = Set(items.map(\.url))
-        isScanning = true
+        // A second drop waits for the first scan instead of replacing it, so no files are lost.
+        let previousScan = scanTask
+        let gen = scanGeneration
+        pendingScans += 1
         scanNote = nil
 
         scanTask = Task {
+            await previousScan?.value
+            guard scanGeneration == gen else { return }
+            let existing = Set(items.map(\.url))
             let discovered = await Task.detached(priority: .userInitiated) {
                 UploadScanner.scan(urls: incomingURLs, excluding: existing)
             }.value
-            guard !Task.isCancelled else { return }
+            guard scanGeneration == gen else { return }
 
-            for file in discovered {
-                items.append(UploadItem(
+            let liveExisting = Set(items.map(\.url))
+            let newItems: [UploadItem] = discovered.compactMap { file in
+                guard !liveExisting.contains(file.url) else { return nil }
+                return UploadItem(
                     url: file.url,
                     fileSize: file.fileSize,
                     isVideo: file.isVideo,
                     relativeFolder: file.relativeFolder
-                ))
+                )
             }
-            isScanning = false
+            if !newItems.isEmpty {
+                items.append(contentsOf: newItems)
+            }
+            pendingScans -= 1
+            releaseUnusedSecurityScopes()
 
-            let folderCount = Set(discovered.compactMap(\.relativeFolder)).count
-            if discovered.isEmpty {
+            let folderCount = Set(newItems.compactMap(\.relativeFolder)).count
+            if newItems.isEmpty {
                 scanNote = "No new supported photos or videos found."
             } else if folderCount > 0 {
-                scanNote = "Added \(discovered.count) file\(discovered.count == 1 ? "" : "s") from \(folderCount) folder\(folderCount == 1 ? "" : "s")."
+                scanNote = "Added \(newItems.count) file\(newItems.count == 1 ? "" : "s") from \(folderCount) folder\(folderCount == 1 ? "" : "s")."
             } else {
                 scanNote = nil
             }
 
-            if !discovered.isEmpty && model.isLocalIndexReady {
-                let newURLs = discovered.map(\.url)
-                duplicateCheckTask?.cancel()
-                isCheckingDuplicates = true
+            if !newItems.isEmpty && model.isLocalIndexReady {
+                let newURLs = newItems.map(\.url)
+                pendingDuplicateChecks += 1
                 duplicateCheckTask = Task {
                     let matchesByURL = await model.checkUploadDuplicates(for: newURLs)
-                    guard !Task.isCancelled else { return }
+                    guard scanGeneration == gen else { return }
+                    pendingDuplicateChecks -= 1
                     for idx in items.indices {
                         if let matches = matchesByURL[items[idx].url] {
                             items[idx].duplicateMatches = matches
                         }
                     }
-                    isCheckingDuplicates = false
                 }
             }
         }
@@ -512,7 +576,7 @@ struct UploadSheet: View {
 
     /// Uploads serially. Flickr throttles parallel uploads from one account, and
     /// serial keeps the per-file status honest. Retries previously failed items on re-run.
-    private func upload() async {
+    private func upload(batchTags: [String]) async {
         guard let client = model.client else { return }
         isUploading = true
         defer {
@@ -547,7 +611,7 @@ struct UploadSheet: View {
             )
 
             let fileURL = item.url
-            let needsScope = fileURL.startAccessingSecurityScopedResource()
+            let needsScope = !activeSecurityScopedURLs.contains(fileURL) && fileURL.startAccessingSecurityScopedResource()
             defer { if needsScope { fileURL.stopAccessingSecurityScopedResource() } }
 
             do {
@@ -562,7 +626,7 @@ struct UploadSheet: View {
                 items[index].state = .waiting
                 break
             } catch {
-                items[index].state = .failed(error.localizedDescription)
+                items[index].state = .failed(HardenedSession.redactSensitiveText(error.localizedDescription))
             }
         }
 

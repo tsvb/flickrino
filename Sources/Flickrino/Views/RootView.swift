@@ -8,6 +8,7 @@ struct RootView: View {
     @State private var sheet: ActiveSheet?
     @AppStorage("flickrino.showInspector") private var showInspector = true
     @State private var deleteConfirmation = false
+    @State private var pendingDeleteTargets: [Photo] = []
 
     enum ActiveSheet: Identifiable {
         case connect, upload, download(Album?), newAlbum, addToAlbum
@@ -23,66 +24,37 @@ struct RootView: View {
     }
 
     var body: some View {
-        @Bindable var model = model
-
         NavigationSplitView {
             SidebarView(
                 onNewAlbum: { sheet = .newAlbum },
                 onBackupAlbum: { album in sheet = .download(album) }
             )
-                .navigationSplitViewColumnWidth(min: 200, ideal: 230, max: 320)
+            .navigationSplitViewColumnWidth(min: 200, ideal: 230, max: 320)
         } detail: {
-            Group {
-                if model.isLoadingCredentials {
-                    ProgressView("Unlocking keychain…")
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                } else if !model.isConfigured {
-                    setupPrompt
-                } else if !model.isConnected {
-                    connectPrompt
-                } else if model.source == .places {
-                    PlacesMapView()
-                } else if model.source == .duplicates {
-                    DuplicatesView()
-                } else if model.source == .tags {
-                    TagManagerView()
-                } else if model.source == .aiQueue {
-                    AIQueueView()
-                } else if model.source == .analytics {
-                    AnalyticsView()
-                } else {
-                    PhotoGridView(onRequestDelete: { deleteConfirmation = true })
-                }
+            RootSubtitleView {
+                RootDetailContent(
+                    onOpenSettings: { openSettings() },
+                    onConnect: { sheet = .connect },
+                    onRequestDelete: { requestDeleteSelection() }
+                )
             }
-            .navigationTitle(model.isConnected ? model.sourceTitle : "Flickrino")
-            .navigationSubtitle(subtitle)
-            .toolbar { toolbarContent }
+            .modifier(RootToolbarModifier(
+                showInspector: $showInspector,
+                onOpenSheet: { sheet = $0 },
+                onRequestDelete: { requestDeleteSelection() }
+            ))
             .inspector(isPresented: $showInspector) {
                 InspectorView()
                     .inspectorColumnWidth(min: 280, ideal: 340, max: 460)
             }
         }
-        .searchable(
-            text: $model.searchText,
-            placement: .toolbar,
-            prompt: model.isLocalIndexReady
-                ? "Search titles, tags, camera:nikon, is:untagged…"
-                : "Search your photos"
-        )
-        .onChange(of: model.searchText) { model.searchTextChanged() }
-        .onSubmit(of: .search) { model.runSearch() }
+        .modifier(RootSearchField())
         .safeAreaInset(edge: .bottom, spacing: 0) {
-            backgroundQueueBar
+            RootBackgroundQueueBar()
         }
-        .overlay(alignment: .bottom) { bannerView }
-        .overlay { busyOverlay }
-        .overlay {
-            if model.lightboxPhotoID != nil {
-                LightboxView()
-                    .transition(.opacity)
-            }
-        }
-        .animation(.easeInOut(duration: 0.14), value: model.lightboxPhotoID != nil)
+        .overlay(alignment: .bottom) { RootBannerOverlay() }
+        .overlay { RootBusyOverlay() }
+        .overlay { RootLightboxOverlay() }
         .sheet(item: $sheet) { which in
             switch which {
             case .connect: ConnectView()
@@ -93,14 +65,19 @@ struct RootView: View {
             }
         }
         .confirmationDialog(
-            "Delete \(model.selection.count) photo\(model.selection.count == 1 ? "" : "s") from Flickr?",
+            "Delete \(pendingDeleteTargets.count) photo\(pendingDeleteTargets.count == 1 ? "" : "s") from Flickr?",
             isPresented: $deleteConfirmation,
             titleVisibility: .visible
         ) {
             Button("Delete Permanently", role: .destructive) {
-                Task { await model.deleteSelected() }
+                let targets = pendingDeleteTargets
+                pendingDeleteTargets = []
+                guard !targets.isEmpty else { return }
+                Task { await model.delete(photos: targets) }
             }
-            Button("Cancel", role: .cancel) {}
+            Button("Cancel", role: .cancel) {
+                pendingDeleteTargets = []
+            }
         } message: {
             Text("This cannot be undone. The photos are removed from Flickr entirely, including from every album.")
         }
@@ -123,6 +100,88 @@ struct RootView: View {
         .onReceive(NotificationCenter.default.publisher(for: .toggleInspector)) { _ in
             showInspector.toggle()
         }
+    }
+
+    private func requestDeleteSelection() {
+        guard !model.source.isWorkspace, model.canDelete else { return }
+        let targets = model.selectedPhotos
+        guard !targets.isEmpty else { return }
+        pendingDeleteTargets = targets
+        deleteConfirmation = true
+    }
+}
+
+// MARK: - Isolated Detail & Chrome Views
+
+private struct RootDetailContent: View {
+    @Environment(AppModel.self) private var model
+    let onOpenSettings: () -> Void
+    let onConnect: () -> Void
+    let onRequestDelete: () -> Void
+
+    var body: some View {
+        Group {
+            if model.isLoadingCredentials {
+                ProgressView("Unlocking keychain…")
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if !model.isConfigured {
+                setupPrompt
+            } else if !model.isConnected {
+                connectPrompt
+            } else if model.source == .places {
+                PlacesMapView()
+            } else if model.source == .duplicates {
+                DuplicatesView()
+            } else if model.source == .tags {
+                TagManagerView()
+            } else if model.source == .aiQueue {
+                AIQueueView()
+            } else if model.source == .analytics {
+                AnalyticsView()
+            } else {
+                PhotoGridView(onRequestDelete: onRequestDelete)
+            }
+        }
+    }
+
+    private var setupPrompt: some View {
+        ContentUnavailableView {
+            Label("Add your Flickr API key", systemImage: "key")
+        } description: {
+            Text("Flickrino needs the API key and shared secret from your Flickr app to talk to your account.")
+        } actions: {
+            Button("Open Settings") { onOpenSettings() }
+                .buttonStyle(.borderedProminent)
+            Link("Get a key from Flickr", destination: URL(string: "https://www.flickr.com/services/apps/create/")!)
+        }
+    }
+
+    private var connectPrompt: some View {
+        ContentUnavailableView {
+            Label("Connect your Flickr account", systemImage: "person.crop.circle.badge.plus")
+        } description: {
+            Text("Sign in through Flickr so Flickrino can see your photos, including private ones.")
+        } actions: {
+            Button("Connect to Flickr") { onConnect() }
+                .buttonStyle(.borderedProminent)
+        }
+    }
+}
+
+/// Isolates `.navigationTitle` and `.navigationSubtitle` observation dependencies so selection,
+/// photo count, index stats, and AI Queue counter changes never invalidate `RootView`.
+private struct RootSubtitleView<Content: View>: View {
+    @Environment(AppModel.self) private var model
+    let content: Content
+
+    init(@ViewBuilder content: () -> Content) {
+        self.content = content()
+    }
+
+    var body: some View {
+        content
+            .navigationTitle(model.isConnected ? model.sourceTitle : "Flickrino")
+            .navigationSubtitle(subtitle)
     }
 
     private var subtitle: String {
@@ -157,108 +216,122 @@ struct RootView: View {
         }
         return ""
     }
+}
 
-    // MARK: - Toolbar
+/// Isolates toolbar button state reads (`selection`, `source`, permissions) from `RootView`.
+private struct RootToolbarModifier: ViewModifier {
+    @Environment(AppModel.self) private var model
+    @Binding var showInspector: Bool
+    let onOpenSheet: (RootView.ActiveSheet) -> Void
+    let onRequestDelete: () -> Void
 
-    @ToolbarContentBuilder
-    private var toolbarContent: some ToolbarContent {
-        ToolbarItemGroup {
-            Button {
-                sheet = .upload
-            } label: {
-                Label("Upload", systemImage: "arrow.up.circle")
+    func body(content: Content) -> some View {
+        content.toolbar {
+            ToolbarItemGroup {
+                Button {
+                    onOpenSheet(.upload)
+                } label: {
+                    Label("Upload", systemImage: "arrow.up.circle")
+                }
+                .disabled(!model.isConnected || !model.canWrite)
+                .help(model.canWrite ? "Upload photos" : "Reconnect with write access to upload")
+
+                Button {
+                    onOpenSheet(.download(nil))
+                } label: {
+                    Label("Export / Backup", systemImage: "arrow.down.circle")
+                }
+                .disabled(!model.isConnected)
+                .help(model.selection.isEmpty
+                    ? "Back up an album or your entire library"
+                    : "Download selected photos or back up an album / full library")
+
+                Button {
+                    onOpenSheet(.addToAlbum)
+                } label: {
+                    Label("Add to Album", systemImage: "rectangle.stack.badge.plus")
+                }
+                .disabled(model.selection.isEmpty || !model.canWrite)
+
+                Button {
+                    model.enqueueSelectionInAIQueue(autoStart: false)
+                } label: {
+                    Label("AI Queue", systemImage: "sparkles")
+                }
+                .disabled(!model.isConnected)
+                .help(model.selection.isEmpty ? "Open streaming AI Vision queue" : "Send selected photos to the AI Vision queue")
+
+                Button {
+                    model.select(source: .places)
+                } label: {
+                    Label("Places", systemImage: "map")
+                }
+                .disabled(!model.isConnected)
+                .help("Explore geotagged photos on an interactive map")
+
+                Button {
+                    model.select(source: .analytics)
+                } label: {
+                    Label("Analytics", systemImage: "chart.bar.xaxis")
+                }
+                .disabled(!model.isConnected)
+                .help("Open library analytics")
+
+                Button(role: .destructive) {
+                    onRequestDelete()
+                } label: {
+                    Label("Delete", systemImage: "trash")
+                }
+                .disabled(model.source.isWorkspace || !model.canDelete || model.selection.isEmpty)
+                .help(deleteHelpText)
             }
-            .disabled(!model.isConnected || !model.canWrite)
-            .help(model.canWrite ? "Upload photos" : "Reconnect with write access to upload")
 
-            Button {
-                sheet = .download(nil)
-            } label: {
-                Label("Export / Backup", systemImage: "arrow.down.circle")
+            ToolbarItem {
+                Button {
+                    showInspector.toggle()
+                } label: {
+                    Label("Inspector", systemImage: "sidebar.trailing")
+                }
             }
-            .disabled(!model.isConnected)
-            .help(model.selection.isEmpty
-                ? "Back up an album or your entire library"
-                : "Download selected photos or back up an album / full library")
-
-            Button {
-                sheet = .addToAlbum
-            } label: {
-                Label("Add to Album", systemImage: "rectangle.stack.badge.plus")
-            }
-            .disabled(model.selection.isEmpty || !model.canWrite)
-
-            Button {
-                model.enqueueSelectionInAIQueue(autoStart: false)
-            } label: {
-                Label("AI Queue", systemImage: "sparkles")
-            }
-            .disabled(!model.isConnected)
-            .help(model.selection.isEmpty ? "Open streaming AI Vision queue" : "Send selected photos to the AI Vision queue")
-
-            Button {
-                model.select(source: .places)
-            } label: {
-                Label("Places", systemImage: "map")
-            }
-            .disabled(!model.isConnected)
-            .help("Explore geotagged photos on an interactive map")
-
-            Button {
-                model.select(source: .analytics)
-            } label: {
-                Label("Analytics", systemImage: "chart.bar.xaxis")
-            }
-            .disabled(!model.isConnected)
-            .help("Open library analytics")
-
-            Button(role: .destructive) {
-                deleteConfirmation = true
-            } label: {
-                Label("Delete", systemImage: "trash")
-            }
-            .disabled(model.selection.isEmpty || !model.canDelete)
-            .help(model.canDelete ? "Delete the selected photos from Flickr" : "Reconnect with delete access to remove photos")
-        }
-
-        ToolbarItem {
-            Button {
-                showInspector.toggle()
-            } label: {
-                Label("Inspector", systemImage: "sidebar.trailing")
-            }
-        }
-    }
-
-    // MARK: - Empty states
-
-    private var setupPrompt: some View {
-        ContentUnavailableView {
-            Label("Add your Flickr API key", systemImage: "key")
-        } description: {
-            Text("Flickrino needs the API key and shared secret from your Flickr app to talk to your account.")
-        } actions: {
-            Button("Open Settings") { openSettings() }
-                .buttonStyle(.borderedProminent)
-            Link("Get a key from Flickr", destination: URL(string: "https://www.flickr.com/services/apps/create/")!)
         }
     }
 
-    private var connectPrompt: some View {
-        ContentUnavailableView {
-            Label("Connect your Flickr account", systemImage: "person.crop.circle.badge.plus")
-        } description: {
-            Text("Sign in through Flickr so Flickrino can see your photos, including private ones.")
-        } actions: {
-            Button("Connect to Flickr") { sheet = .connect }
-                .buttonStyle(.borderedProminent)
+    private var deleteHelpText: String {
+        if !model.canDelete {
+            return "Reconnect with delete access to remove photos"
         }
+        if model.source.isWorkspace {
+            return "Switch to a photo grid view to delete selected photos"
+        }
+        return "Delete the selected photos from Flickr"
     }
+}
 
-    // MARK: - Chrome
+/// Isolates `.searchable` text binding so typing in the toolbar search field does not
+/// re-evaluate `RootView` or the `NavigationSplitView` chrome.
+private struct RootSearchField: ViewModifier {
+    @Environment(AppModel.self) private var model
 
-    @ViewBuilder
-    private var backgroundQueueBar: some View {
+    func body(content: Content) -> some View {
+        @Bindable var model = model
+        content
+            .searchable(
+                text: $model.searchText,
+                placement: .toolbar,
+                prompt: model.isLocalIndexReady
+                    ? "Search titles, tags, camera:nikon, is:untagged…"
+                    : "Search your photos"
+            )
+            .onChange(of: model.searchText) { model.searchTextChanged() }
+            .onSubmit(of: .search) { model.runSearch() }
+    }
+}
+
+/// Isolates high-frequency `VisionQueue` counter updates from `RootView`.
+private struct RootBackgroundQueueBar: View {
+    @Environment(AppModel.self) private var model
+
+    var body: some View {
         let queue = model.visionQueue
         if queue.isRunning && model.source != .aiQueue {
             HStack(spacing: 10) {
@@ -294,9 +367,13 @@ struct RootView: View {
             .overlay(alignment: .top) { Divider() }
         }
     }
+}
 
-    @ViewBuilder
-    private var bannerView: some View {
+/// Isolates transient status banners from `RootView`.
+private struct RootBannerOverlay: View {
+    @Environment(AppModel.self) private var model
+
+    var body: some View {
         if let banner = model.banner {
             HStack(spacing: 10) {
                 Image(systemName: icon(for: banner.kind))
@@ -329,23 +406,6 @@ struct RootView: View {
         }
     }
 
-    @ViewBuilder
-    private var busyOverlay: some View {
-        if let message = model.busyMessage {
-            VStack(spacing: 12) {
-                if let progress = model.progress {
-                    ProgressView(value: progress).frame(width: 200)
-                } else {
-                    ProgressView()
-                }
-                Text(message).font(.callout)
-            }
-            .padding(24)
-            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12))
-            .shadow(radius: 20)
-        }
-    }
-
     private func icon(for kind: Banner.Kind) -> String {
         switch kind {
         case .info: return "info.circle.fill"
@@ -360,5 +420,42 @@ struct RootView: View {
         case .success: return .green
         case .failure: return .orange
         }
+    }
+}
+
+/// Isolates high-frequency `ActivityProgressStore` progress ticks from `RootView`.
+private struct RootBusyOverlay: View {
+    @Environment(ActivityProgressStore.self) private var activity
+
+    var body: some View {
+        if let message = activity.busyMessage {
+            VStack(spacing: 12) {
+                if let progress = activity.progress {
+                    ProgressView(value: progress).frame(width: 200)
+                } else {
+                    ProgressView()
+                }
+                Text(message).font(.callout)
+            }
+            .padding(24)
+            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12))
+            .shadow(radius: 20)
+        }
+    }
+}
+
+/// Isolates Lightbox presentation state from `RootView`.
+private struct RootLightboxOverlay: View {
+    @Environment(AppModel.self) private var model
+
+    var body: some View {
+        let isPresented = model.lightboxPhotoID != nil
+        ZStack {
+            if isPresented {
+                LightboxView()
+                    .transition(.opacity)
+            }
+        }
+        .animation(.easeInOut(duration: 0.14), value: isPresented)
     }
 }

@@ -8,6 +8,91 @@ public struct DownloadResult: Sendable {
     public var succeeded: Bool { fileURL != nil }
 }
 
+/// Where a photo or video's bytes come from, and how to name what arrives.
+///
+/// Every still URL Flickr returns for a video, `url_o` included, is only its poster frame, so videos
+/// must resolve through `getSizes`. Saving the poster as if it were the video would silently lose it.
+struct DownloadSource: Sendable, Equatable {
+    let url: URL
+    /// True when `url` is a video stream rather than a still image.
+    let isVideoStream: Bool
+
+    private static let videoExtensions: Set<String> = ["mp4", "m4v", "mov", "avi", "mpg", "mpeg", "wmv", "3gp", "webm", "mkv"]
+
+    /// True when an export of `photo` at `size` should be a video file. The two small sizes
+    /// are previews, for which the poster frame is what was asked for.
+    static func expectsVideo(_ photo: Photo, size: PhotoSize) -> Bool {
+        guard photo.media.lowercased() == "video" else { return false }
+        switch size {
+        case .original, .large, .medium: return true
+        case .small, .thumbnail: return false
+        }
+    }
+
+    static func isVideoFile(_ url: URL) -> Bool {
+        videoExtensions.contains(url.pathExtension.lowercased())
+    }
+
+    static func resolve(client: FlickrClient, photo: Photo, size: PhotoSize) async throws -> DownloadSource {
+        if expectsVideo(photo, size: size) {
+            let entries = try await client.sizeEntries(for: photo.id)
+            guard let url = FlickrClient.selectVideoDownloadURL(from: entries, original: size == .original) else {
+                throw FlickrError.malformedResponse("no downloadable video stream for \(photo.id)")
+            }
+            return DownloadSource(url: url, isVideoStream: true)
+        }
+
+        if let direct = photo.url(size: size), URLValidator.isValidFlickrMediaURL(direct) {
+            return DownloadSource(url: direct, isVideoStream: false)
+        }
+
+        // `getSizes` is the reliable path to originals: the constructed URL needs an
+        // original secret that `extras` only sometimes provides.
+        let stills = try await client.sizeEntries(for: photo.id).compactMap { entry -> (label: String, url: URL)? in
+            guard entry.media.lowercased() != "video",
+                  let url = URL(string: entry.source),
+                  URLValidator.isValidFlickrMediaURL(url) else { return nil }
+            return (entry.label, url)
+        }
+        let preferred: [String]
+        switch size {
+        case .original: preferred = ["Original", "Large 2048", "Large 1600", "Large"]
+        case .large: preferred = ["Large", "Large 1600", "Medium 800", "Medium"]
+        case .medium: preferred = ["Medium 640", "Medium", "Small 320"]
+        case .small: preferred = ["Small 320", "Small", "Thumbnail"]
+        case .thumbnail: preferred = ["Large Square", "Square", "Thumbnail"]
+        }
+        for label in preferred {
+            if let match = stills.first(where: { $0.label == label }) {
+                return DownloadSource(url: match.url, isVideoStream: false)
+            }
+        }
+        guard let largest = stills.last else {
+            throw FlickrError.malformedResponse("no valid downloadable size for photo \(photo.id)")
+        }
+        return DownloadSource(url: largest.url, isVideoStream: false)
+    }
+
+    /// Whether a redirect target may supply the bytes.
+    func allows(_ finalURL: URL) -> Bool {
+        isVideoStream ? URLValidator.isValidFlickrVideoURL(finalURL) : URLValidator.isValidFlickrMediaURL(finalURL)
+    }
+
+    /// Flickr's video URLs (`…/play/orig/<secret>/`) carry no extension, so the type has to come
+    /// from the redirect target or the response headers.
+    func fileExtension(for response: URLResponse) -> String {
+        guard isVideoStream else {
+            return SecureFileIO.sanitizedExtension(url.pathExtension, fallback: "jpg")
+        }
+        let suggested = response.suggestedFilename.map { ($0 as NSString).pathExtension }
+        for candidate in [response.url?.pathExtension, suggested, url.pathExtension].compactMap({ $0?.lowercased() })
+        where Self.videoExtensions.contains(candidate) {
+            return candidate
+        }
+        return response.mimeType?.lowercased() == "video/quicktime" ? "mov" : "mp4"
+    }
+}
+
 public actor Downloader {
     private let client: FlickrClient
 
@@ -36,15 +121,11 @@ public actor Downloader {
     private func downloadOne(_ photo: Photo, size: PhotoSize, into directory: URL) async -> DownloadResult {
         do {
             try Task.checkCancellation()
-            let isVideo = photo.media.lowercased() == "video"
-            let url = try await resolveURL(for: photo, size: size, isVideo: isVideo)
-            guard Self.isAllowedDownloadURL(url, isVideo: isVideo) else {
-                return DownloadResult(photo: photo, fileURL: nil, error: "Untrusted download URL")
-            }
+            let source = try await DownloadSource.resolve(client: client, photo: photo, size: size)
 
-            let (temp, response) = try await client.session.download(from: url)
+            let (temp, response) = try await client.downloadSession.download(from: source.url)
             do {
-                if let finalURL = response.url, !Self.isAllowedDownloadURL(finalURL, isVideo: isVideo) {
+                if let finalURL = response.url, !source.allows(finalURL) {
                     try? FileManager.default.removeItem(at: temp)
                     return DownloadResult(photo: photo, fileURL: nil, error: "Blocked redirect to untrusted host")
                 }
@@ -53,7 +134,11 @@ public actor Downloader {
                     return DownloadResult(photo: photo, fileURL: nil, error: "HTTP \(http.statusCode)")
                 }
 
-                let destination = try uniqueDestination(for: photo, url: url, in: directory)
+                let destination = try uniqueDestination(
+                    for: photo,
+                    extension: source.fileExtension(for: response),
+                    in: directory
+                )
                 guard !Self.isSymlink(destination), SecureFileIO.isContained(destination, inside: directory) else {
                     try? FileManager.default.removeItem(at: temp)
                     return DownloadResult(photo: photo, fileURL: nil, error: "Unsafe destination path")
@@ -65,14 +150,10 @@ public actor Downloader {
                 throw error
             }
         } catch is CancellationError {
-            return DownloadResult(photo: photo, fileURL: nil, error: "Cancelled")
+            return DownloadResult(photo: photo, fileURL: nil, error: "Canceled")
         } catch {
             return DownloadResult(photo: photo, fileURL: nil, error: error.localizedDescription)
         }
-    }
-
-    private static func isAllowedDownloadURL(_ url: URL, isVideo: Bool) -> Bool {
-        isVideo ? URLValidator.isValidFlickrVideoURL(url) : URLValidator.isValidFlickrMediaURL(url)
     }
 
     private static func isSymlink(_ url: URL) -> Bool {
@@ -82,41 +163,9 @@ public actor Downloader {
         return type == .typeSymbolicLink
     }
 
-    /// `getSizes` is the reliable path to originals — the constructed URL needs an
-    /// original secret that `extras` only sometimes provides.
-    private func resolveURL(for photo: Photo, size: PhotoSize, isVideo: Bool) async throws -> URL {
-        if let direct = photo.url(size: size), Self.isAllowedDownloadURL(direct, isVideo: isVideo) {
-            return direct
-        }
-
-        let available = try await client.sizes(for: photo.id)
-        let preferred: [String]
-        switch size {
-        case .original: preferred = ["Original", "Large 2048", "Large 1600", "Large"]
-        case .large: preferred = ["Large", "Large 1600", "Medium 800", "Medium"]
-        case .medium: preferred = ["Medium 640", "Medium", "Small 320"]
-        case .small: preferred = ["Small 320", "Small", "Thumbnail"]
-        case .thumbnail: preferred = ["Large Square", "Square", "Thumbnail"]
-        }
-        for label in preferred {
-            if let match = available.first(where: { $0.label == label }),
-               let url = URL(string: match.url),
-               Self.isAllowedDownloadURL(url, isVideo: isVideo) {
-                return url
-            }
-        }
-        if let fallback = available.reversed().compactMap({ URL(string: $0.url) }).first(where: {
-            Self.isAllowedDownloadURL($0, isVideo: isVideo)
-        }) {
-            return fallback
-        }
-        throw FlickrError.malformedResponse("no valid downloadable size for photo \(photo.id)")
-    }
-
     /// Names files by title where possible, falling back to the sanitized photo ID, and never
     /// clobbers an existing file or follows a symlink outside `directory`.
-    private func uniqueDestination(for photo: Photo, url: URL, in directory: URL) throws -> URL {
-        let ext = SecureFileIO.sanitizedExtension(url.pathExtension, fallback: "jpg")
+    private func uniqueDestination(for photo: Photo, extension ext: String, in directory: URL) throws -> URL {
         let safeID = SecureFileIO.sanitizedIdentifier(photo.id, fallback: "photo")
         let sanitized = photo.title
             .replacingOccurrences(of: "/", with: "-")

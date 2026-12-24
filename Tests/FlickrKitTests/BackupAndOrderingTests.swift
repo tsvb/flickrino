@@ -355,4 +355,86 @@ struct BackupAndOrderingTests {
         #expect(!cleanName.contains(".."))
         #expect(!cleanName.contains("?"))
     }
+
+    @Test("File transfers get a long deadline while REST calls keep a short one")
+    func transferSessionsAllowLongRunningFiles() {
+        let client = FlickrClient(app: FlickrAppCredentials(key: "k", secret: "s"))
+        #expect(client.session.configuration.timeoutIntervalForResource == 300)
+        #expect(client.downloadSession.configuration.timeoutIntervalForResource >= 6 * 60 * 60)
+        #expect(client.uploadSession.configuration.timeoutIntervalForResource >= 6 * 60 * 60)
+    }
+
+    @Test("BackupExporter saves the video stream, replaces a poster-only backup, and then skips it")
+    func backupExportsVideoStreamInsteadOfPoster() async throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory
+            .appendingPathComponent("flickrino-video-backup-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: root) }
+
+        let video = Photo(
+            id: "700",
+            ownerID: "u1",
+            secret: "s",
+            server: "1",
+            title: "Clip",
+            media: "video",
+            urls: ["o": "https://live.staticflickr.com/1/700_o.jpg", "l": "https://live.staticflickr.com/1/700_b.jpg"]
+        )
+        // What an earlier version left behind.
+        let poster = root.appendingPathComponent("Clip_700.jpg")
+        try Data([0xFF, 0xD8]).write(to: poster)
+
+        let downloads = Mutex<[String]>([])
+        let session = BackupMockURLProtocol.makeSession { request in
+            let url = request.url!
+            if url.absoluteString.contains("flickr.photos.getSizes") {
+                let body = #"{"stat":"ok","sizes":{"size":[{"label":"Original","source":"https://live.staticflickr.com/1/700_o.jpg","width":1920,"height":1080,"media":"photo"},{"label":"1080p","source":"https://www.flickr.com/photos/u1/700/play/1080p/s/","width":1920,"height":1080,"media":"video"},{"label":"Video Original","source":"https://www.flickr.com/photos/u1/700/play/orig/s/","width":1920,"height":1080,"media":"video"}]}}"#
+                return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data(body.utf8))
+            }
+            downloads.withLock { $0.append(url.path) }
+            let headers = ["Content-Type": "video/quicktime"]
+            return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: headers)!, Data([1, 2, 3, 4]))
+        }
+        let client = FlickrClient(
+            app: FlickrAppCredentials(key: "k", secret: "s"),
+            token: FlickrAccessToken(token: "t", secret: "ts", userID: "u1", username: "u", fullName: "U"),
+            session: session
+        )
+        let plan = [BackupPlanItem(photo: video, folders: [""], albumNames: [])]
+        let options = BackupOptions(size: .original, skipExisting: true, writeJSONSidecars: false, writeManifest: false)
+
+        let first = await BackupExporter(client: client).export(plan: plan, into: root, options: options) { _ in }
+        #expect(first.downloaded == 1)
+        #expect(first.skipped == 0)
+        #expect(downloads.withLock { $0 }.count == 1)
+        #expect(downloads.withLock { $0 }.first?.contains("/play/orig/") == true)
+        #expect(try Data(contentsOf: root.appendingPathComponent("Clip_700.mov")) == Data([1, 2, 3, 4]))
+        #expect(fm.fileExists(atPath: poster.path))
+
+        let second = await BackupExporter(client: client).export(plan: plan, into: root, options: options) { _ in }
+        #expect(second.skipped == 1)
+        #expect(second.downloaded == 0)
+        #expect(downloads.withLock { $0 }.count == 1)
+    }
+
+    @Test("A video with no downloadable stream fails instead of saving its poster")
+    func backupFailsWhenVideoStreamIsMissing() async throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("flickrino-video-missing-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let session = BackupMockURLProtocol.makeSession { request in
+            let body = #"{"stat":"ok","sizes":{"size":[{"label":"Original","source":"https://live.staticflickr.com/1/701_o.jpg","width":10,"height":10,"media":"photo"}]}}"#
+            return (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data(body.utf8))
+        }
+        let client = FlickrClient(app: FlickrAppCredentials(key: "k", secret: "s"), session: session)
+        let video = Photo(id: "701", title: "Clip", media: "video", urls: ["o": "https://live.staticflickr.com/1/701_o.jpg"])
+        let summary = await BackupExporter(client: client).export(
+            plan: [BackupPlanItem(photo: video, folders: [""], albumNames: [])],
+            into: root,
+            options: BackupOptions(writeJSONSidecars: false, writeManifest: false)
+        ) { _ in }
+        #expect(summary.downloaded == 0)
+        #expect(summary.failures.count == 1)
+    }
 }

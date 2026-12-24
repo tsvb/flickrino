@@ -11,7 +11,7 @@ struct VisionExecutionContext: Sendable {
 /// Shared plumbing for single and batch AI vision analysis across all providers
 /// (Apple On-Device, Apple Private Cloud Compute, Google Gemini, Anthropic Claude, and Open-Weight Local).
 enum VisionRunner {
-    static let cancelledErrorMessage = "Cancelled"
+    static let cancelledErrorMessage = "Canceled"
 
     static func isCancellationResult(_ result: VisionResult) -> Bool {
         result.analysis == nil && result.error == cancelledErrorMessage

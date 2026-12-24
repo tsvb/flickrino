@@ -10,7 +10,12 @@ public struct FlickrClient: Sendable {
     public var token: FlickrAccessToken?
     public var permission: FlickrPermission
 
+    /// Short REST calls. Its overall deadline is far too tight for moving whole files.
     let session: URLSession
+    /// Originals and video streams: long deadline, redirects allowed within Flickr's media hosts.
+    let downloadSession: URLSession
+    /// Photo and video uploads: long deadline, no redirects.
+    let uploadSession: URLSession
 
     private static let retryableURLErrorCodes: Set<URLError.Code> = [
         .timedOut,
@@ -19,16 +24,19 @@ public struct FlickrClient: Sendable {
         .dnsLookupFailed,
     ]
 
+    /// - Parameter session: when supplied (tests), carries REST calls and file transfers alike.
     public init(
         app: FlickrAppCredentials,
         token: FlickrAccessToken? = nil,
         permission: FlickrPermission = .read,
-        session: URLSession = HardenedSession.api
+        session: URLSession? = nil
     ) {
         self.app = app
         self.token = token
         self.permission = permission
-        self.session = session
+        self.session = session ?? HardenedSession.api
+        self.downloadSession = session ?? HardenedSession.download
+        self.uploadSession = session ?? HardenedSession.upload
     }
 
     public var isAuthenticated: Bool { token != nil }

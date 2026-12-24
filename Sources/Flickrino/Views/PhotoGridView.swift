@@ -1,6 +1,13 @@
 import FlickrKit
 import SwiftUI
 
+private extension PhotoSource {
+    var isAlbum: Bool {
+        if case .album = self { return true }
+        return false
+    }
+}
+
 struct PhotoGridView: View {
     @Environment(AppModel.self) private var model
     @AppStorage("flickrino.thumbnailSize") private var thumbnailSize: Double = 150
@@ -11,12 +18,25 @@ struct PhotoGridView: View {
     @State private var dropTargetPhotoID: String?
     @State private var gridWidth: CGFloat = 800
     @State private var suggestedShoots: [PhotoShoot] = []
+    @State private var prefetchCoalesceTask: Task<Void, Never>?
+    @State private var pendingPrefetchMaxIndex: Int?
+    @State private var requestedLoadMoreAtCount: Int?
+    @State private var pendingAlbumRemoval: PendingAlbumRemoval?
+    @State private var showRemoveFromAlbumConfirmation = false
     @FocusState private var isGridFocused: Bool
 
     var onRequestDelete: () -> Void = {}
 
+    private struct PendingAlbumRemoval {
+        let album: Album
+        let photoIDs: Set<String>
+    }
+
     private var canReorderInAlbum: Bool {
-        model.albumForCurrentSource != nil && model.filter.sort == nil && model.canWrite
+        model.canWrite
+            && !model.filter.isActive
+            && (model.isLocalIndexReady || model.photos.count == model.totalPhotos)
+            && model.source.isAlbum
     }
 
     private var columns: [GridItem] {
@@ -70,6 +90,8 @@ struct PhotoGridView: View {
         .onChange(of: model.source) {
             anchorPhotoID = nil
             cursorPhotoID = nil
+            requestedLoadMoreAtCount = nil
+            cancelCoalescedPrefetch()
         }
         .task(id: shootRefreshKey) {
             await refreshSuggestedShoots()
@@ -77,6 +99,40 @@ struct PhotoGridView: View {
         .onChange(of: model.filter) {
             anchorPhotoID = nil
             cursorPhotoID = nil
+            requestedLoadMoreAtCount = nil
+            cancelCoalescedPrefetch()
+        }
+        .onChange(of: model.photos.count) {
+            requestedLoadMoreAtCount = nil
+        }
+        .onChange(of: model.isLoadingMore) { _, loading in
+            if !loading {
+                requestedLoadMoreAtCount = nil
+            }
+        }
+        .onDisappear {
+            cancelCoalescedPrefetch()
+            ImageStore.shared.cancelPrefetch(scope: .grid)
+        }
+        .confirmationDialog(
+            "Remove \(pendingAlbumRemoval?.photoIDs.count ?? 0) photo\((pendingAlbumRemoval?.photoIDs.count ?? 0) == 1 ? "" : "s") from \u{201C}\(pendingAlbumRemoval?.album.title ?? "")\u{201D}?",
+            isPresented: $showRemoveFromAlbumConfirmation,
+            titleVisibility: .visible
+        ) {
+            Button("Remove from Album", role: .destructive) {
+                let pending = pendingAlbumRemoval
+                pendingAlbumRemoval = nil
+                guard let pending,
+                      model.source == .album(pending.album.id),
+                      !pending.photoIDs.isEmpty else { return }
+                model.selection = pending.photoIDs
+                Task { await model.removeSelectedFromCurrentAlbum() }
+            }
+            Button("Cancel", role: .cancel) {
+                pendingAlbumRemoval = nil
+            }
+        } message: {
+            Text("The photos will stay in your photostream and any other albums they belong to.")
         }
         .onChange(of: model.lightboxPhotoID) { _, newValue in
             // Restore grid keyboard focus as soon as the Lightbox closes.
@@ -101,13 +157,18 @@ struct PhotoGridView: View {
     }
 
     private var shootRefreshKey: String {
-        guard model.source == .notInAlbum else { return "off" }
-        return "\(model.photos.count)-\(model.totalPhotos)-\(shootGapHours)-\(model.indexStats.placeIndexedCount)"
+        guard model.source == .notInAlbum, showSuggestedShoots else { return "off" }
+        if model.isLocalIndexReady {
+            return "local-\(model.totalPhotos)-\(shootGapHours)-\(model.indexStats.placeIndexedCount)"
+        }
+        return "remote-\(model.photos.count)-\(model.totalPhotos)-\(shootGapHours)"
     }
 
     private func refreshSuggestedShoots() async {
-        guard model.source == .notInAlbum else {
-            suggestedShoots = []
+        guard model.source == .notInAlbum, showSuggestedShoots else {
+            if model.source != .notInAlbum {
+                suggestedShoots = []
+            }
             return
         }
         let opts = ShootClusterer.Options(
@@ -115,13 +176,21 @@ struct PhotoGridView: View {
             maxLocationJumpKm: 40.0,
             minPhotosPerShoot: 3
         )
-        suggestedShoots = await model.suggestedUnfiledShoots(options: opts)
+        let shoots = await model.suggestedUnfiledShoots(options: opts)
+        guard !Task.isCancelled else { return }
+        suggestedShoots = shoots
+    }
+
+    private func cancelCoalescedPrefetch() {
+        prefetchCoalesceTask?.cancel()
+        prefetchCoalesceTask = nil
+        pendingPrefetchMaxIndex = nil
     }
 
     private var grid: some View {
         ScrollViewReader { proxy in
             ScrollView {
-                if model.source == .notInAlbum && !suggestedShoots.isEmpty {
+                if model.source == .notInAlbum && (!showSuggestedShoots || !suggestedShoots.isEmpty) {
                     suggestedShootsStrip
                 }
 
@@ -144,13 +213,12 @@ struct PhotoGridView: View {
                                 model.openLightbox(for: photo.id)
                             }
                         )
-                        .draggable(AppModel.encodeDragPayload(dragPhotoIDs(for: photo))) {
+                        .draggable(PhotoDragPayload(photoIDs: dragPhotoIDs(for: photo))) {
                             dragPreview(for: photo)
                         }
-                        .dropDestination(for: String.self) { items, _ in
+                        .dropDestination(for: PhotoDragPayload.self) { payloads, _ in
                             guard canReorderInAlbum,
-                                  let raw = items.first,
-                                  let ids = AppModel.decodeDragPayload(raw) else { return false }
+                                  let ids = PhotoDragPayload.validatedIDs(from: payloads) else { return false }
                             Task { await model.reorderCurrentAlbum(moving: ids, before: photo.id) }
                             return true
                         } isTargeted: { targeted in
@@ -168,7 +236,7 @@ struct PhotoGridView: View {
                     ProgressView().padding(.bottom, 16)
                 } else if model.page < model.totalPages {
                     Button("Load more") {
-                        Task { await model.loadPhotos(reset: false) }
+                        model.schedulePhotoLoad(reset: false)
                     }
                     .padding(.bottom, 16)
                 }
@@ -220,10 +288,10 @@ struct PhotoGridView: View {
 
         let currentIndex: Int
         if let cursorID = cursorPhotoID,
-           let idx = model.photos.firstIndex(where: { $0.id == cursorID }) {
+           let idx = model.photoIndex(for: cursorID) {
             currentIndex = idx
         } else if let selectedID = model.singleSelectedPhoto?.id ?? model.selectedPhotos.last?.id,
-                  let idx = model.photos.firstIndex(where: { $0.id == selectedID }) {
+                  let idx = model.photoIndex(for: selectedID) {
             currentIndex = idx
         } else {
             let first = model.photos[0]
@@ -240,7 +308,7 @@ struct PhotoGridView: View {
 
         if extend,
            let anchorID = anchorPhotoID,
-           let anchorIdx = model.photos.firstIndex(where: { $0.id == anchorID }) {
+           let anchorIdx = model.photoIndex(for: anchorID) {
             let range = anchorIdx <= targetIndex ? anchorIdx...targetIndex : targetIndex...anchorIdx
             model.selection = Set(model.photos[range].map(\.id))
         } else {
@@ -254,28 +322,51 @@ struct PhotoGridView: View {
     }
 
     private func handleAppear(photo: Photo) {
-        guard let index = model.photos.firstIndex(where: { $0.id == photo.id }) else { return }
+        guard let index = model.photoIndex(for: photo.id) else { return }
 
-        // Prefetch upcoming thumbnails ahead of the viewport so scrolling feels effortless.
-        let prefetchStart = index + 12
-        let prefetchEnd = min(model.photos.count, prefetchStart + 24)
-        if prefetchStart < prefetchEnd {
-            let size = preferredGridSize
-            let urls = model.photos[prefetchStart..<prefetchEnd].compactMap { $0.url(size: size) }
-            ImageStore.shared.prefetch(urls: urls, maxPixelSize: preferredMaxPixels)
+        // Coalesce viewport scroll prefetching into a single ~40ms batch rather than
+        // cancelling and restarting prefetch on every appearing cell.
+        if let currentMax = pendingPrefetchMaxIndex {
+            if index > currentMax {
+                pendingPrefetchMaxIndex = index
+            }
+        } else {
+            pendingPrefetchMaxIndex = index
+        }
+        if prefetchCoalesceTask == nil {
+            prefetchCoalesceTask = Task {
+                try? await Task.sleep(for: .milliseconds(40))
+                defer {
+                    prefetchCoalesceTask = nil
+                    pendingPrefetchMaxIndex = nil
+                }
+                guard !Task.isCancelled, let maxIndex = pendingPrefetchMaxIndex else { return }
+                let prefetchStart = maxIndex + 12
+                let prefetchEnd = min(model.photos.count, prefetchStart + 24)
+                guard prefetchStart < prefetchEnd else { return }
+                let size = preferredGridSize
+                let maxPixels = preferredMaxPixels
+                let urls = model.photos[prefetchStart..<prefetchEnd].compactMap { $0.url(size: size) }
+                ImageStore.shared.prefetch(urls: urls, maxPixelSize: maxPixels, scope: .grid)
+            }
         }
 
         // Page in more well before the user reaches the bottom (and resilient to short pages).
         let threshold = max(0, model.photos.count - 24)
-        if index >= threshold, model.page < model.totalPages, !model.isLoadingMore {
-            Task { await model.loadPhotos(reset: false) }
+        if index >= threshold,
+           model.page < model.totalPages,
+           !model.isLoadingMore,
+           !model.isLoadingPhotos,
+           requestedLoadMoreAtCount != model.photos.count {
+            requestedLoadMoreAtCount = model.photos.count
+            model.schedulePhotoLoad(reset: false)
         }
     }
 
     /// Plain click selects, ⌘-click toggles, ⇧-click extends from the last anchor —
     /// the same conventions as Finder.
     private func handleTap(photo: Photo) {
-        guard let index = model.photos.firstIndex(where: { $0.id == photo.id }) else { return }
+        guard let index = model.photoIndex(for: photo.id) else { return }
         let modifiers = NSEvent.modifierFlags
 
         if modifiers.contains(.command) {
@@ -288,11 +379,9 @@ struct PhotoGridView: View {
             }
         } else if modifiers.contains(.shift),
                   let anchorID = anchorPhotoID,
-                  let anchor = model.photos.firstIndex(where: { $0.id == anchorID }) {
+                  let anchor = model.photoIndex(for: anchorID) {
             let range = anchor <= index ? anchor...index : index...anchor
-            for position in range {
-                model.selection.insert(model.photos[position].id)
-            }
+            model.selection.formUnion(model.photos[range].map(\.id))
             cursorPhotoID = photo.id
         } else {
             model.selection = [photo.id]
@@ -306,9 +395,10 @@ struct PhotoGridView: View {
         Button("View Full Size") {
             model.openLightbox(for: photo.id)
         }
-        if model.selectedPhotos.count >= 2 {
+        if model.selection.count >= 2 {
             Button("Compare Side-by-Side") {
                 let chosen = model.selectedPhotos
+                guard chosen.count >= 2 else { return }
                 model.openLightboxCompare(primaryID: chosen[0].id, secondaryID: chosen[1].id, in: chosen)
             }
         }
@@ -337,7 +427,13 @@ struct PhotoGridView: View {
             .disabled(!model.canWrite)
             Button("Remove from This Album", role: .destructive) {
                 if !model.selection.contains(photo.id) { model.selection = [photo.id] }
-                Task { await model.removeSelectedFromCurrentAlbum() }
+                let targets = model.selection
+                if targets.count > 1 {
+                    pendingAlbumRemoval = PendingAlbumRemoval(album: album, photoIDs: targets)
+                    showRemoveFromAlbumConfirmation = true
+                } else {
+                    Task { await model.removeSelectedFromCurrentAlbum() }
+                }
             }
             .disabled(!model.canWrite)
         }
@@ -351,7 +447,9 @@ struct PhotoGridView: View {
     }
 
     private func dragPreview(for photo: Photo) -> some View {
-        let count = dragPhotoIDs(for: photo).count
+        let count = (model.selection.contains(photo.id) && model.selection.count > 1)
+            ? model.selection.count
+            : 1
         return HStack(spacing: 8) {
             RemoteImage(url: photo.url(size: .thumbnail), maxPixelSize: 160)
                 .frame(width: 44, height: 44)
@@ -377,9 +475,10 @@ struct PhotoGridView: View {
                 Button("Quick Look") { model.openLightbox() }
                     .buttonStyle(.link)
                     .help("View selected photo full size (Space)")
-                if model.selectedPhotos.count >= 2 {
+                if model.selection.count >= 2 {
                     Button("Compare 2-Up") {
                         let chosen = model.selectedPhotos
+                        guard chosen.count >= 2 else { return }
                         model.openLightboxCompare(primaryID: chosen[0].id, secondaryID: chosen[1].id, in: chosen)
                     }
                     .buttonStyle(.link)
@@ -418,7 +517,9 @@ struct PhotoGridView: View {
                             .font(.caption2.weight(.semibold))
                             .foregroundStyle(.secondary)
                         Label(
-                            "Suggested Shoots (\(suggestedShoots.count))",
+                            showSuggestedShoots || !suggestedShoots.isEmpty
+                                ? "Suggested Shoots (\(suggestedShoots.count))"
+                                : "Suggested Shoots",
                             systemImage: "sparkles.rectangle.stack"
                         )
                         .font(.callout.weight(.semibold))

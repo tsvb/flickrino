@@ -1,24 +1,32 @@
 import AppKit
 import Charts
 import FlickrKit
+import Observation
 import SwiftUI
 import UniformTypeIdentifiers
+
+@MainActor
+@Observable
+private final class ExifFetchProgress {
+    var isFetching = false
+    var fetched = 0
+    var total = 0
+}
 
 /// Main-window interactive library analytics workspace (no blocking modal sheet).
 struct AnalyticsView: View {
     @Environment(AppModel.self) private var model
 
-    @State private var scopeChoice = ScopeChoice.library
-    @State private var analyzedPhotos: [Photo] = []
-    @State private var cachedExif: [String: [ExifEntry]] = [:]
+    @State private var scopeChoice: ScopeChoice?
+    @State private var analyzedCount = 0
     @State private var analysis: LibraryAnalysis?
     @State private var missingExifCount = 0
     @State private var isLoadingScope = true
-    @State private var isFetchingExif = false
-    @State private var fetched = 0
-    @State private var totalToFetch = 0
+    @State private var isExportingCSV = false
     @State private var topPhotosMode = TopMode.views
     @State private var runTask: Task<Void, Never>?
+    @State private var exportTask: Task<Void, Never>?
+    @State private var exifProgress = ExifFetchProgress()
 
     enum ScopeChoice: String, CaseIterable, Identifiable {
         case library = "Entire Library"
@@ -33,9 +41,13 @@ struct AnalyticsView: View {
         var id: String { rawValue }
     }
 
+    private var activeScope: ScopeChoice {
+        scopeChoice ?? defaultScopeChoice()
+    }
+
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 20) {
+            LazyVStack(alignment: .leading, spacing: 20) {
                 header
 
                 if isLoadingScope {
@@ -93,18 +105,27 @@ struct AnalyticsView: View {
         }
         .background(Color(nsColor: .textBackgroundColor))
         .task(id: scopeChoice) {
-            await computeInstantAnalysis()
-        }
-        .onAppear {
-            if !model.selection.isEmpty {
-                scopeChoice = .selection
-            } else if model.lastLibrarySource != .photostream {
-                scopeChoice = .lastView
-            } else {
-                scopeChoice = .library
+            if scopeChoice == nil {
+                scopeChoice = defaultScopeChoice()
+                return
             }
+            runTask?.cancel()
+            await computeInstantAnalysis(for: activeScope)
         }
-        .onDisappear { runTask?.cancel() }
+        .onDisappear {
+            runTask?.cancel()
+            exportTask?.cancel()
+        }
+    }
+
+    private func defaultScopeChoice() -> ScopeChoice {
+        if !model.selection.isEmpty {
+            return .selection
+        } else if model.lastLibrarySource != .photostream {
+            return .lastView
+        } else {
+            return .library
+        }
     }
 
     private var header: some View {
@@ -121,7 +142,10 @@ struct AnalyticsView: View {
                 }
                 Spacer()
 
-                Picker("Scope", selection: $scopeChoice) {
+                Picker("Scope", selection: Binding(
+                    get: { activeScope },
+                    set: { scopeChoice = $0 }
+                )) {
                     Text("Entire Library").tag(ScopeChoice.library)
                     if model.lastLibrarySource != .photostream {
                         Text(model.title(for: model.lastLibrarySource)).tag(ScopeChoice.lastView)
@@ -135,7 +159,10 @@ struct AnalyticsView: View {
 
                 if let analysis {
                     Menu {
-                        Button("Export Photos as CSV…") { exportCSV() }
+                        Button(isExportingCSV ? "Exporting CSV…" : "Export Photos as CSV…") {
+                            exportCSV()
+                        }
+                        .disabled(isExportingCSV)
                         Button("Export Summary as JSON…") { exportJSON(analysis) }
                     } label: {
                         Label("Export", systemImage: "square.and.arrow.up")
@@ -144,41 +171,30 @@ struct AnalyticsView: View {
                 }
             }
 
-            HStack(spacing: 10) {
-                if isFetchingExif {
-                    Button("Stop") { runTask?.cancel() }
-                        .buttonStyle(.borderedProminent)
-                    ProgressView(value: Double(fetched), total: Double(max(totalToFetch, 1)))
-                        .frame(width: 180)
-                    Text("Fetching EXIF \(fetched)/\(totalToFetch)")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                } else if missingExifCount > 0 {
-                    Button("Fetch Missing EXIF (\(missingExifCount.formatted()))") {
-                        runTask = Task { await fetchMissingExif() }
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .disabled(analyzedPhotos.isEmpty)
-                    Text("1 API call per uncached photo; cached permanently to disk & search index.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                } else if !analyzedPhotos.isEmpty {
-                    Label("All EXIF cached & indexed", systemImage: "checkmark.circle.fill")
-                        .font(.callout)
-                        .foregroundStyle(.green)
+            AnalyticsExifProgressRow(
+                progress: exifProgress,
+                missingExifCount: missingExifCount,
+                analyzedCount: analyzedCount,
+                onStartFetch: {
+                    runTask?.cancel()
+                    let targetScope = activeScope
+                    runTask = Task { await fetchMissingExif(for: targetScope) }
+                },
+                onStopFetch: {
+                    runTask?.cancel()
                 }
-            }
+            )
         }
     }
 
     private var scopeDescription: String {
-        switch scopeChoice {
+        switch activeScope {
         case .selection:
-            return "Analyzing \(analyzedPhotos.count.formatted()) selected photo\(analyzedPhotos.count == 1 ? "" : "s")"
+            return "Analyzing \(analyzedCount.formatted()) selected photo\(analyzedCount == 1 ? "" : "s")"
         case .lastView:
-            return "Analyzing \(analyzedPhotos.count.formatted()) photos in \(model.title(for: model.lastLibrarySource))"
+            return "Analyzing \(analyzedCount.formatted()) photos in \(model.title(for: model.lastLibrarySource))"
         case .library:
-            return "Analyzing all \(analyzedPhotos.count.formatted()) photos in your library"
+            return "Analyzing all \(analyzedCount.formatted()) photos in your library"
         }
     }
 
@@ -262,7 +278,7 @@ struct AnalyticsView: View {
                         HStack(spacing: 10) {
                             ForEach(items) { photo in
                                 Button {
-                                    openInLightbox(photo)
+                                    model.openLightbox(for: photo.id, in: items)
                                 } label: {
                                     VStack(alignment: .leading, spacing: 4) {
                                         RemoteImage(url: photo.url(size: .thumbnail), maxPixelSize: 320)
@@ -362,70 +378,95 @@ struct AnalyticsView: View {
         }
     }
 
-    private func computeInstantAnalysis() async {
+    private func loadPhotos(for choice: ScopeChoice) async -> [Photo] {
+        switch choice {
+        case .selection:
+            return model.selectedPhotos
+        case .lastView:
+            return await model.photosInScope(model.lastLibrarySource)
+        case .library:
+            return await model.photosInScope(.photostream)
+        }
+    }
+
+    private func computeInstantAnalysis(for choice: ScopeChoice) async {
         isLoadingScope = true
         defer { isLoadingScope = false }
 
-        let photos: [Photo]
-        switch scopeChoice {
-        case .selection:
-            photos = model.selectedPhotos
-        case .lastView:
-            photos = await model.photosInScope(model.lastLibrarySource)
-        case .library:
-            photos = await model.photosInScope(.photostream)
-        }
+        let photos = await loadPhotos(for: choice)
+        guard !Task.isCancelled else { return }
 
-        let allCached = await model.exifCache.allEntries()
-        var scopedExif: [String: [ExifEntry]] = [:]
-        var missing = 0
-        for photo in photos {
-            if let entries = allCached[photo.id] {
-                scopedExif[photo.id] = entries
-            } else {
-                missing += 1
+        let photoIDs = Set(photos.map(\.id))
+        let scopedExif = await model.exifCache.allEntries(for: photoIDs)
+        guard !Task.isCancelled else { return }
+
+        let computed = await Task.detached(priority: .userInitiated) {
+            let missing = photos.reduce(into: 0) { count, photo in
+                if scopedExif[photo.id] == nil { count += 1 }
             }
-        }
+            let result = MetadataAnalyzer.analyze(photos: photos, exif: scopedExif)
+            return (result, missing)
+        }.value
 
-        analyzedPhotos = photos
-        cachedExif = scopedExif
-        missingExifCount = missing
-        analysis = MetadataAnalyzer.analyze(photos: photos, exif: scopedExif)
+        guard !Task.isCancelled, activeScope == choice else { return }
+        analyzedCount = photos.count
+        missingExifCount = computed.1
+        analysis = computed.0
     }
 
-    private func fetchMissingExif() async {
+    private func fetchMissingExif(for choice: ScopeChoice) async {
         guard let client = model.client else { return }
-        let photos = analyzedPhotos
-        isFetchingExif = true
-        fetched = 0
-        totalToFetch = missingExifCount
+        let photos = await loadPhotos(for: choice)
+        guard !Task.isCancelled, !photos.isEmpty else { return }
+
+        exifProgress.isFetching = true
+        exifProgress.fetched = 0
+        exifProgress.total = missingExifCount
         defer {
-            isFetchingExif = false
-            runTask = nil
+            exifProgress.isFetching = false
+            if !Task.isCancelled { runTask = nil }
         }
 
+        let throttle = ExifProgressThrottle()
+        let progressBox = exifProgress
         let exif = await model.exifCache.fetch(for: photos, using: client) { done, total in
+            guard throttle.shouldEmit(done: done, total: total) else { return }
             Task { @MainActor in
-                fetched = done
-                totalToFetch = total
+                progressBox.fetched = done
+                progressBox.total = total
             }
         }
-        await model.indexExifEntries(exif)
-        cachedExif = exif
-        let allCached = await model.exifCache.allEntries()
-        missingExifCount = photos.filter { allCached[$0.id] == nil }.count
-        analysis = MetadataAnalyzer.analyze(photos: photos, exif: exif)
+        // Stop keeps whatever was fetched, so the charts are refreshed even when canceled.
+        guard activeScope == choice else { return }
+
+        // `ExifCache` already wrote the new entries and their search rows.
+        await model.refreshIndexStats()
+        let photoIDs = Set(photos.map(\.id))
+        let updatedCached = await model.exifCache.allEntries(for: photoIDs)
+        let computed = await Task.detached(priority: .userInitiated) {
+            let missing = photos.reduce(into: 0) { count, photo in
+                if updatedCached[photo.id] == nil { count += 1 }
+            }
+            let result = MetadataAnalyzer.analyze(photos: photos, exif: exif)
+            return (result, missing)
+        }.value
+
+        guard activeScope == choice else { return }
+        analyzedCount = photos.count
+        missingExifCount = computed.1
+        analysis = computed.0
     }
 
     private func quoted(_ value: String) -> String {
-        value.contains(" ") ? "\"\(value)\"" : value
-    }
-
-    private func openInLightbox(_ photo: Photo) {
-        if !model.photos.contains(where: { $0.id == photo.id }) {
-            model.photos.insert(photo, at: 0)
+        let cleaned = value
+            .replacingOccurrences(of: "\"", with: "")
+            .replacingOccurrences(of: "\0", with: "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleaned.isEmpty else { return "\"\"" }
+        if cleaned.contains(where: { $0.isWhitespace || $0 == ":" || $0 == "-" }) {
+            return "\"\(cleaned)\""
         }
-        model.openLightbox(for: photo.id)
+        return cleaned
     }
 
     private func exportCSV() {
@@ -433,12 +474,34 @@ struct AnalyticsView: View {
         panel.allowedContentTypes = [.commaSeparatedText]
         panel.nameFieldStringValue = "flickrino-library.csv"
         guard panel.runModal() == .OK, let url = panel.url else { return }
-        let csv = MetadataAnalyzer.exportCSV(photos: analyzedPhotos, exif: cachedExif)
-        do {
-            try csv.write(to: url, atomically: true, encoding: .utf8)
-            model.report("Exported \(analyzedPhotos.count.formatted()) rows to \(url.lastPathComponent).", kind: .success)
-        } catch {
-            model.report(error)
+
+        let targetScope = activeScope
+        exportTask?.cancel()
+        isExportingCSV = true
+        exportTask = Task {
+            defer { isExportingCSV = false }
+            let photos = await loadPhotos(for: targetScope)
+            guard !Task.isCancelled else { return }
+            let photoIDs = Set(photos.map(\.id))
+            let scopedExif = await model.exifCache.allEntries(for: photoIDs)
+            guard !Task.isCancelled else { return }
+
+            let result: Result<Int, Error> = await Task.detached(priority: .userInitiated) {
+                do {
+                    let csv = MetadataAnalyzer.exportCSV(photos: photos, exif: scopedExif)
+                    try csv.write(to: url, atomically: true, encoding: .utf8)
+                    return .success(photos.count)
+                } catch {
+                    return .failure(error)
+                }
+            }.value
+
+            switch result {
+            case let .success(count):
+                model.report("Exported \(count.formatted()) rows to \(url.lastPathComponent).", kind: .success)
+            case let .failure(error):
+                model.report(error)
+            }
         }
     }
 
@@ -454,5 +517,55 @@ struct AnalyticsView: View {
         } catch {
             model.report(error)
         }
+    }
+}
+
+private struct AnalyticsExifProgressRow: View {
+    let progress: ExifFetchProgress
+    let missingExifCount: Int
+    let analyzedCount: Int
+    let onStartFetch: () -> Void
+    let onStopFetch: () -> Void
+
+    var body: some View {
+        HStack(spacing: 10) {
+            if progress.isFetching {
+                Button("Stop", action: onStopFetch)
+                    .buttonStyle(.borderedProminent)
+                ProgressView(value: Double(progress.fetched), total: Double(max(progress.total, 1)))
+                    .frame(width: 180)
+                Text("Fetching EXIF \(progress.fetched)/\(progress.total)")
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.secondary)
+            } else if missingExifCount > 0 {
+                Button("Fetch Missing EXIF (\(missingExifCount.formatted()))", action: onStartFetch)
+                    .buttonStyle(.borderedProminent)
+                    .disabled(analyzedCount == 0)
+                Text("1 API call per uncached photo; cached permanently in SQLite & search index.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            } else if analyzedCount > 0 {
+                Label("All EXIF cached & indexed", systemImage: "checkmark.circle.fill")
+                    .font(.callout)
+                    .foregroundStyle(.green)
+            }
+        }
+    }
+}
+
+private final class ExifProgressThrottle: @unchecked Sendable {
+    private let lock = NSLock()
+    private var lastEmit: CFAbsoluteTime = 0
+
+    func shouldEmit(done: Int, total: Int) -> Bool {
+        if done >= total { return true }
+        let now = CFAbsoluteTimeGetCurrent()
+        lock.lock()
+        defer { lock.unlock() }
+        if now - lastEmit >= 0.1 {
+            lastEmit = now
+            return true
+        }
+        return false
     }
 }

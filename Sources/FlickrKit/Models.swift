@@ -549,6 +549,30 @@ public enum BulkMetadata {
         return result == existing ? nil : result
     }
 
+    /// Flickr's normalized form of a tag: lowercase letters and digits only ("New York" → "newyork").
+    /// Machine tags (`ns:key=value`) keep their punctuation.
+    static func normalizedTag(_ tag: String) -> String {
+        let lower = tag.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if lower.contains(":"), lower.contains("=") { return lower }
+        let letters = lower.unicodeScalars.filter(CharacterSet.alphanumerics.contains)
+        return letters.isEmpty ? lower : String(String.UnicodeScalarView(letters))
+    }
+
+    /// Computes the raw tag list to send after a removal, matching on Flickr's normalized form because
+    /// list endpoints (and so the local index) only ever report that. Untouched tags keep the
+    /// spelling the owner typed. Returns `nil` when nothing changes.
+    static func updatedRawTags(existing: [String], adding: [String], removing: [String]) -> [String]? {
+        let removeKeys = Set(removing.map(normalizedTag)).subtracting([""])
+        var result = existing.filter { !removeKeys.contains(normalizedTag($0)) }
+        var present = Set(result.map(normalizedTag))
+        for tag in adding {
+            let trimmed = tag.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty, present.insert(normalizedTag(trimmed)).inserted else { continue }
+            result.append(trimmed)
+        }
+        return result == existing ? nil : result
+    }
+
     /// Computes the updated description for a single photo under `mode`.
     /// Returns `nil` when no change is needed so callers can skip redundant API writes.
     public static func updatedDescription(

@@ -5,7 +5,7 @@ struct ConnectView: View {
     @Environment(AppModel.self) private var model
     @Environment(\.dismiss) private var dismiss
 
-    @State private var permission: FlickrPermission = .delete
+    @State private var permission: FlickrPermission = .write
     @State private var useLoopback = true
     @State private var pending: AuthService.Pending?
     @State private var verifier = ""
@@ -29,6 +29,16 @@ struct ConnectView: View {
                 }
                 .disabled(pending != nil)
 
+                if permission == .delete {
+                    Label(
+                        "Delete scope allows permanent removal of photos from Flickr. Choose Read and write unless you need in-app deletion.",
+                        systemImage: "exclamationmark.triangle.fill"
+                    )
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
+                }
+
                 Toggle("Return automatically via a local callback", isOn: $useLoopback)
                     .disabled(pending != nil)
                 Text(useLoopback
@@ -45,6 +55,7 @@ struct ConnectView: View {
                     TextField("Nine-digit code", text: $verifier)
                         .textFieldStyle(.roundedBorder)
                     Button("Finish") {
+                        authTask?.cancel()
                         authTask = Task { await finishWithCode() }
                     }
                     .disabled(verifier.trimmingCharacters(in: .whitespaces).isEmpty || isWorking)
@@ -93,6 +104,21 @@ struct ConnectView: View {
         pending = nil
     }
 
+    private func adoptAndRefresh(token: FlickrAccessToken) async {
+        status = "Verifying granted permissions…"
+        let verifyClient = FlickrClient(app: model.app, token: token, permission: permission)
+        let effectivePermission = (try? await verifyClient.checkTokenPermission()) ?? permission
+        model.adopt(token: token, permission: effectivePermission)
+        let appModel = model
+        // Detach library refresh from sheet lifecycle so dismissing ConnectView does not cancel it.
+        Task { @MainActor in
+            await appModel.refreshAll()
+        }
+        pending?.server?.stop()
+        pending = nil
+        dismiss()
+    }
+
     private func begin() async {
         pending?.server?.stop()
         pending = nil
@@ -112,19 +138,19 @@ struct ConnectView: View {
             if useLoopback {
                 status = "Waiting for you to approve in the browser…"
                 let token = try await AuthService.completeViaLoopback(app: model.app, pending: started)
-                model.adopt(token: token, permission: permission)
-                await model.refreshAll()
-                dismiss()
+                await adoptAndRefresh(token: token)
             } else {
                 status = "Approve in the browser, then paste the code Flickr shows you."
             }
         } catch is CancellationError {
             status = ""
             pending?.server?.stop()
+            pending = nil
         } catch {
-            failure = error.localizedDescription
+            failure = HardenedSession.redactSensitiveText(error.localizedDescription)
             status = ""
             pending?.server?.stop()
+            pending = nil
         }
     }
 
@@ -137,13 +163,11 @@ struct ConnectView: View {
 
         do {
             let token = try await AuthService.complete(app: model.app, pending: pending, verifier: verifier)
-            model.adopt(token: token, permission: permission)
-            await model.refreshAll()
-            dismiss()
+            await adoptAndRefresh(token: token)
         } catch is CancellationError {
             status = ""
         } catch {
-            failure = error.localizedDescription
+            failure = HardenedSession.redactSensitiveText(error.localizedDescription)
             status = ""
         }
     }

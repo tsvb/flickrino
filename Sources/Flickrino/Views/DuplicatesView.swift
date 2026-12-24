@@ -22,6 +22,13 @@ struct DuplicatesView: View {
         var id: String { rawValue }
     }
 
+    private struct GroupCounts: Equatable {
+        var all = 0
+        var exact = 0
+        var visual = 0
+        var bursts = 0
+    }
+
     @State private var scopeChoice: ScopeChoice = .library
     @State private var kindFilter: KindFilter = .all
     @State private var sensitivity: DuplicateSensitivity = .balanced
@@ -33,19 +40,10 @@ struct DuplicatesView: View {
     @State private var mergeTagsIntoKeeper = true
     @State private var mergeAlbumsIntoKeeper = true
     @State private var confirmDeleteGroup: DuplicateGroup?
-
-    private var filteredGroups: [DuplicateGroup] {
-        switch kindFilter {
-        case .all:
-            return model.duplicateGroups
-        case .exact:
-            return model.duplicateGroups.filter { $0.kind == .exactMetadata }
-        case .visual:
-            return model.duplicateGroups.filter { $0.kind == .visualDuplicate }
-        case .bursts:
-            return model.duplicateGroups.filter { $0.kind == .burst }
-        }
-    }
+    @State private var confirmTagGroup: DuplicateGroup?
+    @State private var resolvingGroupIDs: Set<String> = []
+    @State private var kindCounts = GroupCounts()
+    @State private var filteredGroups: [DuplicateGroup] = []
 
     private var activeGroup: DuplicateGroup? {
         if let id = selectedGroupID, let hit = filteredGroups.first(where: { $0.id == id }) {
@@ -65,9 +63,7 @@ struct DuplicatesView: View {
     var body: some View {
         VStack(spacing: 0) {
             controlBar
-            if model.isScanningDuplicates {
-                scanProgressBar
-            }
+            DuplicateScanProgressBanner(activity: model.activity)
             Divider()
 
             if filteredGroups.isEmpty {
@@ -94,11 +90,23 @@ struct DuplicatesView: View {
         .task(id: scopeChoice) {
             await loadScopeAndQuickScan()
         }
+        .onAppear {
+            recomputeGroupSummaries()
+        }
+        .onChange(of: model.duplicateGroups) {
+            recomputeGroupSummaries()
+        }
+        .onChange(of: kindFilter) {
+            recomputeGroupSummaries()
+        }
         .onChange(of: sensitivity) {
             reclusterWithCachedEmbeddings()
         }
         .onChange(of: includeBursts) {
             reclusterWithCachedEmbeddings()
+        }
+        .onDisappear {
+            scopePhotos = []
         }
         .confirmationDialog(
             deleteDialogTitle,
@@ -112,15 +120,15 @@ struct DuplicatesView: View {
                 let keeper = resolvedKeeper(in: group)
                 let others = group.photos.filter { $0.id != keeper.id }
                 Button("Delete \(others.count) Duplicate\(others.count == 1 ? "" : "s") Permanently", role: .destructive) {
+                    let targetGroup = group
                     confirmDeleteGroup = nil
                     Task {
-                        await model.resolveDuplicateGroup(
-                            group,
+                        await resolve(
+                            group: targetGroup,
                             keeper: keeper,
                             others: others,
-                            mergeTags: mergeTagsIntoKeeper,
-                            mergeAlbums: mergeAlbumsIntoKeeper,
-                            deleteOthers: true
+                            deleteOthers: true,
+                            flagTag: nil
                         )
                     }
                 }
@@ -135,12 +143,51 @@ struct DuplicatesView: View {
                      + ", and the other copies will be removed from Flickr permanently.")
             }
         }
+        .confirmationDialog(
+            tagDialogTitle,
+            isPresented: Binding(
+                get: { confirmTagGroup != nil },
+                set: { if !$0 { confirmTagGroup = nil } }
+            ),
+            titleVisibility: .visible
+        ) {
+            if let group = confirmTagGroup {
+                let keeper = resolvedKeeper(in: group)
+                let others = group.photos.filter { $0.id != keeper.id }
+                Button("Tag \(others.count) as duplicate") {
+                    let targetGroup = group
+                    confirmTagGroup = nil
+                    Task {
+                        await resolve(
+                            group: targetGroup,
+                            keeper: keeper,
+                            others: others,
+                            deleteOthers: false,
+                            flagTag: "duplicate"
+                        )
+                    }
+                }
+            }
+            Button("Cancel", role: .cancel) { confirmTagGroup = nil }
+        } message: {
+            if let group = confirmTagGroup {
+                let othersCount = max(0, group.photos.count - 1)
+                Text("Adds the 'duplicate' tag to \(othersCount) photos on Flickr"
+                     + (mergeTagsIntoKeeper || mergeAlbumsIntoKeeper ? " and copies their tags/albums to the keeper." : "."))
+            }
+        }
     }
 
     private var deleteDialogTitle: String {
         guard let group = confirmDeleteGroup else { return "Delete duplicates?" }
         let count = max(0, group.photos.count - 1)
         return "Keep best & delete \(count) duplicate\(count == 1 ? "" : "s") from Flickr?"
+    }
+
+    private var tagDialogTitle: String {
+        guard let group = confirmTagGroup else { return "Tag duplicates?" }
+        let count = max(0, group.photos.count - 1)
+        return "Tag \(count) duplicate\(count == 1 ? "" : "s") on Flickr?"
     }
 
     // MARK: - Top Control Bar
@@ -183,33 +230,27 @@ struct DuplicatesView: View {
                         .foregroundStyle(.secondary)
                 }
 
-                if model.isScanningDuplicates {
-                    Button("Stop", role: .cancel) {
-                        model.stopDuplicateScan()
-                    }
-                    .controlSize(.small)
-                } else {
-                    Button {
+                DuplicateScanActionButton(
+                    activity: model.activity,
+                    canScan: scopePhotos.count >= 2,
+                    onStart: {
                         model.startDuplicateScan(
                             in: scopePhotos,
                             runVisualExtraction: true,
                             options: scanOptions
                         )
-                    } label: {
-                        Label("Visual AI Scan", systemImage: "eye.circle")
+                    },
+                    onStop: {
+                        model.stopDuplicateScan()
                     }
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.small)
-                    .disabled(scopePhotos.count < 2)
-                    .help("Analyze images locally on Apple Silicon using Vision VNFeaturePrintObservation")
-                }
+                )
             }
 
             HStack(spacing: 6) {
-                filterPill(.all, count: model.duplicateGroups.count)
-                filterPill(.exact, count: model.duplicateGroups.filter { $0.kind == .exactMetadata }.count)
-                filterPill(.visual, count: model.duplicateGroups.filter { $0.kind == .visualDuplicate }.count)
-                filterPill(.bursts, count: model.duplicateGroups.filter { $0.kind == .burst }.count)
+                filterPill(.all, count: kindCounts.all)
+                filterPill(.exact, count: kindCounts.exact)
+                filterPill(.visual, count: kindCounts.visual)
+                filterPill(.bursts, count: kindCounts.bursts)
                 Spacer()
                 if !model.dismissedDuplicateGroupIDs.isEmpty {
                     Button("Reset Dismissed (\(model.dismissedDuplicateGroupIDs.count))") {
@@ -247,23 +288,6 @@ struct DuplicatesView: View {
             )
         }
         .buttonStyle(.plain)
-    }
-
-    private var scanProgressBar: some View {
-        HStack(spacing: 10) {
-            ProgressView().controlSize(.mini)
-            Text(model.duplicateScanLabel ?? "Scanning…")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-            if let progress = model.duplicateScanProgress {
-                ProgressView(value: progress)
-                    .frame(width: 180)
-            }
-            Spacer()
-        }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 6)
-        .background(Color.accentColor.opacity(0.08))
     }
 
     // MARK: - Left Group List
@@ -350,9 +374,12 @@ struct DuplicatesView: View {
     private func comparisonStage(for group: DuplicateGroup) -> some View {
         let keeper = resolvedKeeper(in: group)
         let others = group.photos.filter { $0.id != keeper.id }
-        let maxPixels = group.photos.map { ($0.originalWidth ?? 0) * ($0.originalHeight ?? 0) }.max() ?? 0
+        let maxPixels = group.photos.map {
+            Int64($0.originalWidth ?? 0) * Int64($0.originalHeight ?? 0)
+        }.max() ?? 0
         let maxViews = group.photos.map(\.views).max() ?? 0
         let maxFaves = group.photos.map(\.faves).max() ?? 0
+        let isResolving = resolvingGroupIDs.contains(group.id)
 
         return VStack(spacing: 0) {
             // Stage header
@@ -377,20 +404,21 @@ struct DuplicatesView: View {
             .background(.bar)
             Divider()
 
-            // Side-by-side candidate cards
+            // Side-by-side candidate cards (lazy so large burst clusters do not decode 50+ previews at once)
             ScrollView([.horizontal, .vertical]) {
-                HStack(alignment: .top, spacing: 14) {
+                LazyHStack(alignment: .top, spacing: 14) {
                     ForEach(group.photos) { photo in
                         let isKeeper = photo.id == keeper.id
                         let isRecommended = photo.id == group.recommendedKeeperID
                         let albums = model.duplicateAlbumMemberships[photo.id] ?? []
+                        let photoPixels = Int64(photo.originalWidth ?? 0) * Int64(photo.originalHeight ?? 0)
 
                         DuplicateCandidateCard(
                             photo: photo,
                             albums: albums,
                             isKeeper: isKeeper,
                             isRecommended: isRecommended,
-                            isBestResolution: maxPixels > 0 && ((photo.originalWidth ?? 0) * (photo.originalHeight ?? 0)) == maxPixels,
+                            isBestResolution: maxPixels > 0 && photoPixels == maxPixels,
                             isBestViews: maxViews > 0 && photo.views == maxViews,
                             isBestFaves: maxFaves > 0 && photo.faves == maxFaves,
                             onChooseKeeper: {
@@ -412,54 +440,36 @@ struct DuplicatesView: View {
             Divider()
 
             // Resolution bar
-            HStack(spacing: 12) {
-                VStack(alignment: .leading, spacing: 4) {
-                    Toggle("Copy tags from removed copies into keeper", isOn: $mergeTagsIntoKeeper)
-                    Toggle("Add keeper to albums of removed copies", isOn: $mergeAlbumsIntoKeeper)
-                }
-                .controlSize(.small)
-                .disabled(!model.canWrite)
-
-                Spacer()
-
-                Button("Not Duplicates") {
+            DuplicateResolutionBar(
+                activity: model.activity,
+                canWrite: model.canWrite,
+                canDelete: model.canDelete,
+                othersCount: others.count,
+                isResolving: isResolving,
+                mergeTagsIntoKeeper: $mergeTagsIntoKeeper,
+                mergeAlbumsIntoKeeper: $mergeAlbumsIntoKeeper,
+                onDismiss: {
                     model.dismissDuplicateGroup(group)
-                }
-                .controlSize(.regular)
-
-                Button {
-                    Task {
-                        await model.resolveDuplicateGroup(
-                            group,
-                            keeper: keeper,
-                            others: others,
-                            mergeTags: mergeTagsIntoKeeper,
-                            mergeAlbums: mergeAlbumsIntoKeeper,
-                            deleteOthers: false,
-                            flagTag: "duplicate"
-                        )
+                },
+                onTagDuplicates: {
+                    if others.count > 1 {
+                        confirmTagGroup = group
+                    } else {
+                        Task {
+                            await resolve(
+                                group: group,
+                                keeper: keeper,
+                                others: others,
+                                deleteOthers: false,
+                                flagTag: "duplicate"
+                            )
+                        }
                     }
-                } label: {
-                    Label("Tag \(others.count) as duplicate", systemImage: "tag")
-                }
-                .disabled(!model.canWrite || others.isEmpty)
-                .help("Non-destructive: merges tags/albums into keeper and tags the other copies with 'duplicate'")
-
-                Button(role: .destructive) {
+                },
+                onRequestDelete: {
                     confirmDeleteGroup = group
-                } label: {
-                    Label("Keep Best & Delete \(others.count)…", systemImage: "trash")
                 }
-                .buttonStyle(.borderedProminent)
-                .tint(.red)
-                .disabled(!model.canDelete || others.isEmpty)
-                .help(model.canDelete
-                    ? "Keep the selected best photo and permanently delete the other copies from Flickr"
-                    : "Reconnect with delete access in Settings to delete duplicates permanently")
-            }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 12)
-            .background(.bar)
+            )
         }
     }
 
@@ -478,7 +488,7 @@ struct DuplicatesView: View {
                 Text("Your scanned photos look clean! Try switching sensitivity to Broad if you want to surface looser burst shots.")
             }
         } actions: {
-            if model.duplicateGroups.isEmpty && scopePhotos.count >= 2 && !model.isScanningDuplicates {
+            if model.duplicateGroups.isEmpty && scopePhotos.count >= 2 && !model.activity.isScanningDuplicates {
                 Button("Run Visual AI Scan") {
                     model.startDuplicateScan(
                         in: scopePhotos,
@@ -496,6 +506,52 @@ struct DuplicatesView: View {
     }
 
     // MARK: - Helpers
+
+    private func recomputeGroupSummaries() {
+        let all = model.duplicateGroups
+        var counts = GroupCounts(all: all.count)
+        var filtered: [DuplicateGroup] = []
+        filtered.reserveCapacity(all.count)
+
+        for group in all {
+            switch group.kind {
+            case .exactMetadata:
+                counts.exact += 1
+                if kindFilter == .all || kindFilter == .exact { filtered.append(group) }
+            case .visualDuplicate:
+                counts.visual += 1
+                if kindFilter == .all || kindFilter == .visual { filtered.append(group) }
+            case .burst:
+                counts.bursts += 1
+                if kindFilter == .all || kindFilter == .bursts { filtered.append(group) }
+            }
+        }
+
+        kindCounts = counts
+        filteredGroups = filtered
+    }
+
+    private func resolve(
+        group: DuplicateGroup,
+        keeper: Photo,
+        others: [Photo],
+        deleteOthers: Bool,
+        flagTag: String?
+    ) async {
+        guard !resolvingGroupIDs.contains(group.id), !model.activity.isScanningDuplicates else { return }
+        resolvingGroupIDs.insert(group.id)
+        defer { resolvingGroupIDs.remove(group.id) }
+
+        await model.resolveDuplicateGroup(
+            group,
+            keeper: keeper,
+            others: others,
+            mergeTags: mergeTagsIntoKeeper,
+            mergeAlbums: mergeAlbumsIntoKeeper,
+            deleteOthers: deleteOthers,
+            flagTag: flagTag
+        )
+    }
 
     private func resolvedKeeper(in group: DuplicateGroup) -> Photo {
         if let chosenID = chosenKeeperByGroup[group.id],
@@ -526,6 +582,106 @@ struct DuplicatesView: View {
     }
 }
 
+// MARK: - Isolated Subviews for Progress & Activity Observation
+
+private struct DuplicateScanProgressBanner: View {
+    let activity: ActivityProgressStore
+
+    var body: some View {
+        if activity.isScanningDuplicates {
+            HStack(spacing: 10) {
+                ProgressView().controlSize(.mini)
+                Text(activity.duplicateScanLabel ?? "Scanning…")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                if let progress = activity.duplicateScanProgress {
+                    ProgressView(value: progress)
+                        .frame(width: 180)
+                }
+                Spacer()
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 6)
+            .background(Color.accentColor.opacity(0.08))
+        }
+    }
+}
+
+private struct DuplicateScanActionButton: View {
+    let activity: ActivityProgressStore
+    let canScan: Bool
+    let onStart: () -> Void
+    let onStop: () -> Void
+
+    var body: some View {
+        if activity.isScanningDuplicates {
+            Button("Stop", role: .cancel, action: onStop)
+                .controlSize(.small)
+        } else {
+            Button(action: onStart) {
+                Label("Visual AI Scan", systemImage: "eye.circle")
+            }
+            .buttonStyle(.borderedProminent)
+            .controlSize(.small)
+            .disabled(!canScan)
+            .help("Analyze images locally on Apple Silicon using Vision VNFeaturePrintObservation")
+        }
+    }
+}
+
+private struct DuplicateResolutionBar: View {
+    let activity: ActivityProgressStore
+    let canWrite: Bool
+    let canDelete: Bool
+    let othersCount: Int
+    let isResolving: Bool
+    @Binding var mergeTagsIntoKeeper: Bool
+    @Binding var mergeAlbumsIntoKeeper: Bool
+    let onDismiss: () -> Void
+    let onTagDuplicates: () -> Void
+    let onRequestDelete: () -> Void
+
+    private var actionsBlocked: Bool {
+        isResolving || activity.isScanningDuplicates || othersCount == 0
+    }
+
+    var body: some View {
+        HStack(spacing: 12) {
+            VStack(alignment: .leading, spacing: 4) {
+                Toggle("Copy tags from removed copies into keeper", isOn: $mergeTagsIntoKeeper)
+                Toggle("Add keeper to albums of removed copies", isOn: $mergeAlbumsIntoKeeper)
+            }
+            .controlSize(.small)
+            .disabled(!canWrite || isResolving)
+
+            Spacer()
+
+            Button("Not Duplicates", action: onDismiss)
+                .controlSize(.regular)
+                .disabled(isResolving || activity.isScanningDuplicates)
+
+            Button(action: onTagDuplicates) {
+                Label("Tag \(othersCount) as duplicate", systemImage: "tag")
+            }
+            .disabled(!canWrite || actionsBlocked)
+            .help("Non-destructive: merges tags/albums into keeper and tags the other copies with 'duplicate'")
+
+            Button(role: .destructive, action: onRequestDelete) {
+                Label("Keep Best & Delete \(othersCount)…", systemImage: "trash")
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(.red)
+            .disabled(!canDelete || actionsBlocked)
+            .help(canDelete
+                ? "Keep the selected best photo and permanently delete the other copies from Flickr"
+                : "Reconnect with delete access in Settings to delete duplicates permanently")
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 12)
+        .background(.bar)
+    }
+}
+
 // MARK: - Candidate Card
 
 private struct DuplicateCandidateCard: View {
@@ -546,8 +702,21 @@ private struct DuplicateCandidateCard: View {
         guard let w = photo.originalWidth, let h = photo.originalHeight, w > 0, h > 0 else {
             return "Unknown"
         }
-        let mp = Double(w * h) / 1_000_000.0
+        let mp = (Double(w) * Double(h)) / 1_000_000.0
         return String(format: "%d × %d (%.1f MP)", w, h, mp)
+    }
+
+    private var uniquePreviewTags: [String] {
+        var seen = Set<String>()
+        var result: [String] = []
+        result.reserveCapacity(min(12, photo.tags.count))
+        for tag in photo.tags {
+            if seen.insert(tag).inserted {
+                result.append(tag)
+                if result.count == 12 { break }
+            }
+        }
+        return result
     }
 
     var body: some View {
@@ -652,7 +821,7 @@ private struct DuplicateCandidateCard: View {
                         .foregroundStyle(.tertiary)
                 } else {
                     FlowLayout(spacing: 4) {
-                        ForEach(photo.tags.prefix(12), id: \.self) { tag in
+                        ForEach(uniquePreviewTags, id: \.self) { tag in
                             Text(tag)
                                 .font(.caption2)
                                 .padding(.horizontal, 6)

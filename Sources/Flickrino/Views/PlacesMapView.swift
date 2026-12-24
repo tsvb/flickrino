@@ -23,14 +23,39 @@ struct PlacesMapView: View {
         }
     }
 
+    private struct PendingBulkGeotag: Identifiable {
+        let id = UUID()
+        let targets: [Photo]
+        let coordinate: GeoCoordinate
+    }
+
+    private struct MapPhotosSignature: Equatable {
+        let count: Int
+        let bufferAddress: Int
+        let firstID: String?
+        let firstLat: Double?
+        let firstLon: Double?
+        let lastID: String?
+        let lastLat: Double?
+        let lastLon: Double?
+    }
+
+    private struct GPXTargets: Identifiable {
+        let id = UUID()
+        let photos: [Photo]
+    }
+
     @State private var cameraPosition: MapCameraPosition = .region(Self.worldMKRegion)
     @State private var visibleRegion: GeoRegion = .world
+    @State private var clusters: [PhotoMapCluster] = []
+    @State private var clusterTask: Task<Void, Never>?
     @State private var styleChoice: MapStyleChoice = .standard
     @State private var mapQuery = ""
     @State private var appliedQuery = ""
     @State private var activeCluster: PhotoMapCluster?
     @State private var hasSetInitialCamera = false
     @State private var queryDebounceTask: Task<Void, Never>?
+    @State private var mapLoadTask: Task<Void, Never>?
 
     // Geotagging & place browsing chrome
     @State private var showPlaceBrowser = false
@@ -38,20 +63,31 @@ struct PlacesMapView: View {
     @State private var showUngeotaggedTray = false
     @State private var ungeotaggedQuery = ""
     @State private var ungeotaggedDebounceTask: Task<Void, Never>?
+    @State private var ungeotaggedLoadTask: Task<Void, Never>?
     @State private var isMapDropTargeted = false
-    @State private var showGPXSheet = false
+    @State private var pendingBulkGeotag: PendingBulkGeotag?
+    @State private var gpxTargets: GPXTargets?
+    @State private var gpxPrepareTask: Task<Void, Never>?
 
     private static let worldMKRegion = MKCoordinateRegion(
         center: CLLocationCoordinate2D(latitude: 20, longitude: 0),
         span: MKCoordinateSpan(latitudeDelta: 110, longitudeDelta: 160)
     )
 
-    private var clusters: [PhotoMapCluster] {
-        PhotoMapClusterer.cluster(
-            photos: model.mapPhotos,
-            visibleRegion: visibleRegion,
-            gridColumns: 13,
-            gridRows: 9
+    /// O(1) structural signature of `model.mapPhotos` so clustering reacts immediately to
+    /// loads/edits without doing O(N) array equality checks or reacting to unrelated UI state.
+    private var mapPhotosSignature: MapPhotosSignature {
+        let list = model.mapPhotos
+        let address = list.withUnsafeBufferPointer { Int(bitPattern: $0.baseAddress) }
+        return MapPhotosSignature(
+            count: list.count,
+            bufferAddress: address,
+            firstID: list.first?.id,
+            firstLat: list.first?.latitude,
+            firstLon: list.first?.longitude,
+            lastID: list.last?.id,
+            lastLat: list.last?.latitude,
+            lastLon: list.last?.longitude
         )
     }
 
@@ -71,9 +107,7 @@ struct PlacesMapView: View {
     var body: some View {
         VStack(spacing: 0) {
             topBar
-            if model.isGeocodingPlaces {
-                geocodeProgressBar
-            }
+            PlacesGeocodeProgressBar()
             Divider()
 
             ZStack(alignment: .bottom) {
@@ -119,8 +153,14 @@ struct PlacesMapView: View {
         .task {
             await loadAndPosition(forceFit: !hasSetInitialCamera)
         }
+        .onChange(of: visibleRegion) {
+            scheduleClustering(debounce: true)
+        }
+        .onChange(of: mapPhotosSignature) {
+            scheduleClustering(debounce: false)
+        }
         .onChange(of: model.indexStats.geotaggedCount) {
-            Task { await reloadMapPhotos(keepCamera: true) }
+            triggerMapReload(keepCamera: true)
         }
         .onChange(of: model.mapFocusRequestID) {
             handlePendingFocus()
@@ -128,24 +168,74 @@ struct PlacesMapView: View {
         .onChange(of: showUngeotaggedTray) { _, isOpen in
             if isOpen {
                 activeCluster = nil
-                Task { await model.loadUngeotaggedPhotos(query: ungeotaggedQuery) }
+                triggerUngeotaggedLoad(query: ungeotaggedQuery)
+            } else {
+                ungeotaggedLoadTask?.cancel()
+                ungeotaggedLoadTask = nil
             }
         }
-        .sheet(isPresented: $showGPXSheet) {
-            let targets: [Photo] = {
-                let selectedUngeo = model.selectedPhotos.filter { !$0.hasLocation }
-                if !selectedUngeo.isEmpty { return selectedUngeo }
-                if !model.selectedPhotos.isEmpty { return model.selectedPhotos }
-                if !model.ungeotaggedMapPhotos.isEmpty { return model.ungeotaggedMapPhotos }
-                return model.mapPhotos
-            }()
-            GPXImportSheet(targetPhotos: targets)
+        .sheet(item: $gpxTargets) { targets in
+            GPXImportSheet(targetPhotos: targets.photos)
                 .environment(model)
+        }
+        .confirmationDialog(
+            bulkGeotagDialogTitle,
+            isPresented: Binding(
+                get: { pendingBulkGeotag != nil },
+                set: { if !$0 { pendingBulkGeotag = nil } }
+            ),
+            titleVisibility: .visible
+        ) {
+            if let pending = pendingBulkGeotag {
+                Button("Geotag \(pending.targets.count.formatted()) Photos") {
+                    pendingBulkGeotag = nil
+                    applyGeotag(targets: pending.targets, at: pending.coordinate)
+                }
+            }
+            Button("Cancel", role: .cancel) { pendingBulkGeotag = nil }
+        } message: {
+            Text(bulkGeotagDialogMessage)
         }
         .onDisappear {
             queryDebounceTask?.cancel()
+            queryDebounceTask = nil
+            mapLoadTask?.cancel()
+            mapLoadTask = nil
             ungeotaggedDebounceTask?.cancel()
+            ungeotaggedDebounceTask = nil
+            ungeotaggedLoadTask?.cancel()
+            ungeotaggedLoadTask = nil
+            clusterTask?.cancel()
+            clusterTask = nil
+            gpxPrepareTask?.cancel()
+            gpxPrepareTask = nil
         }
+    }
+
+    private var bulkGeotagDialogTitle: String {
+        guard let pending = pendingBulkGeotag else { return "Geotag photos?" }
+        return "Geotag \(pending.targets.count.formatted()) photos at this location?"
+    }
+
+    private var bulkGeotagDialogMessage: String {
+        guard let pending = pendingBulkGeotag else { return "" }
+        let total = pending.targets.count
+        let publicCount = pending.targets.filter(\.isPublic).count
+        let existingGeoCount = pending.targets.filter(\.hasLocation).count
+        let coordText = String(format: "%.4f, %.4f", pending.coordinate.latitude, pending.coordinate.longitude)
+
+        var parts: [String] = [
+            "Sets GPS coordinates (\(coordText)) on \(total.formatted()) photos on Flickr."
+        ]
+        if publicCount > 0 {
+            parts.append("\(publicCount.formatted()) of these \(publicCount == 1 ? "photo is" : "photos are") public, so their location will be publicly visible.")
+        } else {
+            parts.append("None of these photos are public.")
+        }
+        if existingGeoCount > 0 {
+            parts.append("Existing GPS coordinates on \(existingGeoCount.formatted()) photo\(existingGeoCount == 1 ? "" : "s") will be overwritten.")
+        }
+        return parts.joined(separator: " ")
     }
 
     // MARK: - Top Control Strip
@@ -239,7 +329,7 @@ struct PlacesMapView: View {
                 .help("Open ungeotagged photos to drag directly onto the map")
 
                 Button {
-                    showGPXSheet = true
+                    openGPXImportSheet()
                 } label: {
                     Label("GPX…", systemImage: "point.topleft.down.to.point.bottomright.curvepath")
                 }
@@ -274,28 +364,6 @@ struct PlacesMapView: View {
         .padding(.horizontal, 12)
         .padding(.vertical, 8)
         .background(.bar)
-    }
-
-    private var geocodeProgressBar: some View {
-        HStack(spacing: 10) {
-            ProgressView()
-                .controlSize(.mini)
-            Text(model.geocodeStatusLabel ?? "Resolving place names…")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-            if let progress = model.geocodeProgress {
-                ProgressView(value: progress)
-                    .frame(width: 140)
-            }
-            Spacer()
-            Button("Stop") {
-                model.stopReverseGeocodingPlaces()
-            }
-            .controlSize(.mini)
-        }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 6)
-        .background(Color.accentColor.opacity(0.08))
     }
 
     // MARK: - MapKit Canvas with Drop-to-Geotag
@@ -341,32 +409,20 @@ struct PlacesMapView: View {
                     longitudeDelta: r.span.longitudeDelta
                 )
             }
-            .dropDestination(for: String.self) { items, dropLocation in
+            .dropDestination(for: PhotoDragPayload.self) { payloads, dropLocation in
                 guard model.canWrite,
-                      let raw = items.first,
-                      let ids = AppModel.decodeDragPayload(raw),
+                      let ids = PhotoDragPayload.validatedIDs(from: payloads),
                       let coord = proxy.convert(dropLocation, from: .local),
-                      CLLocationCoordinate2DIsValid(coord)
+                      CLLocationCoordinate2DIsValid(coord),
+                      NumericGuards.isValidCoordinate(latitude: coord.latitude, longitude: coord.longitude)
                 else { return false }
 
-                let idSet = Set(ids)
-                let targets = (model.ungeotaggedMapPhotos + model.mapPhotos + model.photos)
-                    .reduce(into: [String: Photo]()) { dict, photo in
-                        if idSet.contains(photo.id), dict[photo.id] == nil {
-                            dict[photo.id] = photo
-                        }
-                    }
-                    .values
-                    .map { $0 }
-
+                let targets = resolveDroppedPhotos(for: ids)
                 guard !targets.isEmpty else { return false }
-                Task {
-                    await model.bulkSetLocation(
-                        latitude: coord.latitude,
-                        longitude: coord.longitude,
-                        for: targets
-                    )
-                }
+                requestGeotag(
+                    targets: targets,
+                    at: GeoCoordinate(latitude: coord.latitude, longitude: coord.longitude)
+                )
                 return true
             } isTargeted: { targeted in
                 if model.canWrite {
@@ -387,6 +443,7 @@ struct PlacesMapView: View {
 
     private var ungeotaggedTray: some View {
         let selectedUngeo = model.ungeotaggedMapPhotos.filter { model.selection.contains($0.id) }
+        let selectedUngeoIDs = selectedUngeo.map(\.id)
 
         return VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 10) {
@@ -402,16 +459,18 @@ struct PlacesMapView: View {
                         .font(.callout)
                         .onChange(of: ungeotaggedQuery) {
                             ungeotaggedDebounceTask?.cancel()
+                            let querySnapshot = ungeotaggedQuery
                             ungeotaggedDebounceTask = Task {
                                 try? await Task.sleep(for: .milliseconds(160))
                                 guard !Task.isCancelled else { return }
-                                await model.loadUngeotaggedPhotos(query: ungeotaggedQuery)
+                                triggerUngeotaggedLoad(query: querySnapshot)
                             }
                         }
                     if !ungeotaggedQuery.isEmpty {
                         Button {
+                            ungeotaggedDebounceTask?.cancel()
                             ungeotaggedQuery = ""
-                            Task { await model.loadUngeotaggedPhotos(query: "") }
+                            triggerUngeotaggedLoad(query: "")
                         } label: {
                             Image(systemName: "xmark.circle.fill")
                                 .font(.caption)
@@ -429,14 +488,7 @@ struct PlacesMapView: View {
 
                 if !selectedUngeo.isEmpty {
                     Button {
-                        let center = visibleRegion.center
-                        Task {
-                            await model.bulkSetLocation(
-                                latitude: center.latitude,
-                                longitude: center.longitude,
-                                for: selectedUngeo
-                            )
-                        }
+                        requestGeotag(targets: selectedUngeo, at: visibleRegion.center)
                     } label: {
                         Label("Pin \(selectedUngeo.count) at Center", systemImage: "mappin.and.ellipse")
                     }
@@ -445,7 +497,7 @@ struct PlacesMapView: View {
                 }
 
                 Button {
-                    showGPXSheet = true
+                    openGPXImportSheet()
                 } label: {
                     Label("Match GPX…", systemImage: "point.topleft.down.to.point.bottomright.curvepath")
                 }
@@ -472,8 +524,8 @@ struct PlacesMapView: View {
                     LazyHStack(spacing: 8) {
                         ForEach(model.ungeotaggedMapPhotos) { photo in
                             let isSelected = model.selection.contains(photo.id)
-                            let dragIDs: [String] = (isSelected && selectedUngeo.count > 1)
-                                ? selectedUngeo.map(\.id)
+                            let dragIDs: [String] = (isSelected && selectedUngeoIDs.count > 1)
+                                ? selectedUngeoIDs
                                 : [photo.id]
 
                             VStack(spacing: 4) {
@@ -505,7 +557,7 @@ struct PlacesMapView: View {
                                     model.selection = [photo.id]
                                 }
                             }
-                            .draggable(AppModel.encodeDragPayload(dragIDs)) {
+                            .draggable(PhotoDragPayload(photoIDs: dragIDs)) {
                                 HStack(spacing: 8) {
                                     RemoteImage(url: photo.url(size: .thumbnail), maxPixelSize: 120)
                                         .frame(width: 40, height: 40)
@@ -732,7 +784,7 @@ struct PlacesMapView: View {
                 }
                 .buttonStyle(.borderedProminent)
                 Button("Import GPX Track…") {
-                    showGPXSheet = true
+                    openGPXImportSheet()
                 }
             }
         }
@@ -819,7 +871,121 @@ struct PlacesMapView: View {
         guard trimmed != appliedQuery else { return }
         appliedQuery = trimmed
         activeCluster = nil
-        Task { await reloadMapPhotos(keepCamera: false) }
+        triggerMapReload(keepCamera: false)
+    }
+
+    private func triggerMapReload(keepCamera: Bool) {
+        mapLoadTask?.cancel()
+        mapLoadTask = Task {
+            await reloadMapPhotos(keepCamera: keepCamera)
+        }
+    }
+
+    private func triggerUngeotaggedLoad(query: String) {
+        ungeotaggedLoadTask?.cancel()
+        ungeotaggedLoadTask = Task {
+            await model.loadUngeotaggedPhotos(query: query)
+        }
+    }
+
+    private func scheduleClustering(debounce: Bool) {
+        clusterTask?.cancel()
+        let photosSnapshot = model.mapPhotos
+        let regionSnapshot = visibleRegion
+        if photosSnapshot.isEmpty {
+            clusters = []
+            return
+        }
+        clusterTask = Task {
+            if debounce {
+                try? await Task.sleep(for: .milliseconds(90))
+                guard !Task.isCancelled else { return }
+            }
+            let computed = await Task.detached(priority: .userInitiated) {
+                PhotoMapClusterer.cluster(
+                    photos: photosSnapshot,
+                    visibleRegion: regionSnapshot,
+                    gridColumns: 13,
+                    gridRows: 9
+                )
+            }.value
+            guard !Task.isCancelled else { return }
+            clusters = computed
+        }
+    }
+
+    private func resolveDroppedPhotos(for ids: [String]) -> [Photo] {
+        var byID: [String: Photo] = [:]
+        byID.reserveCapacity(ids.count)
+        let idSet = Set(ids)
+
+        for photo in model.ungeotaggedMapPhotos where idSet.contains(photo.id) {
+            if byID[photo.id] == nil {
+                byID[photo.id] = photo
+            }
+        }
+        if byID.count < idSet.count {
+            for id in ids where byID[id] == nil {
+                if let idx = model.photoIndex(for: id), model.photos.indices.contains(idx) {
+                    byID[id] = model.photos[idx]
+                }
+            }
+        }
+        if byID.count < idSet.count {
+            for photo in model.mapPhotos where idSet.contains(photo.id) && byID[photo.id] == nil {
+                byID[photo.id] = photo
+                if byID.count == idSet.count { break }
+            }
+        }
+        return ids.compactMap { byID[$0] }
+    }
+
+    private func requestGeotag(targets: [Photo], at coordinate: GeoCoordinate) {
+        guard model.canWrite, !targets.isEmpty else { return }
+        if targets.count > 1 {
+            pendingBulkGeotag = PendingBulkGeotag(targets: targets, coordinate: coordinate)
+        } else {
+            applyGeotag(targets: targets, at: coordinate)
+        }
+    }
+
+    private func applyGeotag(targets: [Photo], at coordinate: GeoCoordinate) {
+        Task {
+            await model.bulkSetLocation(
+                latitude: coordinate.latitude,
+                longitude: coordinate.longitude,
+                for: targets
+            )
+            scheduleClustering(debounce: false)
+        }
+    }
+
+    private func openGPXImportSheet() {
+        gpxPrepareTask?.cancel()
+        let selected = model.selectedPhotos
+        if !selected.isEmpty {
+            let selectedUngeo = selected.filter { !$0.hasLocation }
+            gpxTargets = GPXTargets(photos: selectedUngeo.isEmpty ? selected : selectedUngeo)
+            return
+        }
+
+        if !model.ungeotaggedMapPhotos.isEmpty {
+            gpxTargets = GPXTargets(photos: model.ungeotaggedMapPhotos)
+            return
+        }
+
+        gpxPrepareTask = Task {
+            await model.loadUngeotaggedPhotos(query: "")
+            guard !Task.isCancelled else { return }
+            if !model.ungeotaggedMapPhotos.isEmpty {
+                gpxTargets = GPXTargets(photos: model.ungeotaggedMapPhotos)
+            } else {
+                model.report(
+                    "No ungeotagged photos found. Select specific photos first if you want to overwrite existing GPS coordinates with a GPX track.",
+                    kind: .info
+                )
+            }
+        }
     }
 
     private func loadAndPosition(forceFit: Bool) async {
@@ -831,9 +997,11 @@ struct PlacesMapView: View {
         var f = PhotoFilter()
         f.text = appliedQuery
         await model.loadGeotaggedPhotos(filter: f)
+        guard !Task.isCancelled else { return }
 
         if model.mapFocusPhotoID != nil {
             handlePendingFocus()
+            scheduleClustering(debounce: false)
             return
         }
 
@@ -841,6 +1009,7 @@ struct PlacesMapView: View {
             hasSetInitialCamera = true
             setCamera(to: region)
         }
+        scheduleClustering(debounce: false)
     }
 
     private func handlePendingFocus() {
@@ -859,6 +1028,37 @@ struct PlacesMapView: View {
     }
 }
 
+// MARK: - Isolated Reverse-Geocode Progress Bar
+
+private struct PlacesGeocodeProgressBar: View {
+    @Environment(AppModel.self) private var model
+
+    var body: some View {
+        let activity = model.activity
+        if activity.isGeocodingPlaces {
+            HStack(spacing: 10) {
+                ProgressView()
+                    .controlSize(.mini)
+                Text(activity.geocodeStatusLabel ?? "Resolving place names…")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                if let progress = activity.geocodeProgress {
+                    ProgressView(value: progress)
+                        .frame(width: 140)
+                }
+                Spacer()
+                Button("Stop") {
+                    model.stopReverseGeocodingPlaces()
+                }
+                .controlSize(.mini)
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 6)
+            .background(Color.accentColor.opacity(0.08))
+        }
+    }
+}
+
 // MARK: - Popovers (Place Browser & Jump to Place)
 
 private struct PlaceBrowserPopover: View {
@@ -868,14 +1068,8 @@ private struct PlaceBrowserPopover: View {
     let onOpenInGrid: (PlaceCount) -> Void
 
     @State private var filterText = ""
-
-    private var filteredPlaces: [PlaceCount] {
-        let q = filterText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard !q.isEmpty else { return model.placeCounts }
-        return model.placeCounts.filter {
-            $0.displayLabel.lowercased().contains(q) || $0.country.lowercased().contains(q)
-        }
-    }
+    @State private var filteredPlaces: [PlaceCount] = []
+    @State private var filterTask: Task<Void, Never>?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -883,13 +1077,13 @@ private struct PlaceBrowserPopover: View {
                 Text("Browse by Place")
                     .font(.headline)
                 Spacer()
-                if unresolvedCount > 0 && !model.isGeocodingPlaces {
+                if unresolvedCount > 0 && !model.activity.isGeocodingPlaces {
                     Button("Resolve \(unresolvedCount.formatted())") {
                         model.startReverseGeocodingPlaces()
                     }
                     .controlSize(.small)
                     .buttonStyle(.borderedProminent)
-                } else if model.isGeocodingPlaces {
+                } else if model.activity.isGeocodingPlaces {
                     Button("Stop") {
                         model.stopReverseGeocodingPlaces()
                     }
@@ -910,7 +1104,7 @@ private struct PlaceBrowserPopover: View {
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
-                    if unresolvedCount > 0 && !model.isGeocodingPlaces {
+                    if unresolvedCount > 0 && !model.activity.isGeocodingPlaces {
                         Button("Resolve Place Names (\(unresolvedCount.formatted()))") {
                             model.startReverseGeocodingPlaces()
                         }
@@ -921,7 +1115,7 @@ private struct PlaceBrowserPopover: View {
                 .padding(.vertical, 6)
             } else {
                 ScrollView {
-                    VStack(alignment: .leading, spacing: 2) {
+                    LazyVStack(alignment: .leading, spacing: 2) {
                         ForEach(filteredPlaces) { place in
                             HStack(spacing: 6) {
                                 Button {
@@ -963,9 +1157,53 @@ private struct PlaceBrowserPopover: View {
                     .font(.caption2)
                     .foregroundStyle(.secondary)
             }
+
+            Label(
+                "Reverse-geocoding sends approximate (~1 km quantized) coordinates to Apple's geocoding service.",
+                systemImage: "hand.raised"
+            )
+            .font(.caption2)
+            .foregroundStyle(.tertiary)
+            .fixedSize(horizontal: false, vertical: true)
         }
         .padding(14)
         .frame(width: 310)
+        .onAppear {
+            updateFilteredPlaces(debounce: false)
+        }
+        .onChange(of: filterText) {
+            updateFilteredPlaces(debounce: true)
+        }
+        .onChange(of: model.placeCounts) {
+            updateFilteredPlaces(debounce: false)
+        }
+        .onDisappear {
+            filterTask?.cancel()
+            filterTask = nil
+        }
+    }
+
+    private func updateFilteredPlaces(debounce: Bool) {
+        filterTask?.cancel()
+        let query = filterText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let source = model.placeCounts
+        if query.isEmpty {
+            filteredPlaces = source
+            return
+        }
+        filterTask = Task {
+            if debounce {
+                try? await Task.sleep(for: .milliseconds(120))
+                guard !Task.isCancelled else { return }
+            }
+            let matched = await Task.detached(priority: .userInitiated) {
+                source.filter {
+                    $0.displayLabel.lowercased().contains(query) || $0.country.lowercased().contains(query)
+                }
+            }.value
+            guard !Task.isCancelled else { return }
+            filteredPlaces = matched
+        }
     }
 }
 
@@ -976,6 +1214,7 @@ private struct JumpToPlacePopover: View {
     @State private var results: [PlaceSearchResult] = []
     @State private var isSearching = false
     @State private var searchTask: Task<Void, Never>?
+    @State private var searchToken = UUID()
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -989,11 +1228,18 @@ private struct JumpToPlacePopover: View {
                     .onChange(of: query) {
                         searchTask?.cancel()
                         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
-                        guard trimmed.count >= 2 else { results = []; return }
+                        guard trimmed.count >= 2 else {
+                            searchToken = UUID()
+                            isSearching = false
+                            results = []
+                            return
+                        }
+                        let token = UUID()
+                        searchToken = token
                         searchTask = Task {
                             try? await Task.sleep(for: .milliseconds(250))
-                            guard !Task.isCancelled else { return }
-                            await execute(trimmed)
+                            guard !Task.isCancelled, searchToken == token else { return }
+                            await execute(trimmed, token: token)
                         }
                     }
                 if isSearching {
@@ -1003,7 +1249,7 @@ private struct JumpToPlacePopover: View {
 
             if !results.isEmpty {
                 ScrollView {
-                    VStack(alignment: .leading, spacing: 4) {
+                    LazyVStack(alignment: .leading, spacing: 4) {
                         ForEach(results) { item in
                             Button {
                                 onSelect(item)
@@ -1036,22 +1282,37 @@ private struct JumpToPlacePopover: View {
         }
         .padding(14)
         .frame(width: 300)
-        .onDisappear { searchTask?.cancel() }
+        .onDisappear {
+            searchTask?.cancel()
+            searchTask = nil
+            searchToken = UUID()
+            isSearching = false
+        }
     }
 
     private func runSearch() {
         searchTask?.cancel()
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
-        searchTask = Task { await execute(trimmed) }
+        guard !trimmed.isEmpty else {
+            searchToken = UUID()
+            isSearching = false
+            return
+        }
+        let token = UUID()
+        searchToken = token
+        searchTask = Task { await execute(trimmed, token: token) }
     }
 
-    private func execute(_ text: String) async {
+    private func execute(_ text: String, token: UUID) async {
         isSearching = true
+        defer {
+            if searchToken == token {
+                isSearching = false
+            }
+        }
         let found = await PlaceSearchService.search(query: text)
-        guard !Task.isCancelled else { return }
+        guard !Task.isCancelled, searchToken == token else { return }
         results = found
-        isSearching = false
     }
 }
 
@@ -1136,8 +1397,6 @@ struct InspectorMiniMap: View {
     var onEditLocation: (() -> Void)? = nil
     var onRemoveLocation: (() -> Void)? = nil
 
-    @State private var isHovering = false
-
     private var coordinate: CLLocationCoordinate2D {
         CLLocationCoordinate2D(latitude: latitude, longitude: longitude)
     }
@@ -1164,7 +1423,11 @@ struct InspectorMiniMap: View {
                         .buttonStyle(.link)
                         .controlSize(.small)
                 }
-                if let mapsURL = URL(string: "https://maps.apple.com/?ll=\(latitude),\(longitude)&q=\(photo.title.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? "Photo")") {
+                if let mapsURL = URLValidator.buildAppleMapsURL(
+                    latitude: latitude,
+                    longitude: longitude,
+                    label: photo.title
+                ) {
                     Link(destination: mapsURL) {
                         Image(systemName: "arrow.up.right.square")
                             .font(.caption)
@@ -1188,13 +1451,6 @@ struct InspectorMiniMap: View {
                 .mapStyle(.standard)
                 .frame(height: 150)
                 .clipShape(RoundedRectangle(cornerRadius: 8))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 8)
-                        .strokeBorder(
-                            isHovering ? Color.accentColor : Color.primary.opacity(0.12),
-                            lineWidth: isHovering ? 1.5 : 1
-                        )
-                )
 
                 HStack(spacing: 6) {
                     Text(String(format: "%.4f, %.4f", latitude, longitude))
@@ -1207,13 +1463,31 @@ struct InspectorMiniMap: View {
                 .padding(.vertical, 5)
                 .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 6))
                 .padding(6)
+                .allowsHitTesting(false)
+
+                MiniMapHoverBorderOverlay {
+                    model.focusOnMap(photo: photo)
+                }
             }
-            .contentShape(Rectangle())
-            .onHover { isHovering = $0 }
-            .onTapGesture {
-                model.focusOnMap(photo: photo)
-            }
+            .frame(height: 150)
             .help("Click to locate this photo on the Places map")
         }
+    }
+}
+
+/// Isolated hover border overlay so cursor enter/exit never re-evaluates `InspectorMiniMap`'s `Map`.
+private struct MiniMapHoverBorderOverlay: View {
+    let onTap: () -> Void
+    @State private var isHovering = false
+
+    var body: some View {
+        RoundedRectangle(cornerRadius: 8)
+            .strokeBorder(
+                isHovering ? Color.accentColor : Color.primary.opacity(0.12),
+                lineWidth: isHovering ? 1.5 : 1
+            )
+            .contentShape(Rectangle())
+            .onHover { isHovering = $0 }
+            .onTapGesture(perform: onTap)
     }
 }
