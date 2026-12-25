@@ -14,9 +14,9 @@ labels: bug
 
 **Version**
 
-- Commit you built from (`git rev-parse --short HEAD`):
+- App version (Flickrino → About Flickrino), or the commit if you built it yourself:
 - macOS version:
-- Mac model:
+- Mac model (Apple silicon or Intel):
 
 **Your library**
 

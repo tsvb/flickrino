@@ -10,13 +10,15 @@ If that is unavailable to you, open a public issue containing only *"I have a
 security report, please provide a contact"*, with no details, and a contact
 route will be posted.
 
-Please include the commit you built from, your macOS version, and the smallest
-reproduction you can manage. There is no bounty; this is a one-developer
-project.
+Please include the app version (Flickrino → About Flickrino) or the commit you
+built from, your macOS version, and the smallest reproduction you can manage.
+There is no bounty; this is a one-developer project.
 
 ## Supported versions
 
-Only the latest commit on `main` is supported. There is no back-porting.
+Only the [latest release](https://github.com/tsvb/flickrino/releases/latest) and
+the latest commit on `main` are supported. There is no back-porting. The app has
+no automatic updater, so check the releases page for fixes.
 
 ## What Flickrino protects, and how
 
@@ -26,7 +28,9 @@ Only the latest commit on `main` is supported. There is no back-porting.
   choose when connecting. With a `read` or `write` token, Flickr itself refuses.
 - **Downloads** follow redirects only to Flickr's media hosts, and backups refuse
   to write outside the folder you chose or through symbolic links.
-- **Builds** use the Hardened Runtime. The app is not sandboxed.
+- **Releases** are signed with a Developer ID and notarized by Apple, and each has
+  a SHA-256 checksum next to it. All builds use the Hardened Runtime. The app is
+  not sandboxed.
 
 ## Where your data goes
 
