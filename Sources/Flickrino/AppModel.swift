@@ -113,6 +113,16 @@ enum PhotoSource: Hashable {
     }
 }
 
+/// Frees a large value away from the main thread, where releasing the strings of 100,000 photos
+/// drops frames. It holds the value for a moment first: views let go of theirs on their next update,
+/// and whichever reference goes last does the work.
+func releaseInBackground<Value: Sendable>(_ value: Value) {
+    Task.detached(priority: .utility) {
+        try? await Task.sleep(for: .seconds(1))
+        withExtendedLifetime(value) {}
+    }
+}
+
 struct Banner: Identifiable {
     enum Kind { case info, success, failure }
     let id = UUID()
@@ -192,8 +202,12 @@ final class AppModel {
     var selection: Set<String> = [] {
         didSet {
             cachedSelectedPhotos = nil
+            if hasSelection == selection.isEmpty { hasSelection = !selection.isEmpty }
         }
     }
+    /// For views that only care whether anything is selected, such as the toolbar, so they do not
+    /// update each time the selection moves.
+    private(set) var hasSelection = false
     var searchText = ""
     var filter = PhotoFilter()
     var savedSmartViews: [SavedSmartView] = [] {
@@ -491,6 +505,7 @@ final class AppModel {
     func releaseWorkspaceMemory(except activeSource: PhotoSource) {
         if activeSource != .places && lightboxPhotoID == nil && !isLoadingMapPhotos {
             if !mapPhotos.isEmpty {
+                releaseInBackground(mapPhotos)
                 mapPhotos = []
             }
             if !ungeotaggedMapPhotos.isEmpty {
@@ -499,9 +514,11 @@ final class AppModel {
         }
         if activeSource != .duplicates && !activity.isScanningDuplicates && lightboxPhotoID == nil {
             if !duplicateGroups.isEmpty {
+                releaseInBackground(duplicateGroups)
                 duplicateGroups = []
             }
             if !duplicateAlbumMemberships.isEmpty {
+                releaseInBackground(duplicateAlbumMemberships)
                 duplicateAlbumMemberships = [:]
             }
         }
@@ -1182,7 +1199,7 @@ final class AppModel {
         savedSmartViews = []
         isSuppressingSmartViewPersist = false
 
-        // Drain cancelled background tasks before wiping SQLite, EXIF, and thumbnail disk caches
+        // Drain canceled background tasks before wiping SQLite, EXIF, and thumbnail disk caches
         // so a late task cannot re-populate cleared storage and subsequent sign-ins await completion.
         let cleanup = Task {
             if let previousCleanup { await previousCleanup.value }
@@ -1724,7 +1741,9 @@ final class AppModel {
                 }
             }
 
-            let targetIDs = Set(targetPhotos.map(\.id))
+            let targetIDs = await Task.detached(priority: .userInitiated) {
+                Set(targetPhotos.map(\.id))
+            }.value
             let albumCounts = (try? await self.libraryIndex.photoAlbumCounts()) ?? [:]
             var embeddings = (try? await self.libraryIndex.loadEmbeddings(for: targetIDs)) ?? [:]
 

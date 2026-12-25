@@ -209,6 +209,18 @@ struct SecurityRegressionTests {
         #expect(row.contains(",-122.419400,"))
     }
 
+    @Test("CSV export quotes Windows line breaks and neutralizes formulas hidden behind combining marks")
+    func csvUsesScalarsNotCharacters() {
+        #expect(MetadataAnalyzer.csvTextField("a\r\nb") == "\"a\r\nb\"")
+        #expect(MetadataAnalyzer.csvTextField("a\nb") == "\"a\nb\"")
+        #expect(MetadataAnalyzer.csvTextField("say \"hi\", now") == "\"say \"\"hi\"\", now\"")
+        #expect(MetadataAnalyzer.csvTextField("=\u{301}1+1") == "'=\u{301}1+1")
+        #expect(MetadataAnalyzer.csvTextField("\r\n=1+1") == "\"'\r\n=1+1\"")
+        #expect(MetadataAnalyzer.csvTextField("Café 1-2") == "Café 1-2")
+        #expect(MetadataAnalyzer.csvTextField("") == "")
+        #expect(MetadataAnalyzer.csvTextField("  ") == "  ")
+    }
+
     @Test("BackupExporter blocks path traversal identifiers and verifies canonical containment")
     func backupExporterPathContainment() {
         let evilPhoto = Photo(json: JSONValue([

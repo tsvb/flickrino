@@ -48,6 +48,9 @@ struct PlacesMapView: View {
     @State private var cameraPosition: MapCameraPosition = .region(Self.worldMKRegion)
     @State private var visibleRegion: GeoRegion = .world
     @State private var clusters: [PhotoMapCluster] = []
+    /// Changes with `clusters`, so the canvas can compare one number instead of every photo.
+    @State private var clusterGeneration = 0
+    @State private var pinHighlight = MapPinHighlight()
     @State private var clusterTask: Task<Void, Never>?
     @State private var styleChoice: MapStyleChoice = .standard
     @State private var mapQuery = ""
@@ -152,6 +155,9 @@ struct PlacesMapView: View {
         }
         .task {
             await loadAndPosition(forceFit: !hasSetInitialCamera)
+        }
+        .onChange(of: activeCluster?.id) { _, id in
+            pinHighlight.activeClusterID = id
         }
         .onChange(of: visibleRegion) {
             scheduleClustering(debounce: true)
@@ -370,45 +376,18 @@ struct PlacesMapView: View {
 
     private var mapCanvas: some View {
         MapReader { proxy in
-            Map(position: $cameraPosition) {
-                ForEach(clusters) { cluster in
-                    Annotation(
-                        "",
-                        coordinate: CLLocationCoordinate2D(
-                            latitude: cluster.coordinate.latitude,
-                            longitude: cluster.coordinate.longitude
-                        ),
-                        anchor: .bottom
-                    ) {
-                        PhotoPinView(
-                            cluster: cluster,
-                            isSelected: isClusterSelected(cluster)
-                        )
-                        .onTapGesture {
-                            handlePinTap(cluster)
-                        }
-                        .simultaneousGesture(
-                            TapGesture(count: 2).onEnded {
-                                handlePinDoubleTap(cluster)
-                            }
-                        )
-                    }
-                }
-            }
-            .mapStyle(styleChoice.mapStyle)
-            .mapControls {
-                MapCompass()
-                MapScaleView()
-                MapZoomStepper()
-            }
-            .onMapCameraChange(frequency: .onEnd) { context in
-                let r = context.region
-                visibleRegion = GeoRegion(
-                    center: GeoCoordinate(latitude: r.center.latitude, longitude: r.center.longitude),
-                    latitudeDelta: r.span.latitudeDelta,
-                    longitudeDelta: r.span.longitudeDelta
-                )
-            }
+            PlacesMapCanvas(
+                clusters: clusters,
+                clusterGeneration: clusterGeneration,
+                styleChoice: styleChoice,
+                cameraPosition: $cameraPosition,
+                highlight: pinHighlight,
+                model: model,
+                onTap: { handlePinTap($0) },
+                onDoubleTap: { handlePinDoubleTap($0) },
+                onRegionChange: { visibleRegion = $0 }
+            )
+            .equatable()
             .dropDestination(for: PhotoDragPayload.self) { payloads, dropLocation in
                 guard model.canWrite,
                       let ids = PhotoDragPayload.validatedIDs(from: payloads),
@@ -792,14 +771,6 @@ struct PlacesMapView: View {
 
     // MARK: - Interactions & Camera
 
-    private func isClusterSelected(_ cluster: PhotoMapCluster) -> Bool {
-        if activeCluster?.id == cluster.id { return true }
-        if !cluster.isCluster, let first = cluster.photos.first {
-            return model.selection.contains(first.id)
-        }
-        return false
-    }
-
     private func handlePinTap(_ cluster: PhotoMapCluster) {
         if cluster.isCluster {
             showUngeotaggedTray = false
@@ -892,8 +863,10 @@ struct PlacesMapView: View {
         clusterTask?.cancel()
         let photosSnapshot = model.mapPhotos
         let regionSnapshot = visibleRegion
+        let current = clusters
         if photosSnapshot.isEmpty {
             clusters = []
+            clusterGeneration += 1
             return
         }
         clusterTask = Task {
@@ -901,16 +874,18 @@ struct PlacesMapView: View {
                 try? await Task.sleep(for: .milliseconds(90))
                 guard !Task.isCancelled else { return }
             }
-            let computed = await Task.detached(priority: .userInitiated) {
-                PhotoMapClusterer.cluster(
+            let computed = await Task.detached(priority: .userInitiated) { () -> [PhotoMapCluster]? in
+                let next = PhotoMapClusterer.cluster(
                     photos: photosSnapshot,
                     visibleRegion: regionSnapshot,
                     gridColumns: 13,
                     gridRows: 9
                 )
+                return next == current ? nil : next
             }.value
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled, let computed else { return }
             clusters = computed
+            clusterGeneration += 1
         }
     }
 
@@ -1318,9 +1293,93 @@ private struct JumpToPlacePopover: View {
 
 // MARK: - Pin & Cluster Marker View
 
-private struct PhotoPinView: View {
+/// Which cluster's tray is open. Pins read it themselves so that opening one leaves the map alone.
+@MainActor
+@Observable
+private final class MapPinHighlight {
+    var activeClusterID: String?
+}
+
+/// The map and its pins, updated only when the pins or the map style change.
+///
+/// Each time this view updates, MapKit re-measures every pin and re-sorts all of them once per pin.
+/// `PlacesMapView` re-evaluates on every selection change, so it must not reach the map from there.
+private struct PlacesMapCanvas: View, Equatable {
+    let clusters: [PhotoMapCluster]
+    let clusterGeneration: Int
+    let styleChoice: PlacesMapView.MapStyleChoice
+    @Binding var cameraPosition: MapCameraPosition
+    let highlight: MapPinHighlight
+    let model: AppModel
+    let onTap: (PhotoMapCluster) -> Void
+    let onDoubleTap: (PhotoMapCluster) -> Void
+    let onRegionChange: (GeoRegion) -> Void
+
+    nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.clusterGeneration == rhs.clusterGeneration && lhs.styleChoice == rhs.styleChoice
+    }
+
+    var body: some View {
+        Map(position: $cameraPosition) {
+            ForEach(clusters) { cluster in
+                Annotation(
+                    "",
+                    coordinate: CLLocationCoordinate2D(
+                        latitude: cluster.coordinate.latitude,
+                        longitude: cluster.coordinate.longitude
+                    ),
+                    anchor: .bottom
+                ) {
+                    SelectablePinView(cluster: cluster, highlight: highlight, model: model)
+                        .onTapGesture { onTap(cluster) }
+                        .simultaneousGesture(
+                            TapGesture(count: 2).onEnded { onDoubleTap(cluster) }
+                        )
+                }
+            }
+        }
+        .mapStyle(styleChoice.mapStyle)
+        .mapControls {
+            MapCompass()
+            MapScaleView()
+            MapZoomStepper()
+        }
+        .onMapCameraChange(frequency: .onEnd) { context in
+            let r = context.region
+            onRegionChange(GeoRegion(
+                center: GeoCoordinate(latitude: r.center.latitude, longitude: r.center.longitude),
+                latitudeDelta: r.span.latitudeDelta,
+                longitudeDelta: r.span.longitudeDelta
+            ))
+        }
+    }
+}
+
+private struct SelectablePinView: View {
+    let cluster: PhotoMapCluster
+    let highlight: MapPinHighlight
+    let model: AppModel
+
+    private var isSelected: Bool {
+        if highlight.activeClusterID == cluster.id { return true }
+        return !cluster.isCluster && model.selection.contains(cluster.representativePhoto.id)
+    }
+
+    var body: some View {
+        PhotoPinView(cluster: cluster, isSelected: isSelected)
+            .equatable()
+    }
+}
+
+private struct PhotoPinView: View, Equatable {
     let cluster: PhotoMapCluster
     let isSelected: Bool
+
+    nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.isSelected == rhs.isSelected
+            && lhs.cluster.photos.count == rhs.cluster.photos.count
+            && lhs.cluster.representativePhoto == rhs.cluster.representativePhoto
+    }
 
     private var photo: Photo { cluster.representativePhoto }
 
@@ -1397,17 +1456,6 @@ struct InspectorMiniMap: View {
     var onEditLocation: (() -> Void)? = nil
     var onRemoveLocation: (() -> Void)? = nil
 
-    private var coordinate: CLLocationCoordinate2D {
-        CLLocationCoordinate2D(latitude: latitude, longitude: longitude)
-    }
-
-    private var cameraPosition: MapCameraPosition {
-        .region(MKCoordinateRegion(
-            center: coordinate,
-            span: MKCoordinateSpan(latitudeDelta: 0.025, longitudeDelta: 0.025)
-        ))
-    }
-
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 8) {
@@ -1444,11 +1492,12 @@ struct InspectorMiniMap: View {
             }
 
             ZStack(alignment: .bottomLeading) {
-                Map(position: .constant(cameraPosition), interactionModes: []) {
-                    Marker(photo.title.isEmpty ? "Photo" : photo.title, coordinate: coordinate)
-                        .tint(Color.accentColor)
-                }
-                .mapStyle(.standard)
+                MiniMapCanvas(pin: MiniMapCanvas.Pin(
+                    photoID: photo.id,
+                    title: photo.title,
+                    latitude: latitude,
+                    longitude: longitude
+                ))
                 .frame(height: 150)
                 .clipShape(RoundedRectangle(cornerRadius: 8))
 
@@ -1471,6 +1520,61 @@ struct InspectorMiniMap: View {
             }
             .frame(height: 150)
             .help("Click to locate this photo on the Places map")
+        }
+    }
+}
+
+/// Draws the map once the selection rests on a photo. Creating a map view is by far the slowest part
+/// of the inspector, and nobody sees the ones made while arrowing through the grid or lightbox.
+private struct MiniMapCanvas: View {
+    struct Pin: Equatable {
+        let photoID: String
+        let title: String
+        let latitude: Double
+        let longitude: Double
+    }
+
+    private struct LoadKey: Equatable {
+        let pin: Pin
+        let isLightboxOpen: Bool
+    }
+
+    @Environment(AppModel.self) private var model
+    let pin: Pin
+
+    @State private var shownPin: Pin?
+
+    private static let settleDelay: Duration = .milliseconds(200)
+
+    var body: some View {
+        ZStack {
+            if let shownPin {
+                let coordinate = CLLocationCoordinate2D(latitude: shownPin.latitude, longitude: shownPin.longitude)
+                Map(
+                    position: .constant(.region(MKCoordinateRegion(
+                        center: coordinate,
+                        span: MKCoordinateSpan(latitudeDelta: 0.025, longitudeDelta: 0.025)
+                    ))),
+                    interactionModes: []
+                ) {
+                    Marker(shownPin.title.isEmpty ? "Photo" : shownPin.title, coordinate: coordinate)
+                        .tint(Color.accentColor)
+                }
+                .mapStyle(.standard)
+            }
+            // Never show the previous photo's location, even briefly.
+            if shownPin?.photoID != pin.photoID {
+                Rectangle().fill(Color(nsColor: .windowBackgroundColor))
+                Rectangle().fill(.quaternary)
+            }
+        }
+        .task(id: LoadKey(pin: pin, isLightboxOpen: model.lightboxPhotoID != nil)) {
+            guard shownPin != pin, model.lightboxPhotoID == nil else { return }
+            if shownPin?.photoID != pin.photoID {
+                try? await Task.sleep(for: Self.settleDelay)
+                guard !Task.isCancelled else { return }
+            }
+            shownPin = pin
         }
     }
 }

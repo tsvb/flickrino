@@ -68,6 +68,49 @@ struct FlowLayout: Layout {
     }
 }
 
+extension View {
+    /// Takes whatever space is offered and answers size questions without consulting the content.
+    ///
+    /// A window column asks its content for a minimum size on nearly every update. A scroll view can
+    /// only answer by laying out what it scrolls, although that has no bearing on the column's size.
+    func fillsAvailableSpace() -> some View {
+        FillLayout { self }
+    }
+}
+
+/// `.frame(maxWidth: .infinity)` is not enough here: SwiftUI still measures the content when it looks
+/// for alignment guides, so this reports none.
+private struct FillLayout: Layout {
+    /// Only used where no size is offered at all.
+    private static let idealSize = CGSize(width: 340, height: 480)
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        proposal.replacingUnspecifiedDimensions(by: Self.idealSize)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        for subview in subviews {
+            subview.place(at: bounds.origin, proposal: ProposedViewSize(bounds.size))
+        }
+    }
+
+    func explicitAlignment(
+        of guide: HorizontalAlignment,
+        in bounds: CGRect,
+        proposal: ProposedViewSize,
+        subviews: Subviews,
+        cache: inout ()
+    ) -> CGFloat? { nil }
+
+    func explicitAlignment(
+        of guide: VerticalAlignment,
+        in bounds: CGRect,
+        proposal: ProposedViewSize,
+        subviews: Subviews,
+        cache: inout ()
+    ) -> CGFloat? { nil }
+}
+
 struct TagCloud: View {
     let tags: [String]
     var existing: Set<String> = []

@@ -196,37 +196,33 @@ struct PhotoGridView: View {
 
                 LazyVGrid(columns: columns, spacing: 8) {
                     ForEach(model.photos) { photo in
-                        PhotoCell(
+                        PhotoGridCell(
                             photo: photo,
                             isSelected: model.selection.contains(photo.id),
                             isDropTarget: dropTargetPhotoID == photo.id,
                             size: preferredGridSize,
-                            maxPixelSize: preferredMaxPixels
+                            maxPixelSize: preferredMaxPixels,
+                            model: model,
+                            dragIDs: { dragPhotoIDs(for: photo) },
+                            onTap: {
+                                isGridFocused = true
+                                handleTap(photo: photo)
+                            },
+                            onDrop: { payloads in
+                                guard canReorderInAlbum,
+                                      let ids = PhotoDragPayload.validatedIDs(from: payloads) else { return false }
+                                Task { await model.reorderCurrentAlbum(moving: ids, before: photo.id) }
+                                return true
+                            },
+                            onDropTargeted: { targeted in
+                                if canReorderInAlbum {
+                                    dropTargetPhotoID = targeted ? photo.id : (dropTargetPhotoID == photo.id ? nil : dropTargetPhotoID)
+                                }
+                            },
+                            onRemoveFromAlbum: { album in removeFromAlbum(photo, album: album) }
                         )
+                        .equatable()
                         .id(photo.id)
-                        .onTapGesture {
-                            isGridFocused = true
-                            handleTap(photo: photo)
-                        }
-                        .simultaneousGesture(
-                            TapGesture(count: 2).onEnded {
-                                model.openLightbox(for: photo.id)
-                            }
-                        )
-                        .draggable(PhotoDragPayload(photoIDs: dragPhotoIDs(for: photo))) {
-                            dragPreview(for: photo)
-                        }
-                        .dropDestination(for: PhotoDragPayload.self) { payloads, _ in
-                            guard canReorderInAlbum,
-                                  let ids = PhotoDragPayload.validatedIDs(from: payloads) else { return false }
-                            Task { await model.reorderCurrentAlbum(moving: ids, before: photo.id) }
-                            return true
-                        } isTargeted: { targeted in
-                            if canReorderInAlbum {
-                                dropTargetPhotoID = targeted ? photo.id : (dropTargetPhotoID == photo.id ? nil : dropTargetPhotoID)
-                            }
-                        }
-                        .contextMenu { contextMenu(for: photo) }
                         .onAppear { handleAppear(photo: photo) }
                     }
                 }
@@ -241,6 +237,7 @@ struct PhotoGridView: View {
                     .padding(.bottom, 16)
                 }
             }
+            .fillsAvailableSpace()
             .background(Color(nsColor: .textBackgroundColor))
             .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { gridWidth = $0 }
             .focusable()
@@ -390,52 +387,14 @@ struct PhotoGridView: View {
         }
     }
 
-    @ViewBuilder
-    private func contextMenu(for photo: Photo) -> some View {
-        Button("View Full Size") {
-            model.openLightbox(for: photo.id)
-        }
-        if model.selection.count >= 2 {
-            Button("Compare Side-by-Side") {
-                let chosen = model.selectedPhotos
-                guard chosen.count >= 2 else { return }
-                model.openLightboxCompare(primaryID: chosen[0].id, secondaryID: chosen[1].id, in: chosen)
-            }
-        }
-        Button("Send to AI Queue") {
-            if !model.selection.contains(photo.id) {
-                model.selection = [photo.id]
-            }
-            model.enqueueSelectionInAIQueue(autoStart: false)
-        }
-        Divider()
-        Button("Open on Flickr") {
-            if let url = model.webURL(for: photo) { NSWorkspace.shared.open(url) }
-        }
-        Button("Copy Photo ID") {
-            NSPasteboard.general.clearContents()
-            NSPasteboard.general.setString(photo.id, forType: .string)
-        }
-        Divider()
-        Button("Select All") { model.selection = Set(model.photos.map(\.id)) }
-        Button("Deselect All") { model.selection = [] }
-        if let album = model.albumForCurrentSource {
-            Divider()
-            Button("Set as Album Cover") {
-                Task { await model.setAlbumCover(album, photoID: photo.id) }
-            }
-            .disabled(!model.canWrite)
-            Button("Remove from This Album", role: .destructive) {
-                if !model.selection.contains(photo.id) { model.selection = [photo.id] }
-                let targets = model.selection
-                if targets.count > 1 {
-                    pendingAlbumRemoval = PendingAlbumRemoval(album: album, photoIDs: targets)
-                    showRemoveFromAlbumConfirmation = true
-                } else {
-                    Task { await model.removeSelectedFromCurrentAlbum() }
-                }
-            }
-            .disabled(!model.canWrite)
+    private func removeFromAlbum(_ photo: Photo, album: Album) {
+        if !model.selection.contains(photo.id) { model.selection = [photo.id] }
+        let targets = model.selection
+        if targets.count > 1 {
+            pendingAlbumRemoval = PendingAlbumRemoval(album: album, photoIDs: targets)
+            showRemoveFromAlbumConfirmation = true
+        } else {
+            Task { await model.removeSelectedFromCurrentAlbum() }
         }
     }
 
@@ -444,22 +403,6 @@ struct PhotoGridView: View {
             return model.selectedPhotos.map(\.id)
         }
         return [photo.id]
-    }
-
-    private func dragPreview(for photo: Photo) -> some View {
-        let count = (model.selection.contains(photo.id) && model.selection.count > 1)
-            ? model.selection.count
-            : 1
-        return HStack(spacing: 8) {
-            RemoteImage(url: photo.url(size: .thumbnail), maxPixelSize: 160)
-                .frame(width: 44, height: 44)
-                .clipShape(RoundedRectangle(cornerRadius: 5))
-            Text(count > 1 ? "\(count) photos" : (photo.title.isEmpty ? "Untitled" : photo.title))
-                .font(.callout.weight(.medium))
-                .lineLimit(1)
-        }
-        .padding(8)
-        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 8))
     }
 
     private var statusBar: some View {
@@ -669,6 +612,130 @@ private struct SuggestedShootCard: View {
         guard !trimmed.isEmpty else { return }
         showTitlePopover = false
         onCreateAlbum(trimmed)
+    }
+}
+
+/// One grid tile with its gestures, drag and drop, and menu.
+///
+/// `PhotoGridView` re-evaluates on every selection change. Comparing only what a tile draws keeps the
+/// other visible tiles from rebuilding. The closures are left out of `==` on purpose: they read live
+/// state when they run, so one from an earlier evaluation behaves the same.
+private struct PhotoGridCell: View, Equatable {
+    let photo: Photo
+    let isSelected: Bool
+    let isDropTarget: Bool
+    let size: PhotoSize
+    let maxPixelSize: Int
+    let model: AppModel
+    let dragIDs: () -> [String]
+    let onTap: () -> Void
+    let onDrop: ([PhotoDragPayload]) -> Bool
+    let onDropTargeted: (Bool) -> Void
+    let onRemoveFromAlbum: (Album) -> Void
+
+    nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.isSelected == rhs.isSelected
+            && lhs.isDropTarget == rhs.isDropTarget
+            && lhs.size == rhs.size
+            && lhs.maxPixelSize == rhs.maxPixelSize
+            && lhs.photo == rhs.photo
+    }
+
+    var body: some View {
+        PhotoCell(
+            photo: photo,
+            isSelected: isSelected,
+            isDropTarget: isDropTarget,
+            size: size,
+            maxPixelSize: maxPixelSize
+        )
+        .onTapGesture(perform: onTap)
+        .simultaneousGesture(
+            TapGesture(count: 2).onEnded {
+                model.openLightbox(for: photo.id)
+            }
+        )
+        .draggable(PhotoDragPayload(photoIDs: dragIDs())) {
+            PhotoDragPreview(photo: photo, model: model)
+        }
+        .dropDestination(for: PhotoDragPayload.self) { payloads, _ in
+            onDrop(payloads)
+        } isTargeted: { targeted in
+            onDropTargeted(targeted)
+        }
+        .contextMenu {
+            PhotoGridCellMenu(photo: photo, model: model, onRemoveFromAlbum: onRemoveFromAlbum)
+        }
+    }
+}
+
+/// A view of its own so the tile does not depend on the selection. Drag previews and menus are
+/// hosted outside the window's view tree, so both take the model directly instead of from the environment.
+private struct PhotoDragPreview: View {
+    let photo: Photo
+    let model: AppModel
+
+    var body: some View {
+        let count = (model.selection.contains(photo.id) && model.selection.count > 1)
+            ? model.selection.count
+            : 1
+        HStack(spacing: 8) {
+            RemoteImage(url: photo.url(size: .thumbnail), maxPixelSize: 160)
+                .frame(width: 44, height: 44)
+                .clipShape(RoundedRectangle(cornerRadius: 5))
+            Text(count > 1 ? "\(count) photos" : (photo.title.isEmpty ? "Untitled" : photo.title))
+                .font(.callout.weight(.medium))
+                .lineLimit(1)
+        }
+        .padding(8)
+        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 8))
+    }
+}
+
+private struct PhotoGridCellMenu: View {
+    let photo: Photo
+    let model: AppModel
+    let onRemoveFromAlbum: (Album) -> Void
+
+    var body: some View {
+        Button("View Full Size") {
+            model.openLightbox(for: photo.id)
+        }
+        if model.selection.count >= 2 {
+            Button("Compare Side-by-Side") {
+                let chosen = model.selectedPhotos
+                guard chosen.count >= 2 else { return }
+                model.openLightboxCompare(primaryID: chosen[0].id, secondaryID: chosen[1].id, in: chosen)
+            }
+        }
+        Button("Send to AI Queue") {
+            if !model.selection.contains(photo.id) {
+                model.selection = [photo.id]
+            }
+            model.enqueueSelectionInAIQueue(autoStart: false)
+        }
+        Divider()
+        Button("Open on Flickr") {
+            if let url = model.webURL(for: photo) { NSWorkspace.shared.open(url) }
+        }
+        Button("Copy Photo ID") {
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(photo.id, forType: .string)
+        }
+        Divider()
+        Button("Select All") { model.selection = Set(model.photos.map(\.id)) }
+        Button("Deselect All") { model.selection = [] }
+        if let album = model.albumForCurrentSource {
+            Divider()
+            Button("Set as Album Cover") {
+                Task { await model.setAlbumCover(album, photoID: photo.id) }
+            }
+            .disabled(!model.canWrite)
+            Button("Remove from This Album", role: .destructive) {
+                onRemoveFromAlbum(album)
+            }
+            .disabled(!model.canWrite)
+        }
     }
 }
 

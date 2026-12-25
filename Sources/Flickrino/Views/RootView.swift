@@ -45,6 +45,7 @@ struct RootView: View {
             ))
             .inspector(isPresented: $showInspector) {
                 InspectorView()
+                    .fillsAvailableSpace()
                     .inspectorColumnWidth(min: 280, ideal: 340, max: 460)
             }
         }
@@ -242,7 +243,7 @@ private struct RootToolbarModifier: ViewModifier {
                     Label("Export / Backup", systemImage: "arrow.down.circle")
                 }
                 .disabled(!model.isConnected)
-                .help(model.selection.isEmpty
+                .help(!model.hasSelection
                     ? "Back up an album or your entire library"
                     : "Download selected photos or back up an album / full library")
 
@@ -251,7 +252,7 @@ private struct RootToolbarModifier: ViewModifier {
                 } label: {
                     Label("Add to Album", systemImage: "rectangle.stack.badge.plus")
                 }
-                .disabled(model.selection.isEmpty || !model.canWrite)
+                .disabled(!model.hasSelection || !model.canWrite)
 
                 Button {
                     model.enqueueSelectionInAIQueue(autoStart: false)
@@ -259,7 +260,7 @@ private struct RootToolbarModifier: ViewModifier {
                     Label("AI Queue", systemImage: "sparkles")
                 }
                 .disabled(!model.isConnected)
-                .help(model.selection.isEmpty ? "Open streaming AI Vision queue" : "Send selected photos to the AI Vision queue")
+                .help(!model.hasSelection ? "Open streaming AI Vision queue" : "Send selected photos to the AI Vision queue")
 
                 Button {
                     model.select(source: .places)
@@ -282,7 +283,7 @@ private struct RootToolbarModifier: ViewModifier {
                 } label: {
                     Label("Delete", systemImage: "trash")
                 }
-                .disabled(model.source.isWorkspace || !model.canDelete || model.selection.isEmpty)
+                .disabled(model.source.isWorkspace || !model.canDelete || !model.hasSelection)
                 .help(deleteHelpText)
             }
 

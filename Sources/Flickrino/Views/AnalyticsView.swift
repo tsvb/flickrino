@@ -394,24 +394,28 @@ struct AnalyticsView: View {
         defer { isLoadingScope = false }
 
         let photos = await loadPhotos(for: choice)
+        defer { releaseInBackground(photos) }
         guard !Task.isCancelled else { return }
 
-        let photoIDs = Set(photos.map(\.id))
-        let scopedExif = await model.exifCache.allEntries(for: photoIDs, onlyTags: MetadataAnalyzer.exifTags)
-        guard !Task.isCancelled else { return }
-
-        let computed = await Task.detached(priority: .userInitiated) {
-            let missing = photos.reduce(into: 0) { count, photo in
-                if scopedExif[photo.id] == nil { count += 1 }
-            }
-            let result = MetadataAnalyzer.analyze(photos: photos, exif: scopedExif)
-            return (result, missing)
-        }.value
-
+        let computed = await Self.analyze(photos, exifCache: model.exifCache)
         guard !Task.isCancelled, activeScope == choice else { return }
         analyzedCount = photos.count
-        missingExifCount = computed.1
-        analysis = computed.0
+        missingExifCount = computed.missingExif
+        analysis = computed.analysis
+    }
+
+    /// Runs off the main thread from end to end; even collecting the IDs of 100,000 photos takes
+    /// longer than a frame.
+    private nonisolated static func analyze(
+        _ photos: [Photo],
+        exifCache: ExifCache
+    ) async -> (analysis: LibraryAnalysis, missingExif: Int) {
+        let photoIDs = Set(photos.map(\.id))
+        let exif = await exifCache.allEntries(for: photoIDs, onlyTags: MetadataAnalyzer.exifTags)
+        let missing = photos.reduce(into: 0) { count, photo in
+            if exif[photo.id] == nil { count += 1 }
+        }
+        return (MetadataAnalyzer.analyze(photos: photos, exif: exif), missing)
     }
 
     private func fetchMissingExif(for choice: ScopeChoice) async {
@@ -441,20 +445,11 @@ struct AnalyticsView: View {
 
         // `ExifCache` already wrote the new entries and their search rows.
         await model.refreshIndexStats()
-        let photoIDs = Set(photos.map(\.id))
-        let updatedCached = await model.exifCache.allEntries(for: photoIDs, onlyTags: MetadataAnalyzer.exifTags)
-        let computed = await Task.detached(priority: .userInitiated) {
-            let missing = photos.reduce(into: 0) { count, photo in
-                if updatedCached[photo.id] == nil { count += 1 }
-            }
-            let result = MetadataAnalyzer.analyze(photos: photos, exif: updatedCached)
-            return (result, missing)
-        }.value
-
+        let computed = await Self.analyze(photos, exifCache: model.exifCache)
         guard activeScope == choice else { return }
         analyzedCount = photos.count
-        missingExifCount = computed.1
-        analysis = computed.0
+        missingExifCount = computed.missingExif
+        analysis = computed.analysis
     }
 
     private func quoted(_ value: String) -> String {

@@ -429,26 +429,32 @@ public enum MetadataAnalyzer {
 
     // MARK: - Export
 
+    /// Applies RFC 4180 quoting. Looks at bytes because Swift treats "\r\n" as one character, which a
+    /// search for "\n" or "\r" does not match, and an unquoted line break splits the row.
     private static func csvField(_ value: String) -> String {
-        if value.contains(",") || value.contains("\"") || value.contains("\n") || value.contains("\r") {
-            return "\"\(value.replacingOccurrences(of: "\"", with: "\"\""))\""
+        let needsQuotes = value.utf8.contains { byte in
+            byte == UInt8(ascii: ",") || byte == UInt8(ascii: "\"")
+                || byte == UInt8(ascii: "\n") || byte == UInt8(ascii: "\r")
         }
-        return value
+        guard needsQuotes else { return value }
+        return "\"\(value.replacingOccurrences(of: "\"", with: "\"\""))\""
     }
 
     /// Neutralizes CSV/spreadsheet formula injection (CWE-1236) for text cells before applying RFC 4180 quoting.
+    ///
+    /// Compares Unicode scalars, since a combining mark after "=" makes a different character.
     public static func csvTextField(_ value: String) -> String {
-        guard let first = value.first else { return "" }
+        let scalars = value.unicodeScalars
+        guard let first = scalars.first else { return "" }
         let isDangerousStart: Bool
-        if first == "=" || first == "+" || first == "-" || first == "@" || first == "\t" || first == "\r" {
+        if first == "\t" || first == "\r" {
             isDangerousStart = true
-        } else if let nonWS = value.first(where: { !$0.isWhitespace }) {
-            isDangerousStart = nonWS == "=" || nonWS == "+" || nonWS == "-" || nonWS == "@"
+        } else if let lead = scalars.first(where: { !$0.properties.isWhitespace }) {
+            isDangerousStart = lead == "=" || lead == "+" || lead == "-" || lead == "@"
         } else {
             isDangerousStart = false
         }
-        let safe = isDangerousStart ? "'" + value : value
-        return csvField(safe)
+        return csvField(isDangerousStart ? "'" + value : value)
     }
 
     /// Builds a CSV export of every analyzed photo along with key EXIF columns.

@@ -10,7 +10,6 @@ struct SidebarView: View {
     @State private var albumQuery = ""
     @State private var showAlbumSearch = false
     @State private var cachedAlbums: [Album] = []
-    @State private var targetedAlbumID: String?
     @State private var renaming: Album?
     @State private var deleting: Album?
     @State private var showDeleteAlbumConfirmation = false
@@ -103,57 +102,18 @@ struct SidebarView: View {
                 }
 
                 ForEach(cachedAlbums) { album in
-                    HStack(spacing: 8) {
-                        RemoteImage(url: album.coverURL, maxPixelSize: 120)
-                            .frame(width: 26, height: 26)
-                            .clipShape(RoundedRectangle(cornerRadius: 4))
-                        VStack(alignment: .leading, spacing: 1) {
-                            Text(album.title).lineLimit(1)
-                            Text("\(album.totalCount) item\(album.totalCount == 1 ? "" : "s")")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-                        Spacer(minLength: 0)
-                    }
-                    .padding(.vertical, 1)
-                    .background(
-                        targetedAlbumID == album.id ? Color.accentColor.opacity(0.22) : Color.clear,
-                        in: RoundedRectangle(cornerRadius: 6)
-                    )
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 6)
-                            .strokeBorder(targetedAlbumID == album.id ? Color.accentColor : Color.clear, lineWidth: 1.5)
-                    )
-                    .tag(PhotoSource.album(album.id))
-                    .dropDestination(for: PhotoDragPayload.self) { payloads, _ in
-                        guard model.canWrite,
-                              let ids = PhotoDragPayload.validatedIDs(from: payloads) else { return false }
-                        Task { await model.addPhotoIDs(ids, toAlbum: album) }
-                        return true
-                    } isTargeted: { targeted in
-                        if model.canWrite {
-                            targetedAlbumID = targeted ? album.id : (targetedAlbumID == album.id ? nil : targetedAlbumID)
-                        }
-                    }
-                    .contextMenu {
-                        Button("Back Up Album…") { onBackupAlbum(album) }
-                        Button("Rename…") { renaming = album }
-                            .disabled(!model.canWrite)
-                        Button("Open on Flickr") {
-                            if let url = URLValidator.buildFlickrAlbumWebURL(
-                                userID: model.token?.userID ?? "",
-                                albumID: album.id
-                            ) {
-                                NSWorkspace.shared.open(url)
-                            }
-                        }
-                        Divider()
-                        Button("Delete Album…", role: .destructive) {
+                    SidebarAlbumRow(
+                        album: album,
+                        model: model,
+                        onBackUp: { onBackupAlbum(album) },
+                        onRename: { renaming = album },
+                        onDelete: {
                             deleting = album
                             showDeleteAlbumConfirmation = true
                         }
-                        .disabled(!model.canWrite)
-                    }
+                    )
+                    .equatable()
+                    .tag(PhotoSource.album(album.id))
                 }
             } header: {
                 HStack(spacing: 6) {
@@ -226,6 +186,88 @@ struct SidebarView: View {
 }
 
 // MARK: - Isolated Sidebar Rows & Controls
+
+/// Compared by album alone, so switching views does not rebuild the row of every album. The closures
+/// only set sidebar state, which makes one from an earlier evaluation equivalent.
+private struct SidebarAlbumRow: View, Equatable {
+    let album: Album
+    let model: AppModel
+    let onBackUp: () -> Void
+    let onRename: () -> Void
+    let onDelete: () -> Void
+
+    @State private var isTargeted = false
+
+    nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.album == rhs.album
+    }
+
+    var body: some View {
+        HStack(spacing: 8) {
+            RemoteImage(url: album.coverURL, maxPixelSize: 120)
+                .frame(width: 26, height: 26)
+                .clipShape(RoundedRectangle(cornerRadius: 4))
+            VStack(alignment: .leading, spacing: 1) {
+                Text(album.title).lineLimit(1)
+                Text("\(album.totalCount) item\(album.totalCount == 1 ? "" : "s")")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(.vertical, 1)
+        .background(
+            isTargeted ? Color.accentColor.opacity(0.22) : Color.clear,
+            in: RoundedRectangle(cornerRadius: 6)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 6)
+                .strokeBorder(isTargeted ? Color.accentColor : Color.clear, lineWidth: 1.5)
+        )
+        .dropDestination(for: PhotoDragPayload.self) { payloads, _ in
+            guard model.canWrite,
+                  let ids = PhotoDragPayload.validatedIDs(from: payloads) else { return false }
+            Task { await model.addPhotoIDs(ids, toAlbum: album) }
+            return true
+        } isTargeted: { targeted in
+            isTargeted = targeted && model.canWrite
+        }
+        .contextMenu {
+            SidebarAlbumMenu(
+                album: album,
+                model: model,
+                onBackUp: onBackUp,
+                onRename: onRename,
+                onDelete: onDelete
+            )
+        }
+    }
+}
+
+private struct SidebarAlbumMenu: View {
+    let album: Album
+    let model: AppModel
+    let onBackUp: () -> Void
+    let onRename: () -> Void
+    let onDelete: () -> Void
+
+    var body: some View {
+        Button("Back Up Album…", action: onBackUp)
+        Button("Rename…", action: onRename)
+            .disabled(!model.canWrite)
+        Button("Open on Flickr") {
+            if let url = URLValidator.buildFlickrAlbumWebURL(
+                userID: model.token?.userID ?? "",
+                albumID: album.id
+            ) {
+                NSWorkspace.shared.open(url)
+            }
+        }
+        Divider()
+        Button("Delete Album…", role: .destructive, action: onDelete)
+            .disabled(!model.canWrite)
+    }
+}
 
 private struct SidebarPlacesRow: View {
     @Environment(AppModel.self) private var model
@@ -379,7 +421,7 @@ private struct SidebarNewAlbumButton: View {
         .buttonStyle(.plain)
         .foregroundStyle(.secondary)
         .help("Create an album from the selected photos")
-        .disabled(!model.canWrite || model.selection.isEmpty)
+        .disabled(!model.canWrite || !model.hasSelection)
     }
 }
 

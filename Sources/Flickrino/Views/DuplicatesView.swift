@@ -106,6 +106,7 @@ struct DuplicatesView: View {
             reclusterWithCachedEmbeddings()
         }
         .onDisappear {
+            releaseInBackground(scopePhotos)
             scopePhotos = []
         }
         .confirmationDialog(
