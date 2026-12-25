@@ -15,13 +15,20 @@ Flickrino is an independent project. It is not affiliated with Flickr or SmugMug
 
 ## Requirements
 
-- macOS 15 or later to run. Some Apple Intelligence features need macOS 26 or 27.
-- Xcode 27 to build.
+- macOS 15 or later, on Apple silicon or Intel. Some Apple Intelligence features
+  need macOS 26 or 27.
 - A Flickr account and your own [Flickr API key](https://www.flickr.com/services/apps/create/).
 
-There is no prebuilt download yet, so you build it yourself.
+## Install
 
-## Build and run
+Download the disk image from the
+[latest release](https://github.com/tsvb/flickrino/releases/latest), open it, and
+drag Flickrino to Applications. The app is signed and notarized by Apple. There is
+no automatic updater, so check that page for new versions.
+
+## Build from source
+
+You need Xcode 27.
 
 ```sh
 git clone https://github.com/tsvb/flickrino.git
@@ -30,7 +37,7 @@ cd flickrino
 open dist/Flickrino.app
 ```
 
-To install it properly:
+To install your build:
 
 ```sh
 cp -R dist/Flickrino.app /Applications/
