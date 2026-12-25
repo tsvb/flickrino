@@ -99,6 +99,9 @@ public struct BackupSummary: Sendable {
 
     public var succeededCount: Int { downloaded + skipped }
 
+    /// How many photos were dealt with, successfully or not. Less than `total` if the export was stopped.
+    public var attemptedCount: Int { succeededCount + failures.count }
+
     public init(
         total: Int,
         downloaded: Int,
@@ -251,6 +254,8 @@ public actor BackupExporter {
                     downloaded: downloaded, skipped: skipped, failed: failures.count,
                     bytesDownloaded: bytesDownloaded, currentFile: photo.title.isEmpty ? photo.id : photo.title
                 ))
+            case .canceled:
+                break
             }
         }
 
@@ -281,6 +286,7 @@ public actor BackupExporter {
         case downloaded(bytes: Int64, name: String)
         case skipped(name: String)
         case failed(Photo, String)
+        case canceled
     }
 
     private struct PreparedDirectories: Sendable {
@@ -499,8 +505,8 @@ public actor BackupExporter {
                 try? FileManager.default.removeItem(at: temp)
                 throw error
             }
-        } catch is CancellationError {
-            return .failed(item.photo, "Canceled")
+        } catch where error is CancellationError || Task.isCancelled {
+            return .canceled
         } catch {
             return .failed(item.photo, error.localizedDescription)
         }

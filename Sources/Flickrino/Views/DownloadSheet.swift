@@ -27,16 +27,13 @@ struct DownloadSheet: View {
     @State private var destination: URL?
     @State private var showPicker = false
 
-    @State private var isPreparingPlan = false
-    @State private var isRunning = false
-    @State private var progress: BackupProgress?
-    @State private var failedPlanItems: [BackupPlanItem] = []
-    @State private var lastSummary: BackupSummary?
+    @State private var run = BackupRun()
     @State private var downloadTask: Task<Void, Never>?
     @State private var showOverwriteConfirmation = false
     @State private var pendingRetryFailuresOnly = false
 
-    private var isBusy: Bool { isRunning || isPreparingPlan }
+    private var isBusy: Bool { run.isBusy }
+    private var lastSummary: BackupSummary? { run.lastSummary }
 
     private var selectedAlbum: Album? {
         guard let selectedAlbumID else { return nil }
@@ -147,14 +144,14 @@ struct DownloadSheet: View {
             }
             .fixedSize(horizontal: false, vertical: true)
 
-            if isPreparingPlan {
+            if run.isPreparingPlan {
                 HStack(spacing: 8) {
                     ProgressView().controlSize(.small)
                     Text("Building backup plan…")
                         .font(.callout)
                         .foregroundStyle(.secondary)
                 }
-            } else if let progress {
+            } else if let progress = run.progress {
                 progressPanel(progress)
             }
 
@@ -164,7 +161,7 @@ struct DownloadSheet: View {
                         NSWorkspace.shared.activateFileViewerSelecting([destination])
                     }
                 }
-                if !isBusy, let summary = lastSummary, !summary.failures.isEmpty, !failedPlanItems.isEmpty {
+                if !isBusy, let summary = lastSummary, !summary.failures.isEmpty, !run.failedPlanItems.isEmpty {
                     Button("Retry Failed (\(summary.failures.count))") {
                         requestStart(retryFailuresOnly: true)
                     }
@@ -241,7 +238,7 @@ struct DownloadSheet: View {
                 Spacer()
             }
 
-            if isRunning, !p.currentFile.isEmpty {
+            if run.isRunning, !p.currentFile.isEmpty {
                 Text(p.currentFile)
                     .font(.caption)
                     .foregroundStyle(.secondary)
@@ -358,185 +355,24 @@ struct DownloadSheet: View {
     }
 
     private func launchExport(retryFailuresOnly: Bool) {
+        guard let destination else { return }
+        let runScope: BackupRun.Scope = switch scope {
+        case .selected: .selected
+        case .album: .album(selectedAlbum)
+        case .fullLibrary: .fullLibrary
+        }
         downloadTask?.cancel()
-        downloadTask = Task { await start(retryFailuresOnly: retryFailuresOnly) }
-    }
-
-    private func start(retryFailuresOnly: Bool) async {
-        guard let client = model.client, let destination else { return }
-
-        let plan: [BackupPlanItem]
-        if retryFailuresOnly, !failedPlanItems.isEmpty {
-            plan = failedPlanItems
-        } else {
-            isPreparingPlan = true
-            let built: [BackupPlanItem]
-            do {
-                switch scope {
-                case .selected:
-                    built = try await model.buildBackupPlan(
-                        album: nil,
-                        fullLibrary: false,
-                        organizeIntoAlbumFolders: false
-                    )
-                case .album:
-                    built = try await model.buildBackupPlan(
-                        album: selectedAlbum,
-                        fullLibrary: false,
-                        organizeIntoAlbumFolders: organizeByAlbum
-                    )
-                case .fullLibrary:
-                    built = try await model.buildBackupPlan(
-                        album: nil,
-                        fullLibrary: true,
-                        organizeIntoAlbumFolders: organizeByAlbum
-                    )
-                }
-            } catch {
-                isPreparingPlan = false
-                downloadTask = nil
-                if !(error is CancellationError), !Task.isCancelled {
-                    let reason = HardenedSession.redactSensitiveText(error.localizedDescription)
-                    model.report("Backup not started: couldn\u{2019}t list every photo. \(reason)", kind: .failure)
-                }
-                return
-            }
-            isPreparingPlan = false
-            guard !Task.isCancelled else {
-                downloadTask = nil
-                return
-            }
-            plan = built
+        downloadTask = Task {
+            await run.start(
+                scope: runScope,
+                into: destination,
+                size: size,
+                skipExisting: skipExisting,
+                writeSidecars: writeSidecars,
+                organizeByAlbum: organizeByAlbum,
+                retryFailuresOnly: retryFailuresOnly,
+                model: model
+            )
         }
-
-        guard !plan.isEmpty else {
-            model.report("No photos matched the selected export scope.", kind: .info)
-            downloadTask = nil
-            return
-        }
-
-        lastSummary = nil
-        failedPlanItems = []
-        isRunning = true
-        progress = BackupProgress(
-            completed: 0,
-            total: plan.count,
-            downloaded: 0,
-            skipped: 0,
-            failed: 0,
-            bytesDownloaded: 0,
-            currentFile: ""
-        )
-
-        let scoped = destination.startAccessingSecurityScopedResource()
-        defer {
-            if scoped { destination.stopAccessingSecurityScopedResource() }
-            isRunning = false
-            downloadTask = nil
-        }
-
-        let options = BackupOptions(
-            size: size,
-            skipExisting: skipExisting,
-            writeJSONSidecars: writeSidecars,
-            writeManifest: scope != .selected || writeSidecars,
-            organizeIntoAlbumFolders: scope != .selected && organizeByAlbum
-        )
-
-        let planIDs = Set(plan.map(\.photo.id))
-        let exifSnapshot: [String: [ExifEntry]]
-        let visionSnapshot: [String: VisionResult]
-        if writeSidecars {
-            exifSnapshot = await model.exifCache.allEntries(for: planIDs)
-            var filteredVision: [String: VisionResult] = [:]
-            filteredVision.reserveCapacity(min(planIDs.count, model.visionResults.count))
-            for id in planIDs {
-                if let res = model.visionResults[id] {
-                    filteredVision[id] = res
-                }
-            }
-            visionSnapshot = filteredVision
-        } else {
-            exifSnapshot = [:]
-            visionSnapshot = [:]
-        }
-
-        guard !Task.isCancelled else { return }
-
-        let gate = BackupProgressGate()
-        let exporter = BackupExporter(client: client)
-        let summary = await exporter.export(
-            plan: plan,
-            into: destination,
-            options: options,
-            exifByPhotoID: exifSnapshot,
-            visionByPhotoID: visionSnapshot
-        ) { update in
-            guard gate.shouldEmit(completed: update.completed, total: update.total) else { return }
-            Task { @MainActor in
-                guard !gate.isFinished else { return }
-                progress = update
-            }
-        }
-
-        gate.markFinished()
-
-        if !summary.failures.isEmpty {
-            let failedIDs = Set(summary.failures.map(\.photo.id))
-            failedPlanItems = plan.filter { failedIDs.contains($0.photo.id) }
-        } else {
-            failedPlanItems = []
-        }
-
-        lastSummary = summary
-        progress = BackupProgress(
-            completed: summary.total,
-            total: summary.total,
-            downloaded: summary.downloaded,
-            skipped: summary.skipped,
-            failed: summary.failures.count,
-            bytesDownloaded: summary.bytesDownloaded,
-            currentFile: ""
-        )
-
-        var parts: [String] = []
-        if summary.downloaded > 0 { parts.append("\(summary.downloaded) downloaded") }
-        if summary.skipped > 0 { parts.append("\(summary.skipped) skipped") }
-        if !summary.failures.isEmpty { parts.append("\(summary.failures.count) failed") }
-        let detail = parts.isEmpty ? "Nothing to export." : parts.joined(separator: ", ") + "."
-        model.report(
-            "Backup finished: \(detail)",
-            kind: summary.failures.isEmpty ? .success : .failure
-        )
-    }
-}
-
-private final class BackupProgressGate: @unchecked Sendable {
-    private let lock = NSLock()
-    private var lastEmit: CFAbsoluteTime = 0
-    private var finished = false
-
-    var isFinished: Bool {
-        lock.lock()
-        defer { lock.unlock() }
-        return finished
-    }
-
-    func markFinished() {
-        lock.lock()
-        finished = true
-        lock.unlock()
-    }
-
-    func shouldEmit(completed: Int, total: Int) -> Bool {
-        let now = CFAbsoluteTimeGetCurrent()
-        lock.lock()
-        defer { lock.unlock() }
-        guard !finished else { return false }
-        if completed >= total || now - lastEmit >= 0.1 {
-            lastEmit = now
-            return true
-        }
-        return false
     }
 }

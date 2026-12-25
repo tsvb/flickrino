@@ -374,6 +374,7 @@ final class AppModel {
     @ObservationIgnored private var exifLoadGeneration = 0
     @ObservationIgnored private var searchDebounceTask: Task<Void, Never>?
     @ObservationIgnored private var syncTask: Task<Void, Never>?
+    @ObservationIgnored private var isFullSyncRunning = false
     @ObservationIgnored private var geocodeTask: Task<Void, Never>?
     @ObservationIgnored private var singlePlaceTask: Task<Void, Never>?
     @ObservationIgnored private var duplicateScanTask: Task<Void, Never>?
@@ -1146,6 +1147,7 @@ final class AppModel {
         activeExifPhotoID = nil
         searchDebounceTask?.cancel(); searchDebounceTask = nil
         syncTask?.cancel(); syncTask = nil
+        isFullSyncRunning = false
         syncStatus.cancelSync()
         geocodeTask?.cancel(); geocodeTask = nil
         singlePlaceTask?.cancel(); singlePlaceTask = nil
@@ -1277,6 +1279,10 @@ final class AppModel {
 
     func startIndexSync(forceFull: Bool = false) {
         guard let client else { return }
+        // This sync replaces the running one. If that was a rebuild, this has to be one too, or a
+        // refresh or an upload would quietly end the rebuild early.
+        let forceFull = forceFull || isFullSyncRunning
+        isFullSyncRunning = forceFull
         let previousSync = syncTask
         previousSync?.cancel()
         let generation = syncStatus.beginSync(
@@ -1285,6 +1291,7 @@ final class AppModel {
 
         syncTask = Task {
             defer {
+                if self.syncStatus.syncGeneration == generation { self.isFullSyncRunning = false }
                 self.syncStatus.endSync(generation: generation)
             }
             await self.waitForPendingSignOutCleanup()
@@ -1325,7 +1332,7 @@ final class AppModel {
                     await self.hydrateFromLocalIndex(preservingPosition: wasIndexReady)
                 }
                 if forceFull {
-                    self.report("Indexed \(stats.photoCount.formatted()) photos and \(stats.albumCount) albums.", kind: .success)
+                    self.report("Indexed \(stats.photoCount.formatted()) photo\(stats.photoCount == 1 ? "" : "s") and \(stats.albumCount) album\(stats.albumCount == 1 ? "" : "s").", kind: .success)
                 }
             } catch is CancellationError {
                 return
