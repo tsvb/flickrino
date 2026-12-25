@@ -2,7 +2,14 @@ import Foundation
 import Testing
 @testable import FlickrKit
 
-@Suite("Performance Regression Benchmarks")
+/// True when Rosetta is translating this process, which makes it too slow for these time limits.
+private let isTranslated: Bool = {
+    var translated: Int32 = 0
+    var size = MemoryLayout<Int32>.size
+    return sysctlbyname("sysctl.proc_translated", &translated, &size, nil, 0) == 0 && translated == 1
+}()
+
+@Suite("Performance Regression Benchmarks", .enabled(if: !isTranslated, "Time limits assume native code"))
 struct PerformanceRegressionTests {
 
     private static func makeSyntheticPhotos(count: Int) -> [Photo] {

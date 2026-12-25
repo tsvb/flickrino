@@ -28,3 +28,8 @@ so run that one locally if you change indexing, duplicates, tags, or backups.
 - `FlickrKit` has no UI code. Swift 6 strict concurrency stays on.
 - Use American English in code, comments, and interface text.
 - Never commit credentials, and use made-up values in tests.
+
+## Releases
+
+The maintainer builds, signs, and notarizes releases. See
+[RELEASING.md](RELEASING.md).

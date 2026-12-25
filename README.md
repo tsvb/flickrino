@@ -189,10 +189,11 @@ graph and coerces at the point of use.
 
 ## Notes
 
-- **Keychain prompts after a rebuild.** The bundle is ad-hoc signed, so its
-  identity changes on every build and macOS re-asks for keychain access. Set
-  `CODESIGN_IDENTITY` to a real signing identity to stop this:
-  `CODESIGN_IDENTITY="Developer ID Application: …" ./Scripts/build-app.sh`
+- **Keychain prompts after a rebuild.** Without a certificate, the app is ad-hoc
+  signed, so its identity changes on every build and macOS asks for keychain
+  access again. `build-app.sh` avoids this by signing with your Developer ID
+  Application certificate if you have one. To use a different certificate, set
+  `CODESIGN_IDENTITY` to its name, or set it to `-` for ad-hoc signing.
 - **Rate limit.** Flickr allows roughly 3600 calls per hour per key. Bulk EXIF
   analysis is the only thing that gets near it, and its cache means you pay
   that once.
