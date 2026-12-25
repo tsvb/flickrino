@@ -39,7 +39,8 @@ count_tests
 
 echo "▸ build the app"
 APP=".build/check/Flickrino.app"
-quietly env APP="$APP" CONFIG=release Scripts/build-app.sh
+# In a build folder of its own: sharing one with the tests makes each rebuild the other.
+quietly env APP="$APP" SCRATCH=.build/check/build CONFIG=release Scripts/build-app.sh
 quietly codesign --verify --deep --strict "$APP"
 
 echo "✓ all checks passed"
