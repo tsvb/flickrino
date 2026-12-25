@@ -13,9 +13,21 @@ swift test
 ./Scripts/build-app.sh   # builds dist/Flickrino.app
 ```
 
-CI runs the tests and builds the app on every pull request. It skips the
-`PerformanceRegressionTests` suite, whose time limits assume a development Mac,
-so run that one locally if you change indexing, duplicates, tags, or backups.
+There is no hosted CI, so please run every check before you open a pull request:
+
+```sh
+./Scripts/check.sh
+```
+
+It runs all the tests, builds the app, and verifies its signature. To run it
+automatically before each push, turn on the hook once per clone:
+
+```sh
+git config core.hooksPath .githooks
+```
+
+The speed tests have time limits that assume an idle Apple silicon Mac. If only
+those fail, close what else is running and try again.
 
 ## Ground rules
 

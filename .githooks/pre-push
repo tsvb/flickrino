@@ -1,0 +1,36 @@
+#!/bin/bash
+# Runs Scripts/check.sh on what is about to be pushed, and stops the push if it fails.
+# To push without it: git push --no-verify
+set -euo pipefail
+
+# Git sets GIT_DIR and the like for hooks, which would confuse the worktree below.
+# shellcheck disable=SC2046  # one variable name per word
+unset $(git rev-parse --local-env-vars)
+cd "$(git rev-parse --show-toplevel)"
+
+commits=""
+while read -r _ sha _ _; do
+  [[ "$sha" =~ ^0+$ ]] && continue  # deletes a branch or tag
+  # Nothing to check when every commit is on GitHub already, as with a release tag.
+  [ -n "$(git rev-list -n 1 "$sha" --not --remotes)" ] || continue
+  commits+="$(git rev-parse "$sha^{commit}")"$'\n'
+done
+
+# shellcheck disable=SC2013  # one hash per word
+for commit in $(sort -u <<<"$commits"); do
+  echo "Checking ${commit:0:7} before pushing"
+  if [ "$commit" = "$(git rev-parse HEAD)" ] && [ -z "$(git status --porcelain)" ]; then
+    Scripts/check.sh </dev/null
+    continue
+  fi
+  # The files here are not what is being pushed, so check a clean copy of the commit.
+  # It takes longer, because it builds from scratch.
+  copy="$(mktemp -d)"
+  trap 'git worktree remove --force "$copy/flickrino" 2>/dev/null || true; rm -rf "$copy"' EXIT
+  git worktree add --quiet --detach "$copy/flickrino" "$commit"
+  [ -x "$copy/flickrino/Scripts/check.sh" ] || { echo "✗ ${commit:0:7} has no Scripts/check.sh; rebase it onto main, or use --no-verify" >&2; exit 1; }
+  "$copy/flickrino/Scripts/check.sh" </dev/null
+  git worktree remove --force "$copy/flickrino"
+  rm -rf "$copy"
+  trap - EXIT
+done

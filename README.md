@@ -1,6 +1,5 @@
 # Flickrino
 
-[![CI](https://github.com/tsvb/flickrino/actions/workflows/ci.yml/badge.svg)](https://github.com/tsvb/flickrino/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
 A native macOS app for managing your own Flickr library: browse and search it

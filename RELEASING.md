@@ -3,7 +3,7 @@
 Flickrino is distributed outside the App Store as a disk image. The app and the
 disk image are both signed with a Developer ID and notarized by Apple, so it
 opens without a Gatekeeper warning. `Scripts/release.sh` does all of it on a
-developer's Mac. No signing credentials are stored in this repository or in CI.
+developer's Mac. No signing credentials are stored in this repository.
 
 ## One-time setup
 
