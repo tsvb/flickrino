@@ -174,10 +174,12 @@ Sources/FlickrKit/          # no UI, fully testable
 
 Sources/Flickrino/          # SwiftUI app
   AppModel.swift            # all app state, @Observable
+  UploadQueue.swift         # staging, scanning, and uploading files
+  BackupRun.swift           # one backup's plan, progress, and result
   Views/
 
 Tests/FlickrKitTests/       # OAuth vectors, response parsing, EXIF normalization, sync
-Tests/FlickrinoTests/       # AppModel writes and deletes against a fake Flickr
+Tests/FlickrinoTests/       # edits, syncs, uploads, and backups against a fake Flickr
 ```
 
 `JSONValue` exists because Flickr is inconsistent about types — `views` comes
