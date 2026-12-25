@@ -93,6 +93,76 @@ struct DownloadSource: Sendable, Equatable {
     }
 }
 
+/// A download that reached the server but did not produce the photo or video.
+struct DownloadError: LocalizedError, Equatable {
+    let errorDescription: String?
+
+    init(_ message: String) { errorDescription = message }
+}
+
+extension DownloadSource {
+    private static let maxAttempts = 3
+
+    /// Downloads to a temporary file, which the caller must move or delete.
+    ///
+    /// Busy-server answers and dropped connections are retried. Everything else that is not the media
+    /// itself is an error, since a saved error page would count as backed up from then on.
+    func fetch(session: URLSession) async throws -> (file: URL, response: URLResponse) {
+        var attempt = 0
+        while true {
+            try Task.checkCancellation()
+            let canRetry = attempt + 1 < Self.maxAttempts
+            let retryDelay: Duration
+            do {
+                let (temp, response) = try await session.download(from: url)
+                let http = response as? HTTPURLResponse
+                if canRetry, let http, http.statusCode == 429 || (500...504).contains(http.statusCode) {
+                    try? FileManager.default.removeItem(at: temp)
+                    retryDelay = RetryPolicy.delay(for: http, attempt: attempt)
+                } else {
+                    do {
+                        try validate(response)
+                    } catch {
+                        try? FileManager.default.removeItem(at: temp)
+                        throw error
+                    }
+                    return (temp, response)
+                }
+            } catch let error as URLError where error.code == .cancelled {
+                throw CancellationError()
+            } catch let error as URLError where canRetry && Self.isTransient(error) {
+                retryDelay = RetryPolicy.backoffDelay(attempt: attempt)
+            }
+            try await Task.sleep(for: retryDelay)
+            attempt += 1
+        }
+    }
+
+    private func validate(_ response: URLResponse) throws {
+        if let finalURL = response.url, !allows(finalURL) {
+            throw DownloadError("Blocked redirect to untrusted host")
+        }
+        if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
+            throw DownloadError("HTTP \(http.statusCode)")
+        }
+        // Flickr can answer for a missing photo by redirecting to a stock "unavailable" picture.
+        if response.url?.lastPathComponent.lowercased().hasPrefix("photo_unavailable") == true {
+            throw DownloadError("Flickr says this photo is unavailable")
+        }
+        let type = response.mimeType?.lowercased() ?? ""
+        if ["text/html", "text/xml", "application/xml", "application/xhtml+xml", "application/json"].contains(type) {
+            throw DownloadError("Flickr sent a web page instead of the \(isVideoStream ? "video" : "photo")")
+        }
+    }
+
+    private static func isTransient(_ error: URLError) -> Bool {
+        switch error.code {
+        case .timedOut, .networkConnectionLost, .cannotConnectToHost: return true
+        default: return false
+        }
+    }
+}
+
 public actor Downloader {
     private let client: FlickrClient
 
@@ -123,17 +193,8 @@ public actor Downloader {
             try Task.checkCancellation()
             let source = try await DownloadSource.resolve(client: client, photo: photo, size: size)
 
-            let (temp, response) = try await client.downloadSession.download(from: source.url)
+            let (temp, response) = try await source.fetch(session: client.downloadSession)
             do {
-                if let finalURL = response.url, !source.allows(finalURL) {
-                    try? FileManager.default.removeItem(at: temp)
-                    return DownloadResult(photo: photo, fileURL: nil, error: "Blocked redirect to untrusted host")
-                }
-                if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
-                    try? FileManager.default.removeItem(at: temp)
-                    return DownloadResult(photo: photo, fileURL: nil, error: "HTTP \(http.statusCode)")
-                }
-
                 let destination = try uniqueDestination(
                     for: photo,
                     extension: source.fileExtension(for: response),
@@ -167,13 +228,8 @@ public actor Downloader {
     /// clobbers an existing file or follows a symlink outside `directory`.
     private func uniqueDestination(for photo: Photo, extension ext: String, in directory: URL) throws -> URL {
         let safeID = SecureFileIO.sanitizedIdentifier(photo.id, fallback: "photo")
-        let sanitized = photo.title
-            .replacingOccurrences(of: "/", with: "-")
-            .replacingOccurrences(of: ":", with: "-")
-            .replacingOccurrences(of: "\\", with: "-")
-            .replacingOccurrences(of: "\0", with: "")
-            .trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: ".")))
-        let base = sanitized.isEmpty ? safeID : "\(sanitized.prefix(80))_\(safeID)"
+        let title = BackupExporter.sanitizedTitle(photo.title)
+        let base = title.isEmpty ? safeID : "\(title)_\(safeID)"
 
         let fm = FileManager.default
         var candidate = directory.appendingPathComponent("\(base).\(ext)")

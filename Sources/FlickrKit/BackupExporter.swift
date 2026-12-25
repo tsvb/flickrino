@@ -1,4 +1,5 @@
 import Foundation
+import ImageIO
 
 /// Pure ordering helper for intra-album drag-and-drop reordering.
 public enum AlbumOrdering {
@@ -131,7 +132,8 @@ public struct BackupPlanItem: Sendable {
 /// Incremental, sidecar-aware Flickr library and album backup exporter.
 ///
 /// - Uses deterministic `<cleanTitle>_<photoID>.<ext>` filenames so re-running against
-///   the same folder skips files already on disk.
+///   the same folder skips files already on disk. When originals are requested, a smaller copy
+///   left by an earlier export does not count.
 /// - On macOS APFS, photos belonging to multiple albums are downloaded once and cloned
 ///   (copy-on-write) into any additional album folders so every album directory is complete.
 /// - Optionally writes `.json` metadata sidecars (title, description, tags, albums, EXIF,
@@ -142,6 +144,8 @@ public actor BackupExporter {
     public init(client: FlickrClient) {
         self.client = client
     }
+
+    private static let unfiledFolder = "Not in an Album"
 
     /// Builds a structured backup plan for a full library, single album, or flat selection.
     public static func buildPlan(
@@ -155,7 +159,6 @@ public actor BackupExporter {
         }
 
         // Map photoID -> ordered list of albums it belongs to
-        let albumByID = Dictionary(uniqueKeysWithValues: albums.map { ($0.id, $0) })
         var photoAlbums: [String: [Album]] = [:]
         for album in albums {
             for photoID in albumMemberships[album.id] ?? [] {
@@ -163,26 +166,27 @@ public actor BackupExporter {
             }
         }
 
-        // Disambiguate duplicate album titles cleanly (`Trip` + `Trip_<albumID>`).
-        var titleCounts: [String: Int] = [:]
+        // Disambiguate duplicate album titles cleanly (`Trip_<albumID>`). Mac volumes usually ignore
+        // case, so "Trip" and "trip" would otherwise share a folder.
+        var titleCounts: [String: Int] = [unfiledFolder.lowercased(): 1]
         for album in albums {
             let safeAlbumID = SecureFileIO.sanitizedIdentifier(album.id, fallback: "album")
             let clean = sanitizedFolderName(album.title, fallback: safeAlbumID)
-            titleCounts[clean, default: 0] += 1
+            titleCounts[clean.lowercased(), default: 0] += 1
         }
         func folderName(for album: Album) -> String {
             let safeAlbumID = SecureFileIO.sanitizedIdentifier(album.id, fallback: "album")
             let clean = sanitizedFolderName(album.title, fallback: safeAlbumID)
-            if (titleCounts[clean] ?? 0) > 1 {
+            if (titleCounts[clean.lowercased()] ?? 0) > 1 {
                 return "\(clean)_\(safeAlbumID)"
             }
             return clean
         }
 
         return photos.map { photo in
-            let memberAlbums = (photoAlbums[photo.id] ?? []).compactMap { albumByID[$0.id] }
+            let memberAlbums = photoAlbums[photo.id] ?? []
             if memberAlbums.isEmpty {
-                return BackupPlanItem(photo: photo, folders: ["Not in an Album"], albumNames: [])
+                return BackupPlanItem(photo: photo, folders: [unfiledFolder], albumNames: [])
             }
             let folders = memberAlbums.map(folderName(for:))
             let names = memberAlbums.map(\.title)
@@ -310,6 +314,10 @@ public actor BackupExporter {
             }
         }
 
+        for dir in dirByFolder.values {
+            removeAbandonedPartialFiles(in: dir)
+        }
+
         var existingByDir: [URL: [String: URL]] = [:]
         if skipExisting {
             let uniqueDirs = Set(dirByFolder.values)
@@ -321,6 +329,26 @@ public actor BackupExporter {
         return PreparedDirectories(dirByFolder: dirByFolder, existingByDir: existingByDir)
     }
 
+    /// Removes staging files left behind when the app quit or the drive was unplugged mid-export.
+    /// Only names this exporter creates, and only after a day, so a running export is never touched.
+    nonisolated static func removeAbandonedPartialFiles(in directory: URL, olderThan age: TimeInterval = 24 * 60 * 60) {
+        let fm = FileManager.default
+        guard let names = try? fm.contentsOfDirectory(atPath: directory.path) else { return }
+        let cutoff = Date().addingTimeInterval(-age)
+        for name in names where name.hasPrefix(partialPrefix) && name.hasSuffix(partialSuffix) {
+            let id = name.dropFirst(partialPrefix.count).dropLast(partialSuffix.count)
+            guard UUID(uuidString: String(id)) != nil else { continue }
+            let file = directory.appendingPathComponent(name)
+            guard SecureFileIO.isRegularNonSymlinkFile(file),
+                  let modified = (try? file.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate,
+                  modified < cutoff else { continue }
+            try? fm.removeItem(at: file)
+        }
+    }
+
+    private static let partialPrefix = ".flickrino-"
+    private static let partialSuffix = ".partial"
+
     private nonisolated static func indexExistingPhotoFiles(
         in directory: URL,
         rootDirectory: URL
@@ -331,7 +359,7 @@ public actor BackupExporter {
             options: [.skipsHiddenFiles]
         ) else { return [:] }
 
-        var index: [String: URL] = [:]
+        var index: [String: (file: URL, size: Int)] = [:]
         index.reserveCapacity(files.count)
         for file in files {
             let ext = file.pathExtension.lowercased()
@@ -339,16 +367,20 @@ public actor BackupExporter {
             guard let vals = try? file.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey, .isSymbolicLinkKey]),
                   vals.isSymbolicLink != true,
                   vals.isRegularFile == true,
-                  (vals.fileSize ?? 0) > 0,
+                  let size = vals.fileSize, size > 0,
                   SecureFileIO.isContained(file, inside: rootDirectory)
             else { continue }
 
             let stem = file.deletingPathExtension().lastPathComponent
             let isVideo = DownloadSource.isVideoFile(file)
-            // A video can sit beside the poster frame an earlier version saved; the video wins.
+            // A video can sit beside the poster frame an earlier version saved, and an original beside
+            // a smaller copy with another name. The video wins, then the larger file.
             func record(_ key: String) {
-                if let known = index[key], !isVideo || DownloadSource.isVideoFile(known) { return }
-                index[key] = file
+                if let known = index[key] {
+                    let knownIsVideo = DownloadSource.isVideoFile(known.file)
+                    guard isVideo == knownIsVideo ? size > known.size : isVideo else { return }
+                }
+                index[key] = (file, size)
             }
             record(stem)
             var searchStart = stem.startIndex
@@ -360,7 +392,28 @@ public actor BackupExporter {
                 searchStart = next
             }
         }
-        return index
+        return index.mapValues(\.file)
+    }
+
+    /// The largest file that could still be one of Flickr's resized copies (2048 px at most).
+    private static let maxResizedCopyBytes = 4 * 1024 * 1024
+
+    /// True when originals were asked for but `file` is clearly a resized copy from an earlier export.
+    ///
+    /// Only answers true if Flickr has given us the original's address. Otherwise the best available
+    /// download may be a resized copy too, and every run would fetch it again.
+    nonisolated static func isResizedCopy(_ file: URL, of photo: Photo, requested size: PhotoSize) -> Bool {
+        guard size == .original, !DownloadSource.expectsVideo(photo, size: size),
+              let width = photo.originalWidth, let height = photo.originalHeight, width > 0, height > 0,
+              photo.url(size: .original) != nil,
+              let bytes = (try? file.resourceValues(forKeys: [.fileSizeKey]))?.fileSize, bytes < maxResizedCopyBytes,
+              let source = CGImageSourceCreateWithURL(file as CFURL, [kCGImageSourceShouldCache: false] as CFDictionary),
+              let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+              let savedWidth = props[kCGImagePropertyPixelWidth] as? Int,
+              let savedHeight = props[kCGImagePropertyPixelHeight] as? Int
+        else { return false }
+        // Long edges, because a rotated original swaps width and height.
+        return Double(max(savedWidth, savedHeight)) < 0.9 * Double(max(width, height))
     }
 
     private nonisolated static func isSymlink(_ url: URL) -> Bool {
@@ -411,7 +464,8 @@ public actor BackupExporter {
                SecureFileIO.isContained(existingFile, inside: rootDirectory),
                // Earlier versions saved a video's poster frame; that must not count as backed up.
                !DownloadSource.expectsVideo(item.photo, size: options.size)
-                   || DownloadSource.isVideoFile(existingFile) {
+                   || DownloadSource.isVideoFile(existingFile),
+               !isResizedCopy(existingFile, of: item.photo, requested: options.size) {
                 try mirrorExistingFileAndSidecars(
                     existingFile: existingFile,
                     extraDirs: Array(targetDirs.dropFirst()),
@@ -426,17 +480,8 @@ public actor BackupExporter {
 
             let source = try await DownloadSource.resolve(client: client, photo: item.photo, size: options.size)
 
-            let (temp, response) = try await client.downloadSession.download(from: source.url)
+            let (temp, response) = try await source.fetch(session: client.downloadSession)
             do {
-                if let finalURL = response.url, !source.allows(finalURL) {
-                    try? FileManager.default.removeItem(at: temp)
-                    return .failed(item.photo, "Blocked redirect to untrusted host")
-                }
-                if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
-                    try? FileManager.default.removeItem(at: temp)
-                    return .failed(item.photo, "HTTP \(http.statusCode)")
-                }
-
                 let filename = canonicalFilename(for: item.photo, extension: source.fileExtension(for: response))
                 let fileSize = try finalizeDownloadedFile(
                     tempFile: temp,
@@ -507,7 +552,7 @@ public actor BackupExporter {
 
         // Stage on the destination volume, then rename over the old file in one step, so a full disk
         // or an unplugged drive can't leave the backup without either copy.
-        let staged = primaryDir.appendingPathComponent(".flickrino-\(UUID().uuidString).partial")
+        let staged = primaryDir.appendingPathComponent("\(partialPrefix)\(UUID().uuidString)\(partialSuffix)")
         do {
             try fm.moveItem(at: tempFile, to: staged)
             guard rename(staged.path, primaryDest.path) == 0 else {
@@ -585,23 +630,49 @@ public actor BackupExporter {
         return encoder
     }
 
+    /// Mac file systems allow 255 UTF-16 units in a name. These leave room for what gets appended:
+    /// an ID, a counter, an extension and `.json`.
+    private static let maxFolderNameLength = 190
+    private static let maxTitleLength = 160
+
     public static func sanitizedFolderName(_ raw: String, fallback: String) -> String {
-        let cleaned = raw
-            .replacingOccurrences(of: "/", with: "-")
-            .replacingOccurrences(of: ":", with: "-")
-            .replacingOccurrences(of: "\\", with: "-")
-            .replacingOccurrences(of: "\0", with: "")
-            .trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: ".")))
-        if cleaned.isEmpty || cleaned == "." || cleaned == ".." {
-            return fallback
+        let cleaned = sanitizedComponent(raw, maxLength: maxFolderNameLength)
+        return cleaned.isEmpty ? fallback : cleaned
+    }
+
+    /// A photo title made safe for use at the start of a file name. Empty if nothing usable is left.
+    static func sanitizedTitle(_ raw: String) -> String {
+        sanitizedComponent(raw, maxLength: maxTitleLength)
+    }
+
+    /// Works on Unicode scalars, since a combining mark after "/" makes a different character.
+    private static func sanitizedComponent(_ raw: String, maxLength: Int) -> String {
+        var scalars = String.UnicodeScalarView()
+        for scalar in raw.unicodeScalars {
+            switch scalar {
+            case "/", ":", "\\": scalars.append("-")
+            case "\0": continue
+            default: scalars.append(scalar)
+            }
         }
-        return String(cleaned.prefix(80))
+        let cleaned = String(scalars)
+            .trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: ".")))
+
+        // Emoji can take a dozen or more units each, so counting characters alone is not enough.
+        var result = ""
+        var length = 0
+        for character in cleaned.prefix(80) {
+            length += character.utf16.count
+            guard length <= maxLength else { break }
+            result.append(character)
+        }
+        return result
     }
 
     public static func canonicalFilename(for photo: Photo, extension ext: String) -> String {
         let cleanExt = SecureFileIO.sanitizedExtension(ext, fallback: "jpg")
         let safeID = SecureFileIO.sanitizedIdentifier(photo.id, fallback: "photo")
-        let cleanTitle = sanitizedFolderName(photo.title, fallback: "")
+        let cleanTitle = sanitizedTitle(photo.title)
         let base = cleanTitle.isEmpty ? safeID : "\(cleanTitle)_\(safeID)"
         return "\(base).\(cleanExt)"
     }

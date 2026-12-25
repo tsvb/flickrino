@@ -56,13 +56,18 @@ public enum FlickrTags {
     }
 
     /// Formats tags for Flickr write endpoints (`setTags`, `upload`).
-    /// Multi-word tags are wrapped in quotes; embedded double quotes are stripped so
+    /// Tags containing any whitespace are wrapped in quotes; embedded double quotes are stripped so
     /// Flickr's parser cannot split a tag prematurely.
+    ///
+    /// Works on Unicode scalars, since a combining mark after a quote makes a different character.
     public static func encodeForAPI(_ tags: [String]) -> String {
         tags
-            .map { $0.replacingOccurrences(of: "\"", with: "").trimmingCharacters(in: .whitespacesAndNewlines) }
+            .map { tag in
+                String(String.UnicodeScalarView(tag.unicodeScalars.filter { $0 != "\"" }))
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+            }
             .filter { !$0.isEmpty }
-            .map { $0.contains(" ") ? "\"\($0)\"" : $0 }
+            .map { $0.unicodeScalars.contains { $0.properties.isWhitespace } ? "\"\($0)\"" : $0 }
             .joined(separator: " ")
     }
 }

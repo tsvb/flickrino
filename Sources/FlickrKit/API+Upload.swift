@@ -141,7 +141,7 @@ public extension FlickrClient {
         fields: [String: String],
         fileURL: URL
     ) async throws {
-        let cancelled = Mutex(false)
+        let isCanceled = Mutex(false)
         try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
                 DispatchQueue.global(qos: .utility).async {
@@ -152,7 +152,7 @@ public extension FlickrClient {
                             boundary: boundary,
                             fields: fields,
                             fileURL: fileURL,
-                            isCancelled: { cancelled.withLock { $0 } }
+                            isCancelled: { isCanceled.withLock { $0 } }
                         )
                         continuation.resume()
                     } catch {
@@ -161,7 +161,7 @@ public extension FlickrClient {
                 }
             }
         } onCancel: {
-            cancelled.withLock { $0 = true }
+            isCanceled.withLock { $0 = true }
         }
     }
 
@@ -190,11 +190,7 @@ public extension FlickrClient {
             try write("\(value)\r\n")
         }
 
-        let safeFilename = fileURL.lastPathComponent
-            .replacingOccurrences(of: "\\", with: "\\\\")
-            .replacingOccurrences(of: "\"", with: "_")
-            .replacingOccurrences(of: "\r", with: "")
-            .replacingOccurrences(of: "\n", with: "")
+        let safeFilename = multipartFilename(fileURL.lastPathComponent)
 
         try write("--\(boundary)\r\n")
         try write("Content-Disposition: form-data; name=\"photo\"; filename=\"\(safeFilename)\"\r\n")
@@ -209,6 +205,21 @@ public extension FlickrClient {
         }
 
         try write("\r\n--\(boundary)--\r\n")
+    }
+
+    /// Makes a file name safe inside a quoted multipart header, so it cannot end the header early.
+    /// Works on Unicode scalars, since a combining mark after a quote makes a different character.
+    static func multipartFilename(_ raw: String) -> String {
+        var safe = String.UnicodeScalarView()
+        for scalar in raw.unicodeScalars {
+            switch scalar {
+            case "\\": safe.append(contentsOf: "\\\\".unicodeScalars)
+            case "\"": safe.append("_")
+            case _ where scalar.value < 0x20 || scalar.value == 0x7F: continue
+            default: safe.append(scalar)
+            }
+        }
+        return String(safe)
     }
 
     /// The upload endpoint answers with `<rsp stat="ok"><photoid>…</photoid></rsp>`.

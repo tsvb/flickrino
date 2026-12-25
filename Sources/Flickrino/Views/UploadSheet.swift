@@ -493,12 +493,14 @@ struct UploadSheet: View {
             return
         }
 
-        let livePaths = items.map { $0.url.standardizedFileURL.path }
+        let livePaths = Set(items.map { $0.url.standardizedFileURL.path })
         var toRelease: [URL] = []
         for scopedURL in activeSecurityScopedURLs {
             let rootPath = scopedURL.standardizedFileURL.path
+            // Files dropped one by one match exactly; only dropped folders need the full search.
+            if livePaths.contains(rootPath) { continue }
             let prefix = rootPath.hasSuffix("/") ? rootPath : rootPath + "/"
-            let stillUsed = livePaths.contains { $0 == rootPath || $0.hasPrefix(prefix) }
+            let stillUsed = livePaths.contains { $0.hasPrefix(prefix) }
             if !stillUsed {
                 toRelease.append(scopedURL)
             }

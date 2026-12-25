@@ -437,7 +437,8 @@ public enum MetadataAnalyzer {
                 || byte == UInt8(ascii: "\n") || byte == UInt8(ascii: "\r")
         }
         guard needsQuotes else { return value }
-        return "\"\(value.replacingOccurrences(of: "\"", with: "\"\""))\""
+        // `.literal`, because a quote followed by a combining mark is otherwise not matched.
+        return "\"\(value.replacingOccurrences(of: "\"", with: "\"\"", options: .literal))\""
     }
 
     /// Neutralizes CSV/spreadsheet formula injection (CWE-1236) for text cells before applying RFC 4180 quoting.

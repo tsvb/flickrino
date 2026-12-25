@@ -133,7 +133,7 @@ struct BackupAndOrderingTests {
             downloadHits.withLock { $0 += 1 }
             let url = request.url!
             if url.lastPathComponent.contains("102"), fail102.withLock({ $0 }) {
-                let resp = HTTPURLResponse(url: url, statusCode: 500, httpVersion: nil, headerFields: nil)!
+                let resp = HTTPURLResponse(url: url, statusCode: 500, httpVersion: nil, headerFields: ["Retry-After": "0.01"])!
                 return (resp, Data())
             }
             let resp = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!

@@ -278,7 +278,7 @@ public enum HardenedSession {
         return URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
     }
 
-    /// Reads a response up to `maxBytes` in OS chunks using a per-task delegate, cancelling immediately if exceeded.
+    /// Reads a response up to `maxBytes` in OS chunks using a per-task delegate, canceling immediately if exceeded.
     public static func boundedData(
         for request: URLRequest,
         session: URLSession,
@@ -290,7 +290,7 @@ public enum HardenedSession {
             private var response: URLResponse?
             private var buffer = Data()
             private var exceeded = false
-            private var cancelled = false
+            private var canceled = false
             private var continuation: CheckedContinuation<(Data, URLResponse), Error>?
             private var bufferedResult: Result<(Data, URLResponse), Error>?
 
@@ -300,7 +300,7 @@ public enum HardenedSession {
 
             func start(task: URLSessionDataTask, continuation: CheckedContinuation<(Data, URLResponse), Error>) {
                 lock.lock()
-                if cancelled {
+                if canceled {
                     lock.unlock()
                     task.cancel()
                     continuation.resume(throwing: CancellationError())
@@ -319,7 +319,7 @@ public enum HardenedSession {
 
             func cancel(task: URLSessionDataTask) {
                 lock.lock()
-                cancelled = true
+                canceled = true
                 let cont = continuation
                 continuation = nil
                 lock.unlock()
@@ -331,7 +331,7 @@ public enum HardenedSession {
                 lock.lock()
                 let cont = continuation
                 continuation = nil
-                if cont == nil, !cancelled {
+                if cont == nil, !canceled {
                     bufferedResult = result
                 }
                 lock.unlock()
@@ -412,14 +412,29 @@ public enum HardenedSession {
     /// Redacts OAuth tokens, bearer tokens, and common API key patterns from error text before UI display.
     public static func redactSensitiveText(_ raw: String) -> String {
         var result = raw
-        let kvRegex = /(?i)(oauth_token_secret|oauth_token|oauth_signature|oauth_verifier|access_token|refresh_token|client_secret|api_key)=[^&\s"']+/
+
+        // JSON bodies: "access_token": "…"
+        let jsonRegex = /(?i)"(oauth_token_secret|oauth_token|oauth_signature|oauth_verifier|oauth_consumer_key|access_token|refresh_token|id_token|client_secret|code_verifier|api_key)"\s*:\s*"(?:[^"\\]|\\.)*"/
+        result = result.replacing(jsonRegex) { match in "\"\(match.1)\": \"[REDACTED]\"" }
+
+        // Flickr's `debug_sbs` echoes the signed request with its parameters percent-encoded. This runs
+        // first because an encoded value ends at `%26`, which the plain form below would read past.
+        let encodedRegex = /(?i)(oauth_token_secret|oauth_token|oauth_signature|oauth_verifier|oauth_consumer_key|access_token|refresh_token|id_token|client_secret|code_verifier|api_key)%3D(?:(?!%26)[^&\s"'])+/
+        result = result.replacing(encodedRegex) { match in "\(match.1)%3D[REDACTED]" }
+
+        // Query strings and OAuth headers: oauth_token=… or oauth_token="…"
+        let kvRegex = /(?i)(oauth_token_secret|oauth_token|oauth_signature|oauth_verifier|oauth_consumer_key|access_token|refresh_token|id_token|client_secret|code_verifier|api_key)=["']?[^&\s"']+["']?/
         result = result.replacing(kvRegex) { match in "\(match.1)=[REDACTED]" }
 
         let bearerRegex = /(?i)(Bearer\s+)[A-Za-z0-9._~+\/-]+=*/
         result = result.replacing(bearerRegex) { match in "\(match.1)[REDACTED]" }
 
         result = result.replacing(/sk-ant-[A-Za-z0-9_-]{8,}/, with: "[REDACTED]")
+        result = result.replacing(/\bsk-[A-Za-z0-9_-]{16,}/, with: "[REDACTED]")
         result = result.replacing(/AIza[0-9A-Za-z_-]{16,}/, with: "[REDACTED]")
+        // Google OAuth access tokens and client secrets.
+        result = result.replacing(/\bya29\.[0-9A-Za-z_-]+/, with: "[REDACTED]")
+        result = result.replacing(/\bGOCSPX-[0-9A-Za-z_-]+/, with: "[REDACTED]")
         return result
     }
 }
