@@ -6,6 +6,9 @@ set -euo pipefail
 # Git sets GIT_DIR and the like for hooks, which would confuse the worktree below.
 # shellcheck disable=SC2046  # one variable name per word
 unset $(git rev-parse --local-env-vars)
+# Apple's git also passes on build settings from Xcode. They differ from a terminal's, so
+# keeping them would rebuild everything here, and again on the next build outside the hook.
+unset SDKROOT CPATH LIBRARY_PATH MANPATH
 cd "$(git rev-parse --show-toplevel)"
 
 commits=""
