@@ -31,6 +31,8 @@ struct DownloadSheet: View {
     @State private var downloadTask: Task<Void, Never>?
     @State private var showOverwriteConfirmation = false
     @State private var pendingRetryFailuresOnly = false
+    /// Where the last backup went, if that folder can't be found now.
+    @State private var missingFolder: String?
 
     private var isBusy: Bool { run.isBusy }
     private var lastSummary: BackupSummary? { run.lastSummary }
@@ -118,6 +120,19 @@ struct DownloadSheet: View {
                             .disabled(isBusy)
                     }
                 }
+                if let missingFolder, destination == nil {
+                    HStack {
+                        Label(
+                            "Your last backup folder, \(missingFolder), isn\u{2019}t available. Connect its drive, or choose a folder.",
+                            systemImage: "exclamationmark.triangle"
+                        )
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                        Spacer()
+                        Button("Check Again") { restoreDestination() }
+                            .controlSize(.small)
+                    }
+                }
 
                 Section("Backup Options") {
                     Toggle("Skip files already downloaded (incremental backup)", isOn: $skipExisting)
@@ -147,7 +162,7 @@ struct DownloadSheet: View {
             if run.isPreparingPlan {
                 HStack(spacing: 8) {
                     ProgressView().controlSize(.small)
-                    Text("Building backup plan…")
+                    Text(model.isSyncingIndex ? "Checking Flickr for new photos first…" : "Building backup plan…")
                         .font(.callout)
                         .foregroundStyle(.secondary)
                 }
@@ -186,6 +201,7 @@ struct DownloadSheet: View {
         .fileImporter(isPresented: $showPicker, allowedContentTypes: [.folder]) { result in
             if case let .success(url) = result {
                 destination = url
+                missingFolder = nil
                 persistDestinationBookmark(url)
             }
         }
@@ -201,6 +217,20 @@ struct DownloadSheet: View {
             Button("Cancel", role: .cancel) {}
         } message: {
             Text("Incremental skip is turned off and the chosen folder already contains files. Matching photo files and metadata sidecars will be replaced.")
+        }
+        .confirmationDialog(
+            "Flickr couldn\u{2019}t be checked for new photos",
+            isPresented: Binding(get: { run.staleLibrary != nil }, set: { if !$0 { run.staleLibrary = nil } }),
+            titleVisibility: .visible,
+            presenting: run.staleLibrary
+        ) { _ in
+            Button("Back Up Anyway") {
+                launchExport(retryFailuresOnly: false, acceptStaleLibrary: true)
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: { stale in
+            let date = stale.lastSync?.formatted(date: .long, time: .shortened) ?? "an earlier check"
+            Text("You can back up your library as it was on \(date). Anything added or changed since then would be missing from the backup.")
         }
         .onAppear {
             configureDefaults()
@@ -250,6 +280,27 @@ struct DownloadSheet: View {
                     .foregroundStyle(.green)
             }
 
+            if let summary = lastSummary {
+                if let reason = summary.stopReason {
+                    Label("Stopped early. \(reason.localizedDescription)", systemImage: "exclamationmark.triangle.fill")
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                if summary.savedReduced > 0 {
+                    Text("\(summary.savedReduced.formatted()) saved at reduced size, because Flickr didn\u{2019}t offer the original. The next backup tries again.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                if let recordError = summary.recordError {
+                    Label(recordError, systemImage: "exclamationmark.triangle.fill")
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+
             if let failures = lastSummary?.failures, !failures.isEmpty {
                 VStack(alignment: .leading, spacing: 2) {
                     ForEach(failures.prefix(4)) { failure in
@@ -286,31 +337,27 @@ struct DownloadSheet: View {
         }
     }
 
-    private func restoreDestinationFromBookmark() -> URL? {
-        if let data = UserDefaults.standard.data(forKey: Self.backupBookmarkKey) {
-            var isStale = false
-            if let resolved = try? URL(
-                resolvingBookmarkData: data,
-                options: [.withSecurityScope],
-                relativeTo: nil,
-                bookmarkDataIsStale: &isStale
-            ) {
-                if isStale {
-                    persistDestinationBookmark(resolved)
-                }
-                if FileManager.default.fileExists(atPath: resolved.path) {
-                    return resolved
-                }
-            }
+    private func restoreDestination() {
+        let (folder, isStale) = BackupDestination.restore(
+            bookmark: UserDefaults.standard.data(forKey: Self.backupBookmarkKey),
+            path: lastBackupPath,
+            fallback: FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first
+        )
+        switch folder {
+        case let .available(url):
+            destination = url
+            missingFolder = nil
+            if isStale { persistDestinationBookmark(url) }
+        case let .missing(path):
+            destination = nil
+            missingFolder = path
+        case nil:
+            destination = nil
         }
-        if !lastBackupPath.isEmpty, FileManager.default.fileExists(atPath: lastBackupPath) {
-            return URL(fileURLWithPath: lastBackupPath, isDirectory: true)
-        }
-        return FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first
     }
 
     private func configureDefaults() {
-        destination = restoreDestinationFromBookmark()
+        restoreDestination()
 
         let currentAlbum = initialAlbum ?? model.albumForCurrentSource ?? albumFromLastLibrarySource
         selectedAlbumID = currentAlbum?.id ?? model.albums.first?.id
@@ -354,7 +401,7 @@ struct DownloadSheet: View {
         launchExport(retryFailuresOnly: retryFailuresOnly)
     }
 
-    private func launchExport(retryFailuresOnly: Bool) {
+    private func launchExport(retryFailuresOnly: Bool, acceptStaleLibrary: Bool = false) {
         guard let destination else { return }
         let runScope: BackupRun.Scope = switch scope {
         case .selected: .selected
@@ -371,6 +418,7 @@ struct DownloadSheet: View {
                 writeSidecars: writeSidecars,
                 organizeByAlbum: organizeByAlbum,
                 retryFailuresOnly: retryFailuresOnly,
+                acceptStaleLibrary: acceptStaleLibrary,
                 model: model
             )
         }

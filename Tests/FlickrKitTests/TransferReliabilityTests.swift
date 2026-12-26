@@ -50,6 +50,14 @@ private final class TransferMockProtocol: URLProtocol, @unchecked Sendable {
     override func stopLoading() {}
 }
 
+extension Mutex where Value: Sendable {
+    /// Lets a helper function share a mutex with the closures it makes.
+    fileprivate final class Box: Sendable {
+        let value: Mutex<Value>
+        init(_ value: Value) { self.value = Mutex(value) }
+    }
+}
+
 @Suite("Download, Backup & Text Safety")
 struct TransferReliabilityTests {
     private let jpegHeaders = ["Content-Type": "image/jpeg"]
@@ -232,6 +240,385 @@ struct TransferReliabilityTests {
             let names = try FileManager.default.contentsOfDirectory(atPath: folder.path)
             #expect(names.isEmpty)
         }
+    }
+
+    // MARK: - Existing Backups
+
+    private func options(
+        _ size: PhotoSize = .original, sidecars: Bool = false, manifest: Bool = false, scope: String = ""
+    ) -> BackupOptions {
+        BackupOptions(size: size, writeJSONSidecars: sidecars, writeManifest: manifest, scopeName: scope)
+    }
+
+    /// A photo whose original lives at an address with `secret` in it.
+    private func photo(_ id: String, secret: String) -> Photo {
+        Photo(id: id, title: "Lake", urls: [
+            "o": "https://live.staticflickr.com/1/\(id)_\(secret)_o.jpg",
+            "l": "https://live.staticflickr.com/1/\(id)_\(secret)l_b.jpg",
+        ])
+    }
+
+    /// Answers every download with the file name asked for, and counts them.
+    private func echoClient(_ requests: Mutex<[String]>.Box) -> FlickrClient {
+        let headers = jpegHeaders
+        return TransferMockProtocol.makeClient { url in
+            requests.value.withLock { $0.append(url.lastPathComponent) }
+            return (url, 200, headers, Data(url.lastPathComponent.utf8))
+        }
+    }
+
+    private func contents(_ folder: URL, _ path: String) -> String? {
+        (try? Data(contentsOf: folder.appendingPathComponent(path))).map { String(decoding: $0, as: UTF8.self) }
+    }
+
+    @Test("A photo replaced on Flickr is fetched again into every folder that has it; others are not, and files from 1.0.0 count")
+    func replacedPhotos() async throws {
+        let requests = Mutex<[String]>.Box([])
+        let exporter = BackupExporter(client: echoClient(requests))
+        try await withFolder { folder in
+            // What 1.0.0 leaves behind: files, but no record of them.
+            for name in ["Trip", "Old Name"] {
+                try FileManager.default.createDirectory(at: folder.appendingPathComponent(name), withIntermediateDirectories: true)
+                try Data("from 1.0.0".utf8).write(to: folder.appendingPathComponent("\(name)/Lake_1.jpg"))
+            }
+            func backUp(_ photo: Photo) async -> BackupSummary {
+                await exporter.export(
+                    plan: [BackupPlanItem(photo: photo, folders: ["Trip"], albumNames: ["Trip"])], into: folder, options: options()
+                ) { _ in }
+            }
+
+            #expect(await backUp(photo("1", secret: "a")).skipped == 1)
+            #expect(requests.value.withLock { $0 }.isEmpty)
+
+            #expect(await backUp(photo("1", secret: "b")).downloaded == 1)
+            #expect(await backUp(photo("1", secret: "b")).skipped == 1)
+            #expect(requests.value.withLock { $0 } == ["1_b_o.jpg"])
+            #expect(contents(folder, "Trip/Lake_1.jpg") == "1_b_o.jpg")
+            #expect(contents(folder, "Old Name/Lake_1.jpg") == "1_b_o.jpg")
+        }
+    }
+
+    @Test("A cut-off file is fetched again, but a photo its owner edited is left alone")
+    func truncatedAndEditedFiles() async throws {
+        let original = try jpeg(width: 900, height: 600)
+        let edited = try jpeg(width: 90, height: 60)
+        let headers = jpegHeaders
+        let requests = Mutex(0)
+        let client = TransferMockProtocol.makeClient { url in
+            requests.withLock { $0 += 1 }
+            return (url, 200, headers, original)
+        }
+        try await withFolder { folder in
+            let file = folder.appendingPathComponent("Lake_1.jpg")
+            #expect(await backUp(photo("1"), client: client, into: folder).downloaded == 1)
+
+            try original.prefix(original.count / 2).write(to: file)
+            #expect(await backUp(photo("1"), client: client, into: folder).downloaded == 1)
+            #expect(try Data(contentsOf: file) == original)
+
+            try edited.write(to: file)
+            #expect(await backUp(photo("1"), client: client, into: folder).skipped == 1)
+            #expect(try Data(contentsOf: file) == edited)
+            #expect(requests.withLock { $0 } == 2)
+        }
+    }
+
+    @Test("Only photos and videos count as backed up, not files other apps leave beside them")
+    func companionFiles() async throws {
+        let requests = Mutex<[String]>.Box([])
+        try await withFolder { folder in
+            for ext in ["xmp", "txt", "jpg.json"] {
+                try Data("x".utf8).write(to: folder.appendingPathComponent("Lake_1.\(ext)"))
+            }
+            #expect(await backUp(photo("1"), client: echoClient(requests), into: folder).downloaded == 1)
+        }
+    }
+
+    @Test("Asking for a larger size fetches it; asking for a smaller one never replaces an original")
+    func changingSize() async throws {
+        let requests = Mutex<[String]>.Box([])
+        let exporter = BackupExporter(client: echoClient(requests))
+        try await withFolder { folder in
+            func backUp(_ size: PhotoSize, secret: String = "a") async {
+                _ = await exporter.export(
+                    plan: [BackupPlanItem(photo: photo("1", secret: secret), folders: [""], albumNames: [])],
+                    into: folder, options: options(size)
+                ) { _ in }
+            }
+            await backUp(.large)
+            await backUp(.original)
+            #expect(contents(folder, "Lake_1.jpg") == "1_a_o.jpg")
+            await backUp(.large)
+            #expect(contents(folder, "Lake_1.jpg") == "1_a_o.jpg")
+            #expect(requests.value.withLock { $0 } == ["1_al_b.jpg", "1_a_o.jpg"])
+            // Replaced on Flickr since: the new version is fetched as an original too.
+            await backUp(.large, secret: "b")
+            #expect(contents(folder, "Lake_1.jpg") == "1_b_o.jpg")
+        }
+    }
+
+    @Test("Renamed and new albums are filled from the photos already in the backup, and half-made copies are repaired")
+    func copiesLocally() async throws {
+        let client = TransferMockProtocol.makeClient { _ in throw URLError(.badURL) }
+        let whole = try jpeg(width: 300, height: 200)
+        try await withFolder { folder in
+            for name in ["Old Name", "Best"] {
+                try FileManager.default.createDirectory(at: folder.appendingPathComponent(name), withIntermediateDirectories: true)
+            }
+            try whole.write(to: folder.appendingPathComponent("Old Name/Lake_1.jpg"))
+            try whole.prefix(200).write(to: folder.appendingPathComponent("Best/Lake_1.jpg"))
+
+            let summary = await BackupExporter(client: client).export(
+                plan: [BackupPlanItem(photo: photo("1"), folders: ["Best", "New Name"], albumNames: [])],
+                into: folder, options: options()
+            ) { _ in }
+            #expect(summary.skipped == 1)
+            #expect(try Data(contentsOf: folder.appendingPathComponent("Best/Lake_1.jpg")) == whole)
+            #expect(try Data(contentsOf: folder.appendingPathComponent("New Name/Lake_1.jpg")) == whole)
+        }
+    }
+
+    @Test("A photo that can't be copied into one of its albums has failed, and the copy that was there survives")
+    func failedCopies() async throws {
+        let requests = Mutex<[String]>.Box([])
+        let exporter = BackupExporter(client: echoClient(requests))
+        try await withFolder { folder in
+            func backUp(secret: String) async -> BackupSummary {
+                await exporter.export(
+                    plan: [BackupPlanItem(photo: photo("1", secret: secret), folders: ["Trip", "Best"], albumNames: [])],
+                    into: folder, options: options()
+                ) { _ in }
+            }
+            #expect(await backUp(secret: "aaa").downloaded == 1)
+            let best = folder.appendingPathComponent("Best")
+            try FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: best.path)
+            defer { try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: best.path) }
+
+            let second = await backUp(secret: "bb")
+            #expect(second.failures.first?.error.contains("\u{201C}Best\u{201D}") == true)
+            #expect(second.downloaded == 0 && second.stopReason == nil)
+            #expect(contents(folder, "Trip/Lake_1.jpg") == "1_bb_o.jpg")
+            #expect(contents(folder, "Best/Lake_1.jpg") == "1_aaa_o.jpg")
+
+            // The old version must not pass for a copy its owner edited.
+            try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: best.path)
+            #expect(await backUp(secret: "bb").failures.isEmpty)
+            #expect(contents(folder, "Best/Lake_1.jpg") == "1_bb_o.jpg")
+        }
+    }
+
+    @Test("When Flickr doesn't offer the original, the smaller copy is reported, kept, and replaced once the original is there")
+    func reducedCopies() async throws {
+        let offersOriginal = Mutex(false)
+        let downloads = Mutex<[String]>([])
+        let headers = jpegHeaders
+        let client = TransferMockProtocol.makeClient { url in
+            guard !url.absoluteString.contains("getSizes") else {
+                let label = offersOriginal.withLock { $0 } ? "Original" : "Large 2048"
+                let name = offersOriginal.withLock { $0 } ? "9_x_o.jpg" : "9_y_k.jpg"
+                let body = #"{"stat":"ok","sizes":{"size":[{"label":"\#(label)","source":"https://live.staticflickr.com/1/\#(name)","width":10,"height":10}]}}"#
+                return (url, 200, ["Content-Type": "application/json"], Data(body.utf8))
+            }
+            downloads.withLock { $0.append(url.lastPathComponent) }
+            return (url, 200, headers, Data(url.lastPathComponent.utf8))
+        }
+        try await withFolder { folder in
+            let photo = Photo(id: "9", secret: "s", server: "1", title: "Lake")
+            func backUp() async -> BackupSummary {
+                await BackupExporter(client: client).export(
+                    plan: [BackupPlanItem(photo: photo, folders: [""], albumNames: [])],
+                    into: folder, options: options(manifest: true)
+                ) { _ in }
+            }
+            let first = await backUp()
+            #expect(first.downloaded == 1 && first.savedReduced == 1)
+            #expect(contents(folder, "backup-manifest.json")?.contains(#""savedAtReducedSize" : 1"#) == true)
+            let second = await backUp()
+            #expect(second.skipped == 1 && second.savedReduced == 1)
+            #expect(downloads.withLock { $0 } == ["9_y_k.jpg"])
+
+            offersOriginal.withLock { $0 = true }
+            let third = await backUp()
+            #expect(third.downloaded == 1 && third.savedReduced == 0)
+            #expect(contents(folder, "Lake_9.jpg") == "9_x_o.jpg")
+        }
+    }
+
+    // MARK: - Sidecars & Manifest
+
+    @Test("A sidecar keeps EXIF, AI results, and albums that only the earlier backup knew, and is not rewritten when nothing changed")
+    func sidecarsKeepWhatTheyKnow() async throws {
+        let requests = Mutex<[String]>.Box([])
+        let exporter = BackupExporter(client: echoClient(requests))
+        var lake = photo("1")
+        lake.dateTaken = Photo.parseDateTaken("2024-05-01 10:20:30")
+        let vision = VisionResult(
+            photo: lake,
+            analysis: VisionAnalysis(summary: "A lake.", suggestedTitle: "", suggestedTags: [], subjects: [], quality: "", notes: ""),
+            model: "m"
+        )
+        try await withFolder { folder in
+            func backUp(_ item: BackupPlanItem, exif: Bool) async {
+                let summary = await exporter.export(
+                    plan: [item], into: folder, options: options(sidecars: true),
+                    exifByPhotoID: exif ? ["1": [ExifEntry(tag: "Model", label: "Camera", raw: "Z 7", clean: "Z 7")]] : [:],
+                    visionByPhotoID: exif ? ["1": vision] : [:]
+                ) { _ in }
+                #expect(summary.failures.isEmpty)
+            }
+            await backUp(BackupPlanItem(photo: lake, folders: [""], albumNames: ["Trip", "Best"]), exif: true)
+            let sidecar = folder.appendingPathComponent("Lake_1.jpg.json")
+            let text = try String(contentsOf: sidecar, encoding: .utf8)
+            #expect(text.contains(#""dateTaken" : "2024-05-01 10:20:30""#))
+            let written = Date(timeIntervalSince1970: 1_000_000)
+            try FileManager.default.setAttributes([.modificationDate: written], ofItemAtPath: sidecar.path)
+
+            await backUp(BackupPlanItem(photo: lake, folders: [""], albumNames: ["Trip"], hasAllAlbums: false), exif: false)
+            #expect(try FileManager.default.attributesOfItem(atPath: sidecar.path)[.modificationDate] as? Date == written)
+
+            // A complete list of albums replaces the old one.
+            await backUp(BackupPlanItem(photo: lake, folders: [""], albumNames: ["Trip"]), exif: false)
+            #expect(try String(contentsOf: sidecar, encoding: .utf8) == text.replacingOccurrences(of: ",\n    \"Best\"", with: "")
+                .replacingOccurrences(of: "\"Best\",\n    ", with: ""))
+        }
+    }
+
+    @Test("Sidecars and manifests that can't be written are reported")
+    func unwritableDetails() async throws {
+        let requests = Mutex<[String]>.Box([])
+        try await withFolder { folder in
+            // A folder in the way of each file.
+            for name in ["Lake_1.jpg.json", "backup-manifest.json"] {
+                try FileManager.default.createDirectory(at: folder.appendingPathComponent("\(name)/x"), withIntermediateDirectories: true)
+            }
+            let summary = await BackupExporter(client: echoClient(requests)).export(
+                plan: [BackupPlanItem(photo: photo("1"), folders: [""], albumNames: [])],
+                into: folder, options: options(sidecars: true, manifest: true)
+            ) { _ in }
+            #expect(summary.failures.first?.error.contains("not its JSON details") == true)
+            #expect(summary.manifestURL == nil)
+            #expect(summary.recordError?.contains("backup-manifest.json") == true)
+        }
+    }
+
+    @Test("The manifest says what was backed up, counts a retry with the run it belongs to, and keeps other backups' results")
+    func manifestScope() async throws {
+        let requests = Mutex<[String]>.Box([])
+        let exporter = BackupExporter(client: echoClient(requests))
+        func plan(_ ids: String...) -> [BackupPlanItem] {
+            ids.map { BackupPlanItem(photo: photo($0), folders: [""], albumNames: []) }
+        }
+        try await withFolder { folder in
+            func manifest() throws -> [String: Any] {
+                let data = try Data(contentsOf: folder.appendingPathComponent("backup-manifest.json"))
+                return try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])
+            }
+            let library = options(manifest: true, scope: "Entire Library")
+            let failed = BackupSummary(
+                total: 5, downloaded: 3, skipped: 0,
+                failures: [BackupFailure(photo: photo("1"), error: "x"), BackupFailure(photo: photo("2"), error: "x")],
+                bytesDownloaded: 10, manifestURL: nil
+            )
+            _ = await exporter.export(plan: plan("1", "2"), into: folder, options: library, continuing: failed) { _ in }
+            #expect(try manifest()["totalPhotos"] as? Int == 5)
+            #expect(try manifest()["downloaded"] as? Int == 5)
+            #expect(try manifest()["failedCount"] as? Int == 0)
+
+            _ = await exporter.export(plan: plan("1"), into: folder, options: options(manifest: true, scope: "Album: Trip")) { _ in }
+            #expect(try manifest()["scope"] as? String == "Album: Trip")
+            let earlier = try #require(try manifest()["earlierBackups"] as? [[String: Any]])
+            #expect(earlier.map { $0["scope"] as? String } == ["Entire Library"])
+            #expect(earlier.first?["totalPhotos"] as? Int == 5)
+
+            _ = await exporter.export(plan: plan("1", "2"), into: folder, options: library) { _ in }
+            #expect((try manifest()["earlierBackups"] as? [[String: Any]])?.map { $0["scope"] as? String } == ["Album: Trip"])
+        }
+    }
+
+    @Test("Backing up one album uses the same folder as a library backup, and still names the photo's other albums")
+    func oneAlbumPlan() {
+        let albums = [album(id: "10", title: "Trip"), album(id: "11", title: "Trip"), album(id: "12", title: "Best")]
+        let plan = BackupExporter.buildPlan(
+            photos: [Photo(id: "1")], albums: albums, albumMemberships: ["10": ["1"], "12": ["1"]],
+            organizeIntoAlbumFolders: true, onlyAlbumID: "10"
+        )
+        #expect(plan.map(\.folders) == [["Trip_10"]])
+        #expect(plan.map(\.albumNames) == [["Trip", "Best"]])
+    }
+
+    // MARK: - Problems That Affect Every File
+
+    @Test("When the connection goes down, the backup stops instead of failing every photo")
+    func stopsWithoutConnection() async throws {
+        let requests = Mutex(0)
+        let headers = jpegHeaders
+        let client = TransferMockProtocol.makeClient { url in
+            guard requests.withLock({ $0 += 1; return $0 }) <= 10 else { throw URLError(.notConnectedToInternet) }
+            return (url, 200, headers, Data("x".utf8))
+        }
+        try await withFolder { folder in
+            let plan = (1...200).map { BackupPlanItem(photo: photo(String($0)), folders: [""], albumNames: []) }
+            let summary = await BackupExporter(client: client, reconnectPatience: .zero)
+                .export(plan: plan, into: folder, options: options(manifest: true)) { _ in }
+            #expect(summary.stopReason == .unreachable)
+            #expect(summary.downloaded == 10)
+            #expect(summary.failures.isEmpty)
+            #expect(summary.manifestURL == nil)
+            #expect(requests.withLock { $0 } < 30)
+        }
+    }
+
+    @Test("Photos that can't be fetched don't stop the backup while Flickr itself still answers")
+    func keepsGoingWhenOnlyPhotosFail() async throws {
+        let headers = jpegHeaders
+        let client = TransferMockProtocol.makeClient { url in
+            if url.absoluteString.contains("flickr.test.login") { return (url, 200, [:], Data(#"{"stat":"ok"}"#.utf8)) }
+            if url.lastPathComponent == "20_x_o.jpg" { return (url, 200, headers, Data("x".utf8)) }
+            throw URLError(.notConnectedToInternet)
+        }
+        try await withFolder { folder in
+            let plan = (1...20).map { BackupPlanItem(photo: photo(String($0)), folders: [""], albumNames: []) }
+            let summary = await BackupExporter(client: client, reconnectPatience: .zero)
+                .export(plan: plan, into: folder, options: options()) { _ in }
+            #expect(summary.stopReason == nil)
+            #expect(summary.failures.count == 19 && summary.downloaded == 1)
+        }
+    }
+
+    @Test("A backup folder that disappears or never existed ends the backup with one message")
+    func stopsWithoutFolder() async throws {
+        let headers = jpegHeaders
+        try await withFolder { folder in
+            let root = folder.appendingPathComponent("Backup")
+            let client = TransferMockProtocol.makeClient { url in
+                if url.lastPathComponent.hasPrefix("3_") { try? FileManager.default.removeItem(at: root) }
+                return (url, 200, headers, Data("x".utf8))
+            }
+            var serial = options(manifest: true)
+            serial.maxConcurrent = 1
+            let plan = (1...50).map { BackupPlanItem(photo: photo(String($0)), folders: [""], albumNames: []) }
+            let summary = await BackupExporter(client: client).export(plan: plan, into: root, options: serial) { _ in }
+            #expect(summary.stopReason == .backupFolderUnavailable)
+            #expect(summary.downloaded == 2 && summary.failures.isEmpty)
+            #expect(!FileManager.default.fileExists(atPath: root.path))
+
+            let file = folder.appendingPathComponent("file")
+            try Data().write(to: file)
+            let nowhere = await BackupExporter(client: client).export(plan: plan, into: file, options: serial) { _ in }
+            #expect(nowhere.stopReason == .backupFolderUnavailable && nowhere.attemptedCount == 0)
+        }
+    }
+
+    @Test("Problems that affect every file are told apart from those of one file")
+    func recognizesProblems() {
+        let full = CocoaError(.fileWriteUnknown, userInfo: [NSUnderlyingErrorKey: POSIXError(.ENOSPC)])
+        #expect(TransferProblem.isOutOfSpace(full))
+        #expect(TransferProblem(full) == .startupDiskFull)
+        #expect(TransferProblem.isVolumeGone(CocoaError(.fileWriteVolumeReadOnly)))
+        #expect(TransferProblem(FlickrError.api(code: 98, message: "Invalid auth token")) == .signedOut)
+        #expect(TransferProblem(UploadError.unconfirmed(reason: URLError(.timedOut))) == .unreachable)
+        #expect(TransferProblem(FlickrError.api(code: 5, message: "Filetype was not recognized")) == nil)
+        #expect(TransferProblem(URLError(.badServerResponse)) == nil)
     }
 
     // MARK: - Incomplete Downloads
