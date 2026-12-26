@@ -293,7 +293,7 @@ struct IndexIntegrityTests {
 
     // MARK: Migration
 
-    @Test("An index from an earlier version keeps everything but its fingerprints", arguments: [5, 6])
+    @Test("An index from an earlier version keeps everything but outdated fingerprints", arguments: [5, 6, 7])
     func migratesOlderIndex(version: Int) async throws {
         try await withDatabase { url in
             do {
@@ -308,12 +308,16 @@ struct IndexIntegrityTests {
             }
             var db: OpaquePointer?
             #expect(sqlite3_open(url.path, &db) == SQLITE_OK)
-            #expect(sqlite3_exec(db, """
+            let before7 = """
                 ALTER TABLE photos DROP COLUMN date_taken_granularity;
                 ALTER TABLE albums DROP COLUMN date_update;
                 ALTER TABLE albums DROP COLUMN members_date_update;
                 ALTER TABLE albums DROP COLUMN members_checked_at;
                 ALTER TABLE albums DROP COLUMN members_stale;
+            """
+            #expect(sqlite3_exec(db, """
+                ALTER TABLE photos DROP COLUMN date_taken_unknown;
+                \(version < 7 ? before7 : "")
                 PRAGMA user_version = \(version);
             """, nil, nil, nil) == SQLITE_OK)
             sqlite3_close(db)
@@ -322,7 +326,7 @@ struct IndexIntegrityTests {
             #expect(try await index.photo(id: "1")?.title == "Kept")
             #expect(try await index.loadVisionResults()["1"]?.analysis?.summary == "Paid for")
             #expect(try await index.photoIDs(inAlbum: "a") == ["1"])
-            #expect(try await index.loadEmbeddings().isEmpty)
+            #expect(try await index.loadEmbeddings().isEmpty == (version < 7))
             let stats = try await index.stats()
             // Read again in full, to learn how exact each capture date is.
             #expect(stats.isPopulated && stats.lastFullSync == nil && stats.staleAlbumCount == 0)

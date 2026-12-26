@@ -20,6 +20,8 @@ public struct Photo: Identifiable, Hashable, Sendable {
     public var dateTaken: Date?
     /// How exact `dateTaken` is, in Flickr's terms: 0 to the second, 4 month, 6 year, 8 "circa".
     public var dateTakenGranularity: Int
+    /// Flickr knows no capture date, and `dateTaken` is only the time of the upload.
+    public var isDateTakenUnknown: Bool
     public var dateUploaded: Date?
     public var latitude: Double?
     public var longitude: Double?
@@ -49,6 +51,7 @@ public struct Photo: Identifiable, Hashable, Sendable {
         media: String = "photo",
         dateTaken: Date? = nil,
         dateTakenGranularity: Int = 0,
+        isDateTakenUnknown: Bool = false,
         dateUploaded: Date? = nil,
         latitude: Double? = nil,
         longitude: Double? = nil,
@@ -76,6 +79,7 @@ public struct Photo: Identifiable, Hashable, Sendable {
         self.media = media
         self.dateTaken = dateTaken
         self.dateTakenGranularity = dateTakenGranularity
+        self.isDateTakenUnknown = isDateTakenUnknown
         self.dateUploaded = dateUploaded
         self.latitude = latitude
         self.longitude = longitude
@@ -108,6 +112,7 @@ public struct Photo: Identifiable, Hashable, Sendable {
         media = json["media"].string ?? "photo"
         dateTaken = Photo.parseDateTaken(json["datetaken"].string)
         dateTakenGranularity = json["datetakengranularity"].int ?? 0
+        isDateTakenUnknown = json["datetakenunknown"].bool ?? false
         dateUploaded = json["dateupload"].double.flatMap { $0.isFinite ? Date(timeIntervalSince1970: $0) : nil }
 
         // Flickr signals "no location" by returning both latitude and longitude as 0.
@@ -166,6 +171,7 @@ public struct Photo: Identifiable, Hashable, Sendable {
         media = json["media"].string ?? "photo"
         dateTaken = Photo.parseDateTaken(json["dates"]["taken"].string)
         dateTakenGranularity = json["dates"]["takengranularity"].int ?? 0
+        isDateTakenUnknown = json["dates"]["takenunknown"].bool ?? false
         dateUploaded = json["dates"]["posted"].double.flatMap { $0.isFinite ? Date(timeIntervalSince1970: $0) : nil }
 
         let loc = json["location"]
@@ -309,17 +315,17 @@ public struct Photo: Identifiable, Hashable, Sendable {
         return makeGMTDate(year: year, month: month, day: day, hour: hour, minute: minute, second: second)
     }
 
-    /// The capture time, or `nil` when only the year, month, or day is known. Flickr gives those a time
-    /// of midnight, which says nothing about when in the day, or in what order, photos were taken.
+    /// The capture time, or `nil` when it is unknown or only the year, month, or day is known. Flickr gives
+    /// those a time of midnight, which says nothing about when in the day, or in what order, photos were taken.
     var momentTaken: Date? {
-        guard dateTakenGranularity == 0, let dateTaken,
+        guard !isDateTakenUnknown, dateTakenGranularity == 0, let dateTaken,
               Int64(dateTaken.timeIntervalSince1970.rounded()) % 86_400 != 0 else { return nil }
         return dateTaken
     }
 
     /// Whether this photo can't have been taken on `other`, going by the less exact of the two dates.
     func wasTakenAtAnotherTime(than other: Date, granularity: Int = 0) -> Bool {
-        guard let dateTaken else { return false }
+        guard let dateTaken, !isDateTakenUnknown else { return false }
         let otherPhoto = Photo(id: "", dateTaken: other, dateTakenGranularity: granularity)
         if momentTaken != nil, otherPhoto.momentTaken != nil { return dateTaken != other }
 

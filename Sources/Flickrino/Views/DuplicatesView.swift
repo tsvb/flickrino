@@ -18,6 +18,7 @@ struct DuplicatesView: View {
         case all = "All"
         case exact = "Exact"
         case visual = "Visual"
+        case possible = "Possible"
         case bursts = "Bursts"
         var id: String { rawValue }
     }
@@ -26,6 +27,7 @@ struct DuplicatesView: View {
         var all = 0
         var exact = 0
         var visual = 0
+        var possible = 0
         var bursts = 0
     }
 
@@ -63,7 +65,11 @@ struct DuplicatesView: View {
     var body: some View {
         VStack(spacing: 0) {
             controlBar
-            DuplicateScanProgressBanner(activity: model.activity)
+            DuplicateScanProgressBanner(
+                activity: model.activity,
+                uncomparedCount: model.duplicateScanUncomparedCount,
+                areUnreadable: model.areUncomparedPhotosUnreadable
+            )
             Divider()
 
             if filteredGroups.isEmpty {
@@ -177,6 +183,9 @@ struct DuplicatesView: View {
     private var deleteDialogTitle: String {
         guard let group = confirmDeleteGroup else { return "Delete duplicates?" }
         let count = group.removable(keeping: resolvedKeeper(in: group).id).count
+        if isPossible(group) {
+            return "Keep one and delete \(count) possible duplicate\(count == 1 ? "" : "s") from Flickr?"
+        }
         return isBurst(group)
             ? "Keep one photo and delete \(count) different frame\(count == 1 ? "" : "s")?"
             : "Keep best & delete \(count) duplicate\(count == 1 ? "" : "s") from Flickr?"
@@ -197,7 +206,7 @@ struct DuplicatesView: View {
         if isBurst(group) {
             parts.append("These are different photos taken moments apart, not copies of one photo.")
         } else if group.match(keeping: keeper.id)?.isVisuallyVerified != true {
-            parts.append("These photos were matched by title and size, not by how they look. Check that they show the same picture, or run Visual AI Scan first.")
+            parts.append("These photos were matched by their details, not by how they look, and may be different pictures. Check that they show the same one, or run Visual AI Scan first.")
         }
 
         let lost = DuplicateFinder.uniqueDetails(in: others, missingFrom: keeper)
@@ -219,6 +228,11 @@ struct DuplicatesView: View {
     /// Judged for the photo being kept, since another choice can turn copies into mere burst frames.
     private func isBurst(_ group: DuplicateGroup) -> Bool {
         (group.match(keeping: resolvedKeeper(in: group).id)?.kind ?? group.kind) == .burst
+    }
+
+    /// Matched by details that different photos can share too.
+    private func isPossible(_ group: DuplicateGroup) -> Bool {
+        (group.match(keeping: resolvedKeeper(in: group).id)?.kind ?? group.kind) == .possible
     }
 
     private func noun(for group: DuplicateGroup, count: Int) -> String {
@@ -289,6 +303,7 @@ struct DuplicatesView: View {
                 filterPill(.all, count: kindCounts.all)
                 filterPill(.exact, count: kindCounts.exact)
                 filterPill(.visual, count: kindCounts.visual)
+                filterPill(.possible, count: kindCounts.possible)
                 filterPill(.bursts, count: kindCounts.bursts)
                 Spacer()
                 if !model.dismissedDuplicateGroupIDs.isEmpty {
@@ -393,6 +408,7 @@ struct DuplicatesView: View {
             switch kind {
             case .exactMetadata: return .red
             case .visualDuplicate: return .orange
+            case .possible: return .purple
             case .burst: return .blue
             }
         }()
@@ -526,8 +542,8 @@ struct DuplicatesView: View {
         } description: {
             if !model.duplicateGroups.isEmpty {
                 Text("Switch the filter above to see the other detected groups.")
-            } else if model.indexStats.embeddingIndexedCount < scopePhotos.count {
-                Text("Metadata scan found no exact duplicates. Run Visual AI Scan to compare photos visually on-device using Apple Vision.")
+            } else if model.duplicateScanUncomparedCount > 0 {
+                Text("No copies were found by title, date, and size. Run Visual AI Scan to compare how the photos look, on your Mac.")
             } else {
                 Text("Your scanned photos look clean! Try switching sensitivity to Broad if you want to surface looser burst shots.")
             }
@@ -568,6 +584,9 @@ struct DuplicatesView: View {
             case .visualDuplicate:
                 counts.visual += 1
                 if kindFilter == .all || kindFilter == .visual { filtered.append(group) }
+            case .possible:
+                counts.possible += 1
+                if kindFilter == .all || kindFilter == .possible { filtered.append(group) }
             case .burst:
                 counts.bursts += 1
                 if kindFilter == .all || kindFilter == .bursts { filtered.append(group) }
@@ -585,7 +604,7 @@ struct DuplicatesView: View {
         deleteOthers: Bool,
         flagTag: String?
     ) async {
-        guard !resolvingGroupIDs.contains(group.id), !model.activity.isScanningDuplicates else { return }
+        guard !resolvingGroupIDs.contains(group.id), !model.activity.isDuplicateScanBlocking else { return }
         resolvingGroupIDs.insert(group.id)
         defer { resolvingGroupIDs.remove(group.id) }
 
@@ -631,6 +650,7 @@ struct DuplicatesView: View {
     }
 
     private func loadScopeAndQuickScan() async {
+        model.allowAutomaticDuplicateComparison()
         switch scopeChoice {
         case .library:
             scopePhotos = await model.photosInScope(.photostream)
@@ -655,6 +675,15 @@ struct DuplicatesView: View {
 
 private struct DuplicateScanProgressBanner: View {
     let activity: ActivityProgressStore
+    let uncomparedCount: Int
+    let areUnreadable: Bool
+
+    private var uncomparedNote: String {
+        let photos = "\(uncomparedCount.formatted()) photo\(uncomparedCount == 1 ? "" : "s")"
+        return areUnreadable
+            ? "\(photos) couldn\u{2019}t be loaded and compared, so copies may be missing. Run Visual AI Scan to try again."
+            : "\(photos) not compared by appearance yet, so copies may be missing. Run Visual AI Scan to find them."
+    }
 
     var body: some View {
         if activity.isScanningDuplicates {
@@ -672,6 +701,14 @@ private struct DuplicateScanProgressBanner: View {
             .padding(.horizontal, 14)
             .padding(.vertical, 6)
             .background(Color.accentColor.opacity(0.08))
+        } else if uncomparedCount > 0 {
+            Label(uncomparedNote, systemImage: "exclamationmark.circle")
+            .font(.caption)
+            .foregroundStyle(.secondary)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 14)
+            .padding(.vertical, 6)
+            .background(Color.orange.opacity(0.10))
         }
     }
 }
@@ -712,7 +749,7 @@ private struct DuplicateResolutionBar: View {
     let onRequestDelete: () -> Void
 
     private var actionsBlocked: Bool {
-        isResolving || activity.isScanningDuplicates || othersCount == 0
+        isResolving || activity.isDuplicateScanBlocking || othersCount == 0
     }
 
     var body: some View {
@@ -728,7 +765,7 @@ private struct DuplicateResolutionBar: View {
 
             Button(isBurst ? "Keep All" : "Not Duplicates", action: onDismiss)
                 .controlSize(.regular)
-                .disabled(isResolving || activity.isScanningDuplicates)
+                .disabled(isResolving || activity.isDuplicateScanBlocking)
 
             Button(action: onTagDuplicates) {
                 Label("Tag \(othersCount) as \(isBurst ? "burst" : "duplicate")", systemImage: "tag")

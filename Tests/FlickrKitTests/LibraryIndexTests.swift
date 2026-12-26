@@ -510,7 +510,7 @@ struct LibraryIndexTests {
     func explainQueryPlans() async throws {
         let index = LibraryIndex(inMemory: true)
         try await index.upsertPhotos(samplePhotos())
-        #expect(try await index.schemaVersionValue() == 7)
+        #expect(try await index.schemaVersionValue() == 8)
 
         // 1. FTS5 search joins on INTEGER PRIMARY KEY (rowid=?) instead of scanning photo_id
         var ftsFilter = PhotoFilter()
@@ -671,7 +671,7 @@ struct LibraryIndexTests {
 
         // Open with LibraryIndex -> triggers transactional v3 -> v4 migration.
         let index = LibraryIndex(fileURL: dbURL)
-        #expect(try await index.schemaVersionValue() == 7)
+        #expect(try await index.schemaVersionValue() == 8)
 
         #expect(try await index.loadVisionResults().mapValues { $0.analysis?.summary } == ["legacy-1": "Paid for"])
 

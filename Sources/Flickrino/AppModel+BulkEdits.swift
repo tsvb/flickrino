@@ -631,6 +631,7 @@ extension AppModel {
                 self.applyInMemoryBatch($0) {
                     $0.dateTaken = $1
                     $0.dateTakenGranularity = 0
+                    $0.isDateTakenUnknown = false
                 }
             },
             summary: { _ in "Capture date saved" }
@@ -676,7 +677,12 @@ extension AppModel {
                 try? await index.updatePhotoDates(photoID: photo.id, dateTaken: newDate, dateTakenGranularity: granularity)
                 return newDate
             },
-            apply: { self.applyInMemoryBatch($0) { $0.dateTaken = $1 } },
+            apply: {
+                self.applyInMemoryBatch($0) {
+                    $0.dateTaken = $1
+                    $0.isDateTakenUnknown = false
+                }
+            },
             summary: { tally in
                 tally.changed.isEmpty
                     ? "None of the selected photos have a capture date to shift"

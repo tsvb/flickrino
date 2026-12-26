@@ -297,15 +297,26 @@ struct DuplicateFinderTests {
             photo("old", "IMG_0001", taken: "2015-03-01 09:00:00"),
             photo("new", "IMG_0001", taken: "2023-08-01 18:00:00"),
         ]
-        #expect(DuplicateFinder.findGroups(photos: photos).isEmpty)
+        let unseen = DuplicateFinder.scan(photos: photos)
+        #expect(unseen.groups.isEmpty && unseen.worthComparing == ["old", "new"])
         #expect(DuplicateFinder.findGroups(photos: photos, embeddings: ["old": vector(0), "new": vector(30)]).isEmpty)
         let alike = DuplicateFinder.findGroups(photos: photos, embeddings: ["old": vector(0), "new": vector(5)])
         #expect(alike.map(\.kind) == [.visualDuplicate])
 
         let undated = [photo("1", "Scan 7"), photo("2", "Scan 7", taken: "2023-08-01 18:00:00")]
         let groups = DuplicateFinder.findGroups(photos: undated)
-        #expect(groups.map(\.kind) == [.exactMetadata])
+        #expect(groups.map(\.kind) == [.possible])
         #expect(groups.first?.match(keeping: "1")?.isVisuallyVerified == false)
+
+        // A box of scans: one title, one size, no dates.
+        let scans = (1...20).map { id -> Photo in
+            var scan = photo("\(id)", "Rome 1998", taken: "2023-08-01 18:00:\(id + 10)")
+            scan.isDateTakenUnknown = true
+            return scan
+        }
+        #expect(DuplicateFinder.findGroups(photos: scans).map(\.kind) == [.possible])
+        let unlike = Dictionary(uniqueKeysWithValues: scans.enumerated().map { ($1.id, vector(Double($0) * 36)) })
+        #expect(DuplicateFinder.findGroups(photos: scans, embeddings: unlike.filter { Int($0.key)! <= 10 }).allSatisfy { $0.kind == .possible })
     }
 
     @Test("Batch-numbered titles are different photos, and a photo is never its own duplicate")
@@ -380,6 +391,99 @@ struct DuplicateFinderTests {
         #expect(match.map(\.isHighConfidence) == [false])
         let sameYear = UploadDuplicateChecker.match(fingerprint: file, against: [scan("1", "Boat", "1970-01-01 00:00:00", 6)])
         #expect(sameYear.map(\.isHighConfidence) == [true])
+    }
+
+    // MARK: - Copies whose details changed
+
+    /// Two copies of one photo: what differs, and what is known about them before and after a comparison.
+    private static let changedCopies: [(what: String, a: Photo, b: Photo, before: DuplicateKind?, after: DuplicateKind)] = {
+        func copy(_ id: String, _ title: String, _ taken: String, unknown: Bool = false, width: Int? = 4000) -> Photo {
+            Photo(
+                id: id, title: title, dateTaken: Photo.parseDateTaken(taken), isDateTakenUnknown: unknown,
+                originalWidth: width, originalHeight: width.map { $0 * 3 / 4 }
+            )
+        }
+        let noon = "2015-06-01 12:20:31"
+        return [
+            ("retitled", copy("1", "IMG_1234", noon), copy("2", "Beach day", noon), .possible, .visualDuplicate),
+            ("untitled", copy("1", "", noon), copy("2", "", noon), .possible, .visualDuplicate),
+            ("resized", copy("1", "IMG_1234", noon), copy("2", "IMG_1234", noon, width: 2048), .possible, .visualDuplicate),
+            ("unknown size", copy("1", "IMG_1234", noon, width: nil), copy("2", "IMG_1234", noon, width: nil), .possible, .visualDuplicate),
+            ("clock changed", copy("1", "IMG_1234", noon), copy("2", "IMG_1234", "2015-06-01 13:20:31"), nil, .visualDuplicate),
+            ("no date, uploaded years apart", copy("1", "IMG_1234", noon, unknown: true),
+             copy("2", "IMG_1234", "2019-08-09 20:21:22", unknown: true), .possible, .exactMetadata),
+            ("no date, uploaded together", copy("1", "IMG_1234", noon, unknown: true),
+             copy("2", "IMG_1234", "2015-06-01 12:20:34", unknown: true), .possible, .exactMetadata),
+            ("date lost in one copy", copy("1", "IMG_1234", noon),
+             copy("2", "IMG_1234", "2019-08-09 20:21:22", unknown: true), .possible, .visualDuplicate),
+        ]
+    }()
+
+    @Test("A copy is still found when its title, size, or date changed", arguments: changedCopies.indices)
+    func changedCopy(index: Int) throws {
+        let (what, a, b, before, after) = Self.changedCopies[index]
+        for (bursts, a, b) in [(true, a, b), (false, b, a)] {
+            let options = DuplicateFinder.Options(includeBursts: bursts)
+            let first = DuplicateFinder.scan(photos: [a, b], options: options)
+            #expect(first.groups.map(\.kind) == [before].compactMap(\.self), "\(what)")
+            #expect(first.groups.first?.match(keeping: "1")?.isVisuallyVerified != true)
+            #expect(Set(first.worthComparing) == ["1", "2"], "\(what)")
+
+            let alike = DuplicateFinder.scan(photos: [a, b], embeddings: ["1": vector(0), "2": vector(8)], options: options)
+            #expect(alike.groups.map(\.kind) == [after], "\(what)")
+            #expect(alike.worthComparing.isEmpty)
+            let different = DuplicateFinder.scan(photos: [a, b], embeddings: ["1": vector(0), "2": vector(80)], options: options)
+            #expect(different.groups.isEmpty, "\(what)")
+        }
+    }
+
+    @Test("Possible duplicates stay apart from confirmed ones, and only their missing fingerprints are asked for")
+    func possibleGroupsAreSeparate() throws {
+        let noon = "2024-05-01 12:00:00"
+        let photos = [
+            photo("best", "Harbor", taken: noon, views: 90), photo("copy", "Harbor at noon", taken: noon),
+            photo("unseen", "Boats", taken: noon), photo("else", "Forest", taken: "2020-05-01 12:00:00"),
+        ]
+        let scan = DuplicateFinder.scan(photos: photos, embeddings: ["best": vector(0), "copy": vector(5)])
+        #expect(scan.groups.map(\.kind) == [.visualDuplicate, .possible])
+        #expect(scan.groups.map { $0.photos.map(\.id) } == [["best", "copy"], ["best", "unseen"]])
+        #expect(scan.worthComparing == ["unseen"])
+
+        // Cameras reuse names, so a shared moment is the better clue, and goes first.
+        let mixed = DuplicateFinder.scan(photos: [
+            photo("a", "IMG_0001", taken: "2012-05-01 12:00:00"), photo("b", "IMG_0001", taken: "2019-05-01 12:00:00"),
+            photo("c", "Lake", taken: noon), photo("d", "Mirror", taken: noon),
+        ])
+        #expect(mixed.worthComparing == ["c", "d", "a", "b"])
+    }
+
+    @Test("A photo without a capture date doesn't have the time of its upload as one")
+    func unknownCaptureDate() async throws {
+        let listed = Photo(json: JSONValue([
+            "id": "1", "title": "Boat", "datetaken": "2015-06-01 12:20:31", "datetakengranularity": 0,
+            "datetakenunknown": "1", "o_width": "3000", "o_height": "2000",
+        ] as [String: Any]))
+        let info = Photo(infoJSON: JSONValue([
+            "id": "1", "dates": ["taken": "2015-06-01 12:20:31", "takengranularity": 0, "takenunknown": 1],
+        ] as [String: Any]))
+        #expect(listed.isDateTakenUnknown && listed.momentTaken == nil)
+        #expect(info.isDateTakenUnknown)
+        #expect(!Photo(json: JSONValue(["id": "1", "datetakenunknown": "0"])).isDateTakenUnknown)
+
+        let index = LibraryIndex(inMemory: true)
+        try await index.upsertPhotos([listed])
+        #expect(try await index.photo(id: "1") == listed)
+        try await index.updatePhotoDates(photoID: "1", dateUploaded: Date(timeIntervalSince1970: 5))
+        #expect(try await index.photo(id: "1")?.isDateTakenUnknown == true)
+        try await index.updatePhotoDates(photoID: "1", dateTaken: listed.dateTaken, dateTakenGranularity: 0)
+        #expect(try await index.photo(id: "1")?.isDateTakenUnknown == false)
+
+        // The file does have a date, so a photo without one may come from another file.
+        let file = LocalUploadFingerprint(
+            url: URL(fileURLWithPath: "/tmp/Boat.jpg"), titleStem: "Boat",
+            dateTaken: Photo.parseDateTaken("1970-05-01 12:00:00"), pixelWidth: 3000, pixelHeight: 2000
+        )
+        #expect(UploadDuplicateChecker.match(fingerprint: file, against: [listed]).map(\.isHighConfidence) == [false])
     }
 
     // MARK: - SQLite v3 Embeddings & Pre-Upload Duplicate Detection

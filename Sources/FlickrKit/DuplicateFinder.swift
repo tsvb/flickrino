@@ -9,6 +9,8 @@ import Vision
 public enum DuplicateKind: String, CaseIterable, Codable, Sendable, Identifiable {
     case exactMetadata
     case visualDuplicate
+    /// The details suggest copies, but the pictures haven't been compared.
+    case possible
     case burst
 
     public var id: String { rawValue }
@@ -17,6 +19,7 @@ public enum DuplicateKind: String, CaseIterable, Codable, Sendable, Identifiable
         switch self {
         case .exactMetadata: return "Exact Duplicate"
         case .visualDuplicate: return "Visual Match"
+        case .possible: return "Possible Duplicate"
         case .burst: return "Burst Shot"
         }
     }
@@ -25,6 +28,7 @@ public enum DuplicateKind: String, CaseIterable, Codable, Sendable, Identifiable
         switch self {
         case .exactMetadata: return "Exact"
         case .visualDuplicate: return "Visual"
+        case .possible: return "Possible"
         case .burst: return "Burst"
         }
     }
@@ -63,8 +67,16 @@ public struct DuplicateLink: Equatable, Sendable {
         case timeTitleAndSize
         case titleAndSize
         case appearance
+        /// Details that copies share but different photos can too, on photos without a fingerprint.
+        case uncompared(Clue)
         /// Separate frames taken this many seconds apart.
         case burst(seconds: Int)
+    }
+
+    public enum Clue: Equatable, Sendable {
+        case timeAndTitle
+        case timeAndSize
+        case titleAndSize
     }
 
     public var basis: Basis
@@ -80,6 +92,7 @@ public struct DuplicateLink: Equatable, Sendable {
         switch basis {
         case .timeTitleAndSize, .titleAndSize: return .exactMetadata
         case .appearance: return .visualDuplicate
+        case .uncompared: return .possible
         case .burst: return .burst
         }
     }
@@ -90,7 +103,10 @@ public struct DuplicateLink: Equatable, Sendable {
         case .timeTitleAndSize: return 0
         case .titleAndSize: return 1
         case .appearance: return 2
-        case .burst: return 3
+        case .uncompared(.timeAndTitle): return 3
+        case .uncompared(.timeAndSize): return 4
+        case .uncompared(.titleAndSize): return 5
+        case .burst: return 6
         }
     }
 }
@@ -177,6 +193,12 @@ public struct DuplicateGroup: Identifiable, Equatable, Sendable {
         case .appearance:
             let percent = maxDistance.flatMap(Self.similarityPercent) ?? 0
             reason = used.count == 1 ? "\(percent)% visual match" : "At least \(percent)% visual match"
+        case let .uncompared(clue):
+            switch clue {
+            case .timeAndTitle: reason = "Same capture time & title, not compared yet"
+            case .timeAndSize: reason = "Same capture time & resolution, not compared yet"
+            case .titleAndSize: reason = "Same title & resolution, not compared yet"
+            }
         case .burst:
             let seconds = used.map { link -> Int in
                 if case let .burst(seconds) = link.basis { return seconds }
@@ -433,16 +455,32 @@ public enum DuplicateFinder {
         }
     }
 
-    /// Finds exact metadata duplicates, visually identical re-uploads, and near-identical bursts.
-    ///
-    /// Matches are never chained: every photo in a group matches its keeper directly, because the
-    /// rest of the group is what gets offered for permanent deletion.
+    public struct Scan: Sendable {
+        public var groups: [DuplicateGroup] = []
+        /// Photos to fingerprint first, because details alone suggest that they have a copy. The two
+        /// photos of a pair are next to each other, and the likeliest pairs come first.
+        public var worthComparing: [String] = []
+    }
+
     public static func findGroups(
-        photos allPhotos: [Photo],
+        photos: [Photo],
         embeddings: [String: [Float]] = [:],
         albumCounts: [String: Int] = [:],
         options: Options = Options()
     ) -> [DuplicateGroup] {
+        scan(photos: photos, embeddings: embeddings, albumCounts: albumCounts, options: options).groups
+    }
+
+    /// Finds exact metadata duplicates, visually identical re-uploads, and near-identical bursts.
+    ///
+    /// Matches are never chained: every photo in a group matches its keeper directly, because the
+    /// rest of the group is what gets offered for permanent deletion.
+    public static func scan(
+        photos allPhotos: [Photo],
+        embeddings: [String: [Float]] = [:],
+        albumCounts: [String: Int] = [:],
+        options: Options = Options()
+    ) -> Scan {
         // The same photo listed twice must never look like its own duplicate.
         var indexByID: [String: Int] = [:]
         indexByID.reserveCapacity(allPhotos.count)
@@ -452,7 +490,7 @@ public enum DuplicateFinder {
             indexByID[photo.id] = photos.count
             photos.append(photo)
         }
-        guard photos.count >= 2 else { return [] }
+        guard photos.count >= 2 else { return Scan() }
 
         let count = photos.count
         let normalizedTitles = photos.map { normalizeTitle($0.title) }
@@ -477,6 +515,17 @@ public enum DuplicateFinder {
         let maxTakenSecondBucket = 100
         let maxTitleBucket = 25
 
+        // Titles without their numbers. "IMG_0101" and "IMG_0102" are a camera's next shot, not a retitled copy.
+        let stems = photos.map { photo -> (title: Substring, withoutNumbers: String) in
+            let stem = lowercasedStem(photo.title)
+            return (stem, stem.filter { !$0.isNumber })
+        }
+        func areNumberedFrames(_ i: Int, _ j: Int) -> Bool {
+            !stems[i].title.isEmpty && !stems[j].title.isEmpty
+                && stems[i].withoutNumbers == stems[j].withoutNumbers && stems[i].title != stems[j].title
+        }
+
+        var reusedNames: [UInt64] = []
         func classify(_ i: Int, _ j: Int) -> DuplicateLink? {
             let a = photos[i]
             let b = photos[j]
@@ -492,17 +541,38 @@ public enum DuplicateFinder {
             var secondsApart: Int64?
             if let ta = takenSecond(a), let tb = takenSecond(b) { secondsApart = abs(ta - tb) }
 
-            if sameTitle, sameSize, looksSame ?? true {
-                if secondsApart == 0 { return DuplicateLink(basis: .timeTitleAndSize, distance: distance) }
-                // Cameras reuse names like IMG_0001, so two known, different dates need a visual match.
-                let isAnotherTime = secondsApart != nil || b.dateTaken.map {
-                    a.wasTakenAtAnotherTime(than: $0, granularity: b.dateTakenGranularity)
-                } ?? false
-                if !isAnotherTime { return DuplicateLink(basis: .titleAndSize, distance: distance) }
+            let hasOtherDate = secondsApart.map { $0 != 0 } ?? (!b.isDateTakenUnknown && b.dateTaken.map {
+                a.wasTakenAtAnotherTime(than: $0, granularity: b.dateTakenGranularity)
+            } ?? false)
+
+            if sameTitle, sameSize {
+                if secondsApart == 0, looksSame ?? true {
+                    return DuplicateLink(basis: .timeTitleAndSize, distance: distance)
+                }
+                // Scans and camera files share names and sizes, so without a shared moment it takes a look.
+                if looksSame == true, !hasOtherDate, a.isDateTakenUnknown == b.isDateTakenUnknown {
+                    return DuplicateLink(basis: .titleAndSize, distance: distance)
+                }
+            }
+
+            // Details that a retitled, resized, or stripped copy still shares with the original.
+            let isNearInTime = secondsApart.map { TimeInterval($0) <= burstWindow } ?? false
+            if distance == nil {
+                if secondsApart == 0, let second = takenSecond(a) {
+                    if sameTitle { return DuplicateLink(basis: .uncompared(.timeAndTitle)) }
+                    let isStampedDate = byTakenSecond[second, default: []].count > maxTakenSecondBucket
+                    if sameSize, !isStampedDate, !areNumberedFrames(i, j) {
+                        return DuplicateLink(basis: .uncompared(.timeAndSize))
+                    }
+                } else if sameTitle, sameSize, !isNearInTime {
+                    if !hasOtherDate { return DuplicateLink(basis: .uncompared(.titleAndSize)) }
+                    // Most are a camera reusing its file names: worth a comparison, but not worth showing.
+                    reusedNames.append(UInt64(i) << 32 | UInt64(j))
+                    return nil
+                }
             }
 
             // Shots taken seconds apart are different frames, however alike they look.
-            let isNearInTime = secondsApart.map { TimeInterval($0) <= burstWindow } ?? false
             if looksSame == true, !(isNearInTime && secondsApart != 0) {
                 return DuplicateLink(basis: .appearance, distance: distance)
             }
@@ -513,7 +583,7 @@ public enum DuplicateFinder {
                 return distance <= options.sensitivity.burstVisualMaxDistance ? link : nil
             }
             // Without fingerprints, only group very tight bursts from what looks like one camera.
-            guard secondsApart <= 2, sameSize || (secondsApart == 0 && sameTitle) else { return nil }
+            guard secondsApart <= 2, sameSize else { return nil }
             if secondsApart == 0, let second = takenSecond(a),
                byTakenSecond[second, default: []].count > maxTakenSecondBucket {
                 return nil
@@ -591,20 +661,37 @@ public enum DuplicateFinder {
 
         // 4. Build groups around the best photos first, taking only direct matches of each.
         var duplicateNeighbors: [Int: [Int]] = [:]
+        var possibleNeighbors: [Int: [Int]] = [:]
         var burstNeighbors: [Int: [Int]] = [:]
+        var uncompared: [(weakness: Int, key: UInt64)] = []
         for (key, link) in links {
             let i = Int(key >> 32)
             let j = Int(key & 0xFFFF_FFFF)
-            if link.kind == .burst {
-                burstNeighbors[i, default: []].append(j)
-                burstNeighbors[j, default: []].append(i)
-            } else {
+            if link.distance == nil, link.kind != .burst { uncompared.append((link.weakness, key)) }
+            switch link.kind {
+            case .exactMetadata, .visualDuplicate:
                 duplicateNeighbors[i, default: []].append(j)
                 duplicateNeighbors[j, default: []].append(i)
+            case .possible:
+                possibleNeighbors[i, default: []].append(j)
+                possibleNeighbors[j, default: []].append(i)
+            case .burst:
+                burstNeighbors[i, default: []].append(j)
+                burstNeighbors[j, default: []].append(i)
             }
         }
 
-        let linked = Set(duplicateNeighbors.keys).union(burstNeighbors.keys)
+        var worthComparing: [String] = []
+        var isListed = Set<Int>()
+        uncompared.sort { ($0.weakness, $0.key) < ($1.weakness, $1.key) }
+        for key in uncompared.map(\.key) + reusedNames.sorted() {
+            for index in [Int(key >> 32), Int(key & 0xFFFF_FFFF)]
+                where vectors[index] == nil && isListed.insert(index).inserted {
+                worthComparing.append(photos[index].id)
+            }
+        }
+
+        let linked = Set(duplicateNeighbors.keys).union(possibleNeighbors.keys).union(burstNeighbors.keys)
         let ranked = rankKeepers(linked.map { photos[$0] }, albumCounts: albumCounts).map { indexByID[$0.id]! }
         var rank = [Int](repeating: .max, count: count)
         for (position, index) in ranked.enumerated() { rank[index] = position }
@@ -640,11 +727,13 @@ public enum DuplicateFinder {
 
         var grouped = Set<Int>()
         let duplicateGroups = collectGroups(from: duplicateNeighbors, unavailable: &grouped)
-        // The best copy stands in for its duplicates in a burst, so no photo is offered for deletion twice.
+        // The best copy stands in for its duplicates in the later groups, so no photo is offered for deletion twice.
         for group in duplicateGroups { grouped.remove(indexByID[group.recommendedKeeperID]!) }
-        var groups = duplicateGroups + collectGroups(from: burstNeighbors, unavailable: &grouped)
+        let possibleGroups = collectGroups(from: possibleNeighbors, unavailable: &grouped)
+        for group in possibleGroups { grouped.remove(indexByID[group.recommendedKeeperID]!) }
+        var groups = duplicateGroups + possibleGroups + collectGroups(from: burstNeighbors, unavailable: &grouped)
 
-        // Sort groups: exact duplicates first, then visual matches, then bursts; larger groups first.
+        // Sort groups: exact duplicates, visual matches, possible duplicates, then bursts; larger groups first.
         groups.sort { lhs, rhs in
             let lOrder = kindPriority(lhs.kind)
             let rOrder = kindPriority(rhs.kind)
@@ -656,7 +745,7 @@ public enum DuplicateFinder {
             return lhs.id < rhs.id
         }
 
-        return groups
+        return Scan(groups: groups, worthComparing: worthComparing)
     }
 
     /// What deleting `copies` would lose for good, because only tags and albums can be merged.
@@ -975,7 +1064,8 @@ public enum DuplicateFinder {
         switch kind {
         case .exactMetadata: return 0
         case .visualDuplicate: return 1
-        case .burst: return 2
+        case .possible: return 2
+        case .burst: return 3
         }
     }
 }
@@ -1054,6 +1144,7 @@ public enum UploadDuplicateChecker {
                 return (lw == rw && lh == rh) || (lw == rh && lh == rw)
             }()
 
+            let isDateMissing = photo.isDateTakenUnknown && fingerprint.dateTaken != nil
             let datesDiffer = !sameTime && fingerprint.dateTaken.map { photo.wasTakenAtAnotherTime(than: $0) } ?? false
 
             // Capture time alone says nothing: burst frames and other cameras share it.
@@ -1064,6 +1155,8 @@ public enum UploadDuplicateChecker {
             case (true, false, true): match = ("Same capture time & resolution, different title", false)
             case (false, true, true) where datesDiffer:
                 match = ("Same title & resolution, different capture time", false)
+            case (false, true, true) where isDateMissing:
+                match = ("Same title & resolution, but Flickr has no capture time", false)
             case (false, true, true): match = ("Same title & resolution", true)
             case (false, true, false): match = ("Same title already in library", false)
             case (_, false, _): continue

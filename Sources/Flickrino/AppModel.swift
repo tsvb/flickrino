@@ -267,6 +267,10 @@ final class AppModel {
     // MARK: Duplicate & Burst Finder
 
     var duplicateGroups: [DuplicateGroup] = []
+    /// Photos in the scope of the last duplicate scan that have not been compared by how they look.
+    private(set) var duplicateScanUncomparedCount = 0
+    /// Whether all of those were tried, and failed.
+    private(set) var areUncomparedPhotosUnreadable = false
     var dismissedDuplicateGroupIDs: Set<String> = []
     var duplicateAlbumMemberships: [String: [Album]] = [:]
 
@@ -418,6 +422,19 @@ final class AppModel {
     @ObservationIgnored private var duplicateScanTask: Task<Void, Never>?
     @ObservationIgnored private var duplicateScanGeneration = 0
     @ObservationIgnored private var isVisualDuplicateScanRunning = false
+    /// How often a photo's image couldn't be fingerprinted, other than for lack of a connection. It may be
+    /// broken, or Flickr may be busy, so a few automatic scans try again.
+    @ObservationIgnored private var fingerprintFailures: [String: Int] = [:]
+    private static let maxAutomaticAttempts = 3
+    /// Stop also ends the comparisons that would start on their own, until Duplicates is opened again.
+    @ObservationIgnored private var isAutomaticComparisonStopped = false
+    /// How many photos opening Duplicates may download without being asked. The rest follow the next time.
+    static let automaticComparisonLimit = 2_000
+    /// Downloads a small copy of a photo and fingerprints it on this Mac. Replaced by tests.
+    @ObservationIgnored var makeFingerprint: @Sendable (Photo) async throws -> VisualFeatureExtractor.Embedding = { photo in
+        guard let url = photo.url(size: .small) ?? photo.url(size: .thumbnail) else { throw VisionError.imageUnreadable }
+        return try VisualFeatureExtractor.extract(from: await ImageStore.shared.data(for: url))
+    }
     /// Scope and options chosen while a visual scan was running, applied when it ends.
     @ObservationIgnored private var deferredDuplicateScan: (photos: [Photo], options: DuplicateFinder.Options)?
 
@@ -1258,6 +1275,9 @@ final class AppModel {
         duplicateScanGeneration += 1
         isVisualDuplicateScanRunning = false
         deferredDuplicateScan = nil
+        fingerprintFailures = [:]
+        isAutomaticComparisonStopped = false
+        duplicateScanUncomparedCount = 0
 
         pendingVisionPersistence.removeAll()
         visionQueue.clearAll()
@@ -1885,8 +1905,8 @@ final class AppModel {
 
     // MARK: - Duplicate & Burst Finder
 
-    /// Runs an instant metadata + cached-embedding duplicate/burst scan, and optionally extracts
-    /// missing Apple Vision `VNFeaturePrintObservation` embeddings on-device with live progress.
+    /// Runs an instant metadata + cached-embedding duplicate/burst scan, then compares the photos whose
+    /// details suggest a copy by how they look. With `runVisualExtraction`, it compares all of them.
     func startDuplicateScan(
         in targetPhotos: [Photo],
         runVisualExtraction: Bool,
@@ -1899,12 +1919,15 @@ final class AppModel {
             return
         }
 
-        duplicateScanTask?.cancel()
+        let previousScan = duplicateScanTask
+        previousScan?.cancel()
         duplicateScanGeneration += 1
         let generation = duplicateScanGeneration
+        let account = accountGeneration
         isVisualDuplicateScanRunning = runVisualExtraction
         deferredDuplicateScan = nil
         activity.isScanningDuplicates = true
+        activity.isDuplicateScanInBackground = false
         activity.setDuplicateScanProgressThrottled(
             nil,
             label: runVisualExtraction
@@ -1918,6 +1941,7 @@ final class AppModel {
                 // A newer scan owns this state once it has started.
                 if self.duplicateScanGeneration == generation {
                     self.activity.isScanningDuplicates = false
+                    self.activity.isDuplicateScanInBackground = false
                     self.activity.duplicateScanLabel = nil
                     self.activity.duplicateScanProgress = nil
                     self.duplicateScanTask = nil
@@ -1928,94 +1952,123 @@ final class AppModel {
                 }
             }
 
+            // It saves the fingerprints it has finished.
+            await previousScan?.value
+            guard !Task.isCancelled else { return }
+
             let targetIDs = await Task.detached(priority: .userInitiated) {
                 Set(targetPhotos.map(\.id))
             }.value
             let albumCounts = (try? await self.libraryIndex.photoAlbumCounts()) ?? [:]
             var embeddings = (try? await self.libraryIndex.loadEmbeddings(for: targetIDs)) ?? [:]
 
-            // Phase 1: Instant clustering with metadata + already-cached embeddings
-            let initialEmbeddings = embeddings
-            let initialGroups = await Task.detached(priority: .userInitiated) {
-                DuplicateFinder.findGroups(
-                    photos: targetPhotos,
-                    embeddings: initialEmbeddings,
-                    albumCounts: albumCounts,
-                    options: options
-                )
-            }.value
-            guard !Task.isCancelled else { return }
-            await self.adoptDuplicateGroups(initialGroups)
-
-            // Phase 2: Optional on-device Apple Vision feature-print extraction for missing photos
-            if runVisualExtraction {
-                let missing = targetPhotos.filter { embeddings[$0.id] == nil }
-                if !missing.isEmpty {
-                    var pendingSave: [String: VisualFeatureExtractor.Embedding] = [:]
-                    let total = missing.count
-                    self.activity.setDuplicateScanProgressThrottled(
-                        0,
-                        label: "Analyzing visual fingerprints (0/\(total.formatted()))…",
-                        force: true
+            @MainActor func cluster() async -> DuplicateFinder.Scan {
+                let known = embeddings
+                return await Task.detached(priority: .userInitiated) {
+                    DuplicateFinder.scan(
+                        photos: targetPhotos,
+                        embeddings: known,
+                        albumCounts: albumCounts,
+                        options: options
                     )
+                }.value
+            }
+            @MainActor func updateUncomparedCount() {
+                let uncompared = targetIDs.filter { embeddings[$0] == nil && !self.deletedPhotoIDs.contains($0) }
+                self.duplicateScanUncomparedCount = uncompared.count
+                self.areUncomparedPhotosUnreadable = uncompared.allSatisfy { self.fingerprintFailures[$0] != nil }
+            }
 
-                    _ = await runConcurrent(missing, maxConcurrent: 4) { photo -> (String, VisualFeatureExtractor.Embedding?) in
-                        guard let url = photo.url(size: .small) ?? photo.url(size: .thumbnail) else {
-                            return (photo.id, nil)
-                        }
-                        do {
-                            let data = try await ImageStore.shared.data(for: url)
-                            let emb = try VisualFeatureExtractor.extract(from: data)
-                            return (photo.id, emb)
-                        } catch {
-                            return (photo.id, nil)
-                        }
-                    } onResult: { outcome, done, totalCount in
-                        guard !Task.isCancelled else { return }
-                        self.activity.setDuplicateScanProgressThrottled(
-                            Double(done) / Double(max(1, totalCount)),
-                            label: "Analyzing visual fingerprints (\(done.formatted())/\(totalCount.formatted()))…",
-                            force: done == totalCount
-                        )
-                        if let emb = outcome.1 {
-                            embeddings[outcome.0] = emb.vector
-                            pendingSave[outcome.0] = emb
-                        }
-                        if pendingSave.count >= 25 {
-                            let batch = pendingSave
-                            pendingSave.removeAll(keepingCapacity: true)
-                            try? await self.libraryIndex.saveEmbeddings(batch)
-                        }
-                    }
+            // Phase 1: Instant clustering with metadata + already-cached embeddings
+            let first = await cluster()
+            guard !Task.isCancelled else { return }
+            await self.adoptDuplicateGroups(first.groups)
+            guard !Task.isCancelled else { return }
+            updateUncomparedCount()
 
-                    // Stop keeps what was extracted so far; signing out or a newer scan does not.
-                    guard self.duplicateScanGeneration == generation, self.isConnected else { return }
-                    if !pendingSave.isEmpty {
-                        try? await self.libraryIndex.saveEmbeddings(pendingSave)
-                    }
-                    await self.refreshIndexStats()
-                    guard self.deferredDuplicateScan == nil else { return }
+            // Phase 2: On-device Apple Vision feature prints, for every photo that has none, or only for
+            // those whose details suggest a copy.
+            let wanted: [Photo]
+            if runVisualExtraction {
+                wanted = targetPhotos.filter { embeddings[$0.id] == nil }
+            } else if self.isAutomaticComparisonStopped {
+                wanted = []
+            } else {
+                let ids = first.worthComparing.lazy
+                    .filter { self.fingerprintFailures[$0, default: 0] < Self.maxAutomaticAttempts }
+                    .prefix(Self.automaticComparisonLimit)
+                let order = Dictionary(uniqueKeysWithValues: ids.enumerated().map { ($1, $0) })
+                var found = [Photo?](repeating: nil, count: order.count)
+                for photo in targetPhotos { if let position = order[photo.id] { found[position] = photo } }
+                wanted = found.compactMap { $0 }
+            }
+            guard !wanted.isEmpty else { return }
 
-                    // Re-cluster using all extracted embeddings (even if stopped early)
-                    self.activity.duplicateScanLabel = "Clustering visual matches…"
-                    let finalEmbeddings = embeddings
-                    let finalGroups = await Task.detached(priority: .userInitiated) {
-                        DuplicateFinder.findGroups(
-                            photos: targetPhotos,
-                            embeddings: finalEmbeddings,
-                            albumCounts: albumCounts,
-                            options: options
-                        )
-                    }.value
-                    guard self.duplicateScanGeneration == generation, self.isConnected else { return }
-                    await self.adoptDuplicateGroups(finalGroups)
+            self.activity.isDuplicateScanInBackground = !runVisualExtraction
+            let task = runVisualExtraction ? "Analyzing visual fingerprints" : "Comparing possible duplicates"
+            self.activity.setDuplicateScanProgressThrottled(
+                0,
+                label: "\(task) (0/\(wanted.count.formatted()))…",
+                force: true
+            )
+            var pendingSave: [String: VisualFeatureExtractor.Embedding] = [:]
+            let makeFingerprint = self.makeFingerprint
+            _ = await runConcurrent(wanted, maxConcurrent: 4) { photo -> (String, Result<VisualFeatureExtractor.Embedding, Error>) in
+                do {
+                    return (photo.id, .success(try await makeFingerprint(photo)))
+                } catch {
+                    return (photo.id, .failure(error))
+                }
+            } onResult: { outcome, done, totalCount in
+                guard !Task.isCancelled else { return }
+                self.activity.setDuplicateScanProgressThrottled(
+                    Double(done) / Double(max(1, totalCount)),
+                    label: "\(task) (\(done.formatted())/\(totalCount.formatted()))…",
+                    force: done == totalCount
+                )
+                switch outcome.1 {
+                case let .success(embedding):
+                    embeddings[outcome.0] = embedding.vector
+                    pendingSave[outcome.0] = embedding
+                    self.fingerprintFailures[outcome.0] = nil
+                case .failure(is URLError), .failure(is CancellationError):
+                    break
+                case .failure:
+                    self.fingerprintFailures[outcome.0, default: 0] += 1
+                }
+                if pendingSave.count >= 25 {
+                    let batch = pendingSave
+                    pendingSave.removeAll(keepingCapacity: true)
+                    try? await self.libraryIndex.saveEmbeddings(batch)
                 }
             }
+
+            // Stop and a newer scan keep what was extracted so far; signing out does not.
+            if !pendingSave.isEmpty, self.accountGeneration == account, self.isConnected {
+                try? await self.libraryIndex.saveEmbeddings(pendingSave)
+            }
+            guard self.duplicateScanGeneration == generation, self.isConnected else { return }
+            await self.refreshIndexStats()
+            guard self.deferredDuplicateScan == nil else { return }
+
+            // Re-cluster using all extracted embeddings (even if stopped early)
+            self.activity.duplicateScanLabel = "Clustering visual matches…"
+            let final = await cluster()
+            guard self.duplicateScanGeneration == generation, self.isConnected else { return }
+            await self.adoptDuplicateGroups(final.groups)
+            guard self.duplicateScanGeneration == generation else { return }
+            updateUncomparedCount()
         }
     }
 
     func stopDuplicateScan() {
+        isAutomaticComparisonStopped = true
         duplicateScanTask?.cancel()
+    }
+
+    /// Called when Duplicates opens, so that a comparison stopped earlier can go on.
+    func allowAutomaticDuplicateComparison() {
+        isAutomaticComparisonStopped = false
     }
 
     func dismissDuplicateGroup(_ group: DuplicateGroup) {
@@ -2024,7 +2077,11 @@ final class AppModel {
     }
 
     private func adoptDuplicateGroups(_ raw: [DuplicateGroup]) async {
-        let filtered = raw.filter { !dismissedDuplicateGroupIDs.contains($0.id) }
+        let filtered = raw.compactMap { group -> DuplicateGroup? in
+            guard !dismissedDuplicateGroupIDs.contains(group.id) else { return nil }
+            // Photos can be deleted while a scan runs.
+            return group.photos.contains { deletedPhotoIDs.contains($0.id) } ? group.removing(deletedPhotoIDs) : group
+        }
         duplicateGroups = filtered
 
         // Single batched SQLite lookup across all photo IDs in the detected groups (no N+1 loop).

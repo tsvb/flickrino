@@ -112,8 +112,10 @@ backup folder remembers which version of each photo was saved.
 **Places** — your geotagged photos on a map. Geotag by dragging photos onto the
 map, searching for a place, or matching a GPX track by capture time.
 
-**Duplicates** — finds copies and burst shots, by details or by comparing the
-images on this Mac. Merges tags into the photo you keep before deleting the rest.
+**Duplicates** — finds copies and burst shots, by details and by comparing small
+copies of the images on this Mac. Likely copies are compared as soon as you open
+it; Visual AI Scan compares the whole library. Merges tags into the photo you keep
+before deleting the rest.
 
 **Tags** — rename, merge, or delete a tag across the library, with suggestions
 for near-duplicates such as `newyork` and `new-york`.

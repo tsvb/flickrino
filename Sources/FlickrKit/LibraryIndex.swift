@@ -177,7 +177,7 @@ public enum LibraryIndexError: LocalizedError {
 /// in Albums and "Not in an album", where Flickr's API drops most filter parameters.
 public actor LibraryIndex {
     private static let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
-    private static let schemaVersion: Int32 = 7
+    private static let schemaVersion: Int32 = 8
     private static let inClauseChunkSize = 500
 
     private static let gmtCalendar: Calendar = {
@@ -358,6 +358,7 @@ public actor LibraryIndex {
 
             var columns = "\(photoColumns), \(visionColumns)"
             if version < 7 { columns = columns.replacingOccurrences(of: "date_taken_granularity", with: "0") }
+            if version < 8 { columns = columns.replacingOccurrences(of: "date_taken_unknown", with: "0") }
             let decoder = JSONDecoder()
             var results: [String: VisionResult] = [:]
             for order in ["ASC", "DESC"] {
@@ -743,6 +744,17 @@ public actor LibraryIndex {
                 """)
             }
         }
+
+        if currentVersion < 8 {
+            try transaction(db) {
+                try exec(db, """
+                    ALTER TABLE photos ADD COLUMN date_taken_unknown INTEGER NOT NULL DEFAULT 0;
+                    -- The next sync reads everything again, to learn which capture dates are only upload times.
+                    DELETE FROM sync_meta WHERE key = 'last_full_sync';
+                    PRAGMA user_version = 8;
+                """)
+            }
+        }
     }
 
     // MARK: - Metadata & Stats
@@ -1024,7 +1036,8 @@ public actor LibraryIndex {
                 date_taken_year = COALESCE(?, date_taken_year),
                 date_uploaded = COALESCE(?, date_uploaded),
                 updated_at = ?,
-                date_taken_granularity = COALESCE(?, date_taken_granularity)
+                date_taken_granularity = COALESCE(?, date_taken_granularity),
+                date_taken_unknown = CASE WHEN ?1 IS NULL THEN date_taken_unknown ELSE 0 END
             WHERE id = ?;
         """)
         defer { sqlite3_finalize(stmt) }
@@ -1151,7 +1164,7 @@ public actor LibraryIndex {
                 date_taken, date_taken_year, date_uploaded,
                 latitude, longitude, has_geo,
                 original_secret, original_format, original_width, original_height,
-                urls_json, updated_at, date_taken_granularity
+                urls_json, updated_at, date_taken_granularity, date_taken_unknown
             ) VALUES (
                 ?, ?, ?, ?, ?, ?, ?, ?,
                 ?, ?, ?,
@@ -1160,7 +1173,7 @@ public actor LibraryIndex {
                 ?, ?, ?,
                 ?, ?, ?,
                 ?, ?, ?, ?,
-                ?, ?, ?
+                ?, ?, ?, ?
             )
             ON CONFLICT(id) DO UPDATE SET
                 owner_id = excluded.owner_id,
@@ -1217,9 +1230,10 @@ public actor LibraryIndex {
                 original_height = COALESCE(excluded.original_height, photos.original_height),
                 urls_json = excluded.urls_json,
                 updated_at = excluded.updated_at,
-                date_taken_granularity = excluded.date_taken_granularity
+                date_taken_granularity = excluded.date_taken_granularity,
+                date_taken_unknown = excluded.date_taken_unknown
             -- A time in the future means the Mac's clock was wrong, not that the row is newer.
-            WHERE ?33 IS NULL OR photos.updated_at <= ?33 OR photos.updated_at > excluded.updated_at;
+            WHERE ?34 IS NULL OR photos.updated_at <= ?34 OR photos.updated_at > excluded.updated_at;
         """
         let stmt = try prepare(db, upsertSQL)
         defer { sqlite3_finalize(stmt) }
@@ -1305,7 +1319,8 @@ public actor LibraryIndex {
             bindText(stmt, 30, urlsJSON)
             sqlite3_bind_double(stmt, 31, updatedAt.timeIntervalSince1970)
             sqlite3_bind_int64(stmt, 32, Int64(photo.dateTakenGranularity))
-            bindOptionalDouble(stmt, 33, requestedAt?.timeIntervalSince1970)
+            sqlite3_bind_int64(stmt, 33, photo.isDateTakenUnknown ? 1 : 0)
+            bindOptionalDouble(stmt, 34, requestedAt?.timeIntervalSince1970)
             try stepDone(db, stmt)
             guard sqlite3_changes(db) > 0 else { continue }
 
@@ -3005,7 +3020,7 @@ public actor LibraryIndex {
         views, faves, comments, license, media,
         date_taken, date_uploaded, latitude, longitude,
         original_secret, original_format, original_width, original_height, urls_json,
-        date_taken_granularity
+        date_taken_granularity, date_taken_unknown
     """
 
     private static let prefixedPhotoColumns = """
@@ -3014,10 +3029,10 @@ public actor LibraryIndex {
         p.views, p.faves, p.comments, p.license, p.media,
         p.date_taken, p.date_uploaded, p.latitude, p.longitude,
         p.original_secret, p.original_format, p.original_width, p.original_height, p.urls_json,
-        p.date_taken_granularity
+        p.date_taken_granularity, p.date_taken_unknown
     """
 
-    private static let photoColumnCount: Int32 = 26
+    private static let photoColumnCount: Int32 = 27
 
     private func refreshFTS(_ db: OpaquePointer, photoID: String) throws {
         let delFTS = try prepare(db, Self.deleteFTSSQL)
@@ -3397,6 +3412,7 @@ private func decodePhoto(from stmt: OpaquePointer, decoder: JSONDecoder) -> Phot
         media: columnText(stmt, 15),
         dateTaken: columnOptionalDouble(stmt, 16).map { Date(timeIntervalSince1970: $0) },
         dateTakenGranularity: Int(sqlite3_column_int64(stmt, 25)),
+        isDateTakenUnknown: sqlite3_column_int64(stmt, 26) != 0,
         dateUploaded: columnOptionalDouble(stmt, 17).map { Date(timeIntervalSince1970: $0) },
         latitude: columnOptionalDouble(stmt, 18),
         longitude: columnOptionalDouble(stmt, 19),

@@ -31,6 +31,9 @@ final class ActivityProgressStore {
     // MARK: Duplicate & Burst Scan Activity
 
     var isScanningDuplicates = false
+    /// The scan is only comparing likely copies, so the groups already shown can be dealt with meanwhile.
+    var isDuplicateScanInBackground = false
+    var isDuplicateScanBlocking: Bool { isScanningDuplicates && !isDuplicateScanInBackground }
     var duplicateScanLabel: String?
     var duplicateScanProgress: Double?
 
@@ -159,6 +162,7 @@ final class ActivityProgressStore {
     /// Clears workspace scan/geocoding status (e.g. during sign-out).
     func resetWorkspaceActivities() {
         isScanningDuplicates = false
+        isDuplicateScanInBackground = false
         duplicateScanLabel = nil
         duplicateScanProgress = nil
         lastDuplicateProgressUpdate = 0
