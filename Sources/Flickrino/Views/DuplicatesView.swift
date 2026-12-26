@@ -119,29 +119,21 @@ struct DuplicatesView: View {
         ) {
             if let group = confirmDeleteGroup {
                 let keeper = resolvedKeeper(in: group)
-                let others = group.photos.filter { $0.id != keeper.id }
-                Button("Delete \(others.count) Duplicate\(others.count == 1 ? "" : "s") Permanently", role: .destructive) {
-                    let targetGroup = group
+                let others = group.removable(keeping: keeper.id)
+                Button(
+                    "Delete \(others.count) \(noun(for: group, count: others.count).capitalized) Permanently",
+                    role: .destructive
+                ) {
                     confirmDeleteGroup = nil
                     Task {
-                        await resolve(
-                            group: targetGroup,
-                            keeper: keeper,
-                            others: others,
-                            deleteOthers: true,
-                            flagTag: nil
-                        )
+                        await resolve(group: group, keeper: keeper, others: others, deleteOthers: true, flagTag: nil)
                     }
                 }
             }
             Button("Cancel", role: .cancel) { confirmDeleteGroup = nil }
         } message: {
             if let group = confirmDeleteGroup {
-                let keeper = resolvedKeeper(in: group)
-                let keeperName = keeper.title.isEmpty ? "Untitled (\(keeper.id))" : keeper.title
-                Text("This cannot be undone. \u{201C}\(keeperName)\u{201D} will be kept"
-                     + (mergeTagsIntoKeeper || mergeAlbumsIntoKeeper ? " after copying tags/albums over" : "")
-                     + ", and the other copies will be removed from Flickr permanently.")
+                Text(deleteDialogMessage(for: group))
             }
         }
         .confirmationDialog(
@@ -154,17 +146,16 @@ struct DuplicatesView: View {
         ) {
             if let group = confirmTagGroup {
                 let keeper = resolvedKeeper(in: group)
-                let others = group.photos.filter { $0.id != keeper.id }
-                Button("Tag \(others.count) as duplicate") {
-                    let targetGroup = group
+                let others = group.removable(keeping: keeper.id)
+                Button("Tag \(others.count) as \(flagTag(for: group))") {
                     confirmTagGroup = nil
                     Task {
                         await resolve(
-                            group: targetGroup,
+                            group: group,
                             keeper: keeper,
                             others: others,
                             deleteOthers: false,
-                            flagTag: "duplicate"
+                            flagTag: flagTag(for: group)
                         )
                     }
                 }
@@ -172,8 +163,8 @@ struct DuplicatesView: View {
             Button("Cancel", role: .cancel) { confirmTagGroup = nil }
         } message: {
             if let group = confirmTagGroup {
-                let othersCount = max(0, group.photos.count - 1)
-                Text("Adds the 'duplicate' tag to \(othersCount) photos on Flickr"
+                let othersCount = group.removable(keeping: resolvedKeeper(in: group).id).count
+                Text("Adds the '\(flagTag(for: group))' tag to \(othersCount) photos on Flickr"
                      + (mergeTagsIntoKeeper || mergeAlbumsIntoKeeper ? " and copies their tags/albums to the keeper." : "."))
             }
         }
@@ -181,14 +172,57 @@ struct DuplicatesView: View {
 
     private var deleteDialogTitle: String {
         guard let group = confirmDeleteGroup else { return "Delete duplicates?" }
-        let count = max(0, group.photos.count - 1)
-        return "Keep best & delete \(count) duplicate\(count == 1 ? "" : "s") from Flickr?"
+        let count = group.removable(keeping: resolvedKeeper(in: group).id).count
+        return isBurst(group)
+            ? "Keep one photo and delete \(count) different frame\(count == 1 ? "" : "s")?"
+            : "Keep best & delete \(count) duplicate\(count == 1 ? "" : "s") from Flickr?"
     }
 
     private var tagDialogTitle: String {
         guard let group = confirmTagGroup else { return "Tag duplicates?" }
-        let count = max(0, group.photos.count - 1)
-        return "Tag \(count) duplicate\(count == 1 ? "" : "s") on Flickr?"
+        let count = group.removable(keeping: resolvedKeeper(in: group).id).count
+        return "Tag \(count) \(noun(for: group, count: count)) on Flickr?"
+    }
+
+    private func deleteDialogMessage(for group: DuplicateGroup) -> String {
+        let keeper = resolvedKeeper(in: group)
+        let others = group.removable(keeping: keeper.id)
+        let keeperName = keeper.title.isEmpty ? "Untitled (\(keeper.id))" : keeper.title
+        var parts: [String] = []
+
+        if isBurst(group) {
+            parts.append("These are different photos taken moments apart, not copies of one photo.")
+        } else if group.match(keeping: keeper.id)?.isVisuallyVerified != true {
+            parts.append("These photos were matched by title, size, and date only. Check that they show the same picture, or run Visual AI Scan first.")
+        }
+
+        let lost = DuplicateFinder.uniqueDetails(in: others, missingFrom: keeper)
+        func warn(_ count: Int, _ detail: String) {
+            guard count > 0 else { return }
+            parts.append("\(count) of the photos to delete \(count == 1 ? "has" : "have") a \(detail) that the kept photo doesn\u{2019}t. It will be lost.")
+        }
+        warn(lost.titles, "title")
+        warn(lost.descriptions, "description")
+        warn(lost.locations, "location")
+
+        let merged = [mergeTagsIntoKeeper ? "tags" : nil, mergeAlbumsIntoKeeper ? "albums" : nil].compactMap { $0 }
+        parts.append("\u{201C}\(keeperName)\u{201D} will be kept"
+            + (merged.isEmpty ? "" : " and get the others\u{2019} \(merged.joined(separator: " and "))")
+            + ". The rest will be permanently deleted from Flickr. This cannot be undone.")
+        return parts.joined(separator: " ")
+    }
+
+    /// Judged for the photo being kept, since another choice can turn copies into mere burst frames.
+    private func isBurst(_ group: DuplicateGroup) -> Bool {
+        (group.match(keeping: resolvedKeeper(in: group).id)?.kind ?? group.kind) == .burst
+    }
+
+    private func noun(for group: DuplicateGroup, count: Int) -> String {
+        (isBurst(group) ? "frame" : "duplicate") + (count == 1 ? "" : "s")
+    }
+
+    private func flagTag(for group: DuplicateGroup) -> String {
+        isBurst(group) ? "burst" : "duplicate"
     }
 
     // MARK: - Top Control Bar
@@ -348,19 +382,21 @@ struct DuplicatesView: View {
         .frame(width: 52, height: 48)
     }
 
-    private func kindBadge(for group: DuplicateGroup) -> some View {
+    private func kindBadge(for group: DuplicateGroup, keeping keeperID: String? = nil) -> some View {
+        let match = group.match(keeping: keeperID ?? group.recommendedKeeperID)
+        let kind = match?.kind ?? group.kind
         let color: Color = {
-            switch group.kind {
+            switch kind {
             case .exactMetadata: return .red
             case .visualDuplicate: return .orange
             case .burst: return .blue
             }
         }()
         let text: String = {
-            if let pct = group.similarityPercent, group.kind != .exactMetadata {
-                return "\(group.kind.shortLabel) \(pct)%"
+            if let pct = match?.similarityPercent, kind != .exactMetadata {
+                return "\(kind.shortLabel) \(pct)%"
             }
-            return group.kind.shortLabel
+            return kind.shortLabel
         }()
         return Text(text)
             .font(.caption2.weight(.semibold))
@@ -374,7 +410,9 @@ struct DuplicatesView: View {
 
     private func comparisonStage(for group: DuplicateGroup) -> some View {
         let keeper = resolvedKeeper(in: group)
-        let others = group.photos.filter { $0.id != keeper.id }
+        let others = group.removable(keeping: keeper.id)
+        let removableIDs = Set(others.map(\.id))
+        let isBurst = isBurst(group)
         let maxPixels = group.photos.map {
             Int64($0.originalWidth ?? 0) * Int64($0.originalHeight ?? 0)
         }.max() ?? 0
@@ -385,8 +423,8 @@ struct DuplicatesView: View {
         return VStack(spacing: 0) {
             // Stage header
             HStack(spacing: 10) {
-                kindBadge(for: group)
-                Text(group.reason)
+                kindBadge(for: group, keeping: keeper.id)
+                Text(group.match(keeping: keeper.id)?.reason ?? "Nothing here matches the photo you\u{2019}re keeping")
                     .font(.headline)
                 Spacer()
                 Button {
@@ -417,7 +455,7 @@ struct DuplicatesView: View {
                         DuplicateCandidateCard(
                             photo: photo,
                             albums: albums,
-                            isKeeper: isKeeper,
+                            role: isKeeper ? .keeper : (removableIDs.contains(photo.id) ? (isBurst ? .frame : .copy) : .unmatched),
                             isRecommended: isRecommended,
                             isBestResolution: maxPixels > 0 && photoPixels == maxPixels,
                             isBestViews: maxViews > 0 && photo.views == maxViews,
@@ -446,6 +484,7 @@ struct DuplicatesView: View {
                 canWrite: model.canWrite,
                 canDelete: model.canDelete,
                 othersCount: others.count,
+                isBurst: isBurst,
                 isResolving: isResolving,
                 mergeTagsIntoKeeper: $mergeTagsIntoKeeper,
                 mergeAlbumsIntoKeeper: $mergeAlbumsIntoKeeper,
@@ -462,7 +501,7 @@ struct DuplicatesView: View {
                                 keeper: keeper,
                                 others: others,
                                 deleteOthers: false,
-                                flagTag: "duplicate"
+                                flagTag: flagTag(for: group)
                             )
                         }
                     }
@@ -509,7 +548,10 @@ struct DuplicatesView: View {
     // MARK: - Helpers
 
     private func recomputeGroupSummaries() {
-        let all = model.duplicateGroups
+        // Deleting the recommended photo elsewhere leaves a group that has to be matched up again.
+        let all = model.duplicateGroups.compactMap { group in
+            group.photos.contains { $0.id == group.recommendedKeeperID } ? group : group.removing([])
+        }
         var counts = GroupCounts(all: all.count)
         var filtered: [DuplicateGroup] = []
         filtered.reserveCapacity(all.count)
@@ -543,6 +585,10 @@ struct DuplicatesView: View {
         resolvingGroupIDs.insert(group.id)
         defer { resolvingGroupIDs.remove(group.id) }
 
+        let position = model.duplicateGroups.firstIndex { $0.id == group.id } ?? 0
+        let otherIDs = Set(others.map(\.id))
+        let before = await knownPhotoIDs(among: otherIDs)
+
         await model.resolveDuplicateGroup(
             group,
             keeper: keeper,
@@ -552,6 +598,24 @@ struct DuplicatesView: View {
             deleteOthers: deleteOthers,
             flagTag: flagTag
         )
+
+        guard deleteOthers else { return }
+        let deleted = before.subtracting(await knownPhotoIDs(among: otherIDs))
+        guard !deleted.isEmpty else { return }
+        scopePhotos.removeAll { deleted.contains($0.id) }
+        // Bring back what couldn't be deleted, so it can be tried again.
+        if !model.duplicateGroups.contains(where: { $0.id == group.id }), let rest = group.removing(deleted) {
+            model.duplicateGroups.insert(rest, at: min(position, model.duplicateGroups.count))
+        }
+    }
+
+    /// Which of `ids` are still on screen or in the local index. Deleted photos leave both.
+    private func knownPhotoIDs(among ids: Set<String>) async -> Set<String> {
+        var known = Set(model.photos.lazy.map(\.id).filter(ids.contains))
+        for id in ids where !known.contains(id) {
+            if (try? await model.libraryIndex.photo(id: id)) != nil { known.insert(id) }
+        }
+        return known
     }
 
     private func resolvedKeeper(in group: DuplicateGroup) -> Photo {
@@ -635,6 +699,7 @@ private struct DuplicateResolutionBar: View {
     let canWrite: Bool
     let canDelete: Bool
     let othersCount: Int
+    let isBurst: Bool
     let isResolving: Bool
     @Binding var mergeTagsIntoKeeper: Bool
     @Binding var mergeAlbumsIntoKeeper: Bool
@@ -649,33 +714,40 @@ private struct DuplicateResolutionBar: View {
     var body: some View {
         HStack(spacing: 12) {
             VStack(alignment: .leading, spacing: 4) {
-                Toggle("Copy tags from removed copies into keeper", isOn: $mergeTagsIntoKeeper)
-                Toggle("Add keeper to albums of removed copies", isOn: $mergeAlbumsIntoKeeper)
+                Toggle("Copy tags from the others to the kept photo", isOn: $mergeTagsIntoKeeper)
+                Toggle("Add the kept photo to the others\u{2019} albums", isOn: $mergeAlbumsIntoKeeper)
             }
             .controlSize(.small)
             .disabled(!canWrite || isResolving)
 
             Spacer()
 
-            Button("Not Duplicates", action: onDismiss)
+            Button(isBurst ? "Keep All" : "Not Duplicates", action: onDismiss)
                 .controlSize(.regular)
                 .disabled(isResolving || activity.isScanningDuplicates)
 
             Button(action: onTagDuplicates) {
-                Label("Tag \(othersCount) as duplicate", systemImage: "tag")
+                Label("Tag \(othersCount) as \(isBurst ? "burst" : "duplicate")", systemImage: "tag")
             }
             .disabled(!canWrite || actionsBlocked)
-            .help("Non-destructive: merges tags/albums into keeper and tags the other copies with 'duplicate'")
+            .help("Non-destructive: merges tags/albums into keeper and tags the others with '\(isBurst ? "burst" : "duplicate")'")
 
             Button(role: .destructive, action: onRequestDelete) {
-                Label("Keep Best & Delete \(othersCount)…", systemImage: "trash")
+                Label(
+                    isBurst
+                        ? "Keep One & Delete \(othersCount) Other Frame\(othersCount == 1 ? "" : "s")…"
+                        : "Keep Best & Delete \(othersCount)…",
+                    systemImage: "trash"
+                )
             }
             .buttonStyle(.borderedProminent)
             .tint(.red)
             .disabled(!canDelete || actionsBlocked)
             .help(canDelete
-                ? "Keep the selected best photo and permanently delete the other copies from Flickr"
-                : "Reconnect with delete access in Settings to delete duplicates permanently")
+                ? (isBurst
+                    ? "Keep the chosen photo and permanently delete the other, different frames from Flickr"
+                    : "Keep the selected best photo and permanently delete the other copies from Flickr")
+                : "Reconnect with delete access in Settings to delete photos permanently")
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 12)
@@ -686,11 +758,17 @@ private struct DuplicateResolutionBar: View {
 // MARK: - Candidate Card
 
 private struct DuplicateCandidateCard: View {
+    enum Role {
+        case keeper, copy, frame
+        /// Matches another photo in the group but not the kept one, so it stays.
+        case unmatched
+    }
+
     @Environment(AppModel.self) private var model
 
     let photo: Photo
     let albums: [Album]
-    let isKeeper: Bool
+    let role: Role
     let isRecommended: Bool
     let isBestResolution: Bool
     let isBestViews: Bool
@@ -698,6 +776,8 @@ private struct DuplicateCandidateCard: View {
     let onChooseKeeper: () -> Void
     let onInspect: () -> Void
     let onOpenLightbox: () -> Void
+
+    private var isKeeper: Bool { role == .keeper }
 
     private var resolutionLabel: String {
         guard let w = photo.originalWidth, let h = photo.originalHeight, w > 0, h > 0 else {
@@ -729,9 +809,15 @@ private struct DuplicateCandidateCard: View {
                         .font(.callout.weight(.semibold))
                         .foregroundStyle(.green)
                 } else {
-                    Label("Duplicate Copy", systemImage: "minus.circle")
-                        .font(.callout.weight(.medium))
-                        .foregroundStyle(.secondary)
+                    Group {
+                        switch role {
+                        case .keeper, .copy: Label("Duplicate Copy", systemImage: "minus.circle")
+                        case .frame: Label("Other Frame", systemImage: "minus.circle")
+                        case .unmatched: Label("Doesn\u{2019}t Match, Stays", systemImage: "questionmark.circle")
+                        }
+                    }
+                    .font(.callout.weight(.medium))
+                    .foregroundStyle(.secondary)
                 }
                 Spacer()
                 if !isKeeper {
@@ -761,6 +847,7 @@ private struct DuplicateCandidateCard: View {
                 .buttonStyle(.plain)
                 .padding(6)
                 .help("Open in Lightbox")
+                .accessibilityLabel("Open in Lightbox")
             }
             .contentShape(Rectangle())
             .onTapGesture { onInspect() }
