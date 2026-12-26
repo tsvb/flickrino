@@ -164,6 +164,7 @@ struct LocationPickerSheet: View {
                 Spacer()
 
                 Button("Cancel") { dismiss() }
+                    .keyboardShortcut(.cancelAction)
                 Button("Set Location") {
                     guard selectedCoordinate != nil else { return }
                     if targetPhotos.count > 1 {
@@ -414,6 +415,7 @@ struct GPXImportSheet: View {
                 }
                 Spacer()
                 Button("Cancel") { dismiss() }
+                    .keyboardShortcut(.cancelAction)
                 Button("Apply GPS to \(summary.matches.count) Photo\(summary.matches.count == 1 ? "" : "s")") {
                     guard !summary.matches.isEmpty else { return }
                     if summary.matches.count > 1 || overwriteExisting {

@@ -8,6 +8,9 @@ struct SettingsView: View {
     @State private var confirmSignOut = false
     @State private var revealFlickrAPIKey = false
     @State private var cacheSize: String = "—"
+    @State private var confirmClearEXIF = false
+    /// The API key as typed. The app keeps using the saved one until Save.
+    @State private var editedApp = FlickrAppCredentials(key: "", secret: "")
 
     // Local open-weight model detection
     @State private var detectedLocalModels: [String] = []
@@ -27,6 +30,7 @@ struct SettingsView: View {
     @State private var testGeminiTask: Task<Void, Never>?
     @State private var savedBadgeTask: Task<Void, Never>?
     @State private var savedBadge = false
+    @State private var saveError: String?
 
     var body: some View {
         @Bindable var model = model
@@ -57,8 +61,7 @@ struct SettingsView: View {
     }
 
     private func flickrTab(model: AppModel) -> some View {
-        @Bindable var model = model
-        return Form {
+        Form {
             if let errStatus = model.credentialLoadError {
                 Section {
                     Label(
@@ -69,7 +72,10 @@ struct SettingsView: View {
                     .foregroundStyle(.orange)
                     .fixedSize(horizontal: false, vertical: true)
                     Button("Retry Keychain Read") {
-                        Task { await model.loadCredentials() }
+                        Task {
+                            await model.loadCredentials()
+                            if model.isConnected { await model.refreshAll() }
+                        }
                     }
                     .controlSize(.small)
                 }
@@ -78,9 +84,9 @@ struct SettingsView: View {
             Section {
                 HStack(spacing: 6) {
                     if revealFlickrAPIKey {
-                        TextField("API key", text: $model.app.key)
+                        TextField("API key", text: $editedApp.key)
                     } else {
-                        SecureField("API key", text: $model.app.key)
+                        SecureField("API key", text: $editedApp.key)
                     }
                     Button {
                         revealFlickrAPIKey.toggle()
@@ -91,12 +97,20 @@ struct SettingsView: View {
                     .buttonStyle(.plain)
                     .help(revealFlickrAPIKey ? "Hide API key" : "Reveal API key")
                 }
-                SecureField("Shared secret", text: $model.app.secret)
-                Button("Save") {
-                    model.flushVisionSettingsPersistence()
-                    model.saveCredentials()
+                SecureField("Shared secret", text: $editedApp.secret)
+                if model.isConnected, editedApp != model.app {
+                    Text("Your sign-in belongs to the current key. After saving a different one, choose Reconnect.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                 }
-                .disabled(!model.app.isFilled || model.credentialLoadError != nil)
+                HStack {
+                    Button("Save") {
+                        model.app = editedApp
+                        saveCredentialsWithFeedback()
+                    }
+                    .disabled(!editedApp.isFilled || model.credentialLoadError != nil)
+                    saveOutcome
+                }
             } header: {
                 Text("Application")
             } footer: {
@@ -136,6 +150,7 @@ struct SettingsView: View {
             }
         }
         .formStyle(.grouped)
+        .onChange(of: model.app, initial: true) { _, saved in editedApp = saved }
     }
 
     private func aiTab(model: AppModel) -> some View {
@@ -213,11 +228,7 @@ struct SettingsView: View {
                 HStack {
                     Button("Save") { saveCredentialsWithFeedback() }
                         .disabled(model.credentialLoadError != nil)
-                    if savedBadge {
-                        Label("Saved", systemImage: "checkmark.circle.fill")
-                            .font(.caption)
-                            .foregroundStyle(.green)
-                    }
+                    saveOutcome
                     Spacer()
                     Link("Get a key / check quota in AI Studio", destination: URL(string: "https://aistudio.google.com/apikey")!)
                         .font(.caption)
@@ -344,8 +355,11 @@ struct SettingsView: View {
 
         Section {
             SecureField("Anthropic API key", text: $model.anthropicKey)
-            Button("Save") { model.saveCredentials() }
-                .disabled(model.credentialLoadError != nil)
+            HStack {
+                Button("Save") { saveCredentialsWithFeedback() }
+                    .disabled(model.credentialLoadError != nil)
+                saveOutcome
+            }
         } header: {
             Text("Anthropic Credentials")
         } footer: {
@@ -505,15 +519,33 @@ struct SettingsView: View {
         }
     }
 
+    @ViewBuilder
+    private var saveOutcome: some View {
+        if savedBadge {
+            Label("Saved", systemImage: "checkmark.circle.fill")
+                .font(.caption)
+                .foregroundStyle(.green)
+        } else if let saveError {
+            Label(saveError, systemImage: "exclamationmark.triangle.fill")
+                .font(.caption)
+                .foregroundStyle(.orange)
+        }
+    }
+
     private func saveCredentialsWithFeedback() {
         model.flushVisionSettingsPersistence()
-        model.saveCredentials()
-        savedBadge = true
         savedBadgeTask?.cancel()
-        savedBadgeTask = Task {
-            try? await Task.sleep(for: .seconds(2.5))
-            guard !Task.isCancelled else { return }
-            savedBadge = false
+        savedBadge = false
+        saveError = nil
+        model.saveCredentials { failure in
+            saveError = failure
+            guard failure == nil else { return }
+            savedBadge = true
+            savedBadgeTask = Task {
+                try? await Task.sleep(for: .seconds(2.5))
+                guard !Task.isCancelled else { return }
+                savedBadge = false
+            }
         }
     }
 
@@ -618,12 +650,22 @@ struct SettingsView: View {
                         await refreshCacheSize()
                     }
                 }
-                Button("Clear EXIF Cache") {
-                    Task {
-                        await model.exifCache.clear()
-                        model.report("EXIF cache cleared.", kind: .success)
+                Button("Clear EXIF Cache…") { confirmClearEXIF = true }
+                    .confirmationDialog(
+                        "Clear the EXIF cache?",
+                        isPresented: $confirmClearEXIF,
+                        titleVisibility: .visible
+                    ) {
+                        Button("Clear EXIF Cache", role: .destructive) {
+                            Task {
+                                await model.exifCache.clear()
+                                model.report("EXIF cache cleared.", kind: .success)
+                            }
+                        }
+                        Button("Cancel", role: .cancel) {}
+                    } message: {
+                        Text("Searching by camera or lens won\u{2019}t find photos until their EXIF is read from Flickr again.")
                     }
-                }
             }
             Section {
                 Text("Credentials live in your login keychain. The local search index, EXIF table, and private thumbnail cache live under ~/Library/Application Support and ~/Library/Caches with owner-only permissions.")

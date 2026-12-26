@@ -35,7 +35,6 @@ struct PhotoGridView: View {
     private var canReorderInAlbum: Bool {
         model.canWrite
             && !model.filter.isActive
-            && (model.isLocalIndexReady || model.photos.count == model.totalPhotos)
             && model.source.isAlbum
     }
 
@@ -75,6 +74,9 @@ struct PhotoGridView: View {
                     }
                     .buttonStyle(.borderedProminent)
                 }
+            } else if model.photos.isEmpty && !model.hasLoadedPhotos {
+                ProgressView("Loading your library…")
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if model.photos.isEmpty {
                 ContentUnavailableView(
                     "Nothing here",
@@ -149,6 +151,9 @@ struct PhotoGridView: View {
     private var emptyDescription: Text {
         if model.filter.isActive {
             return Text("No photos matched these filters.")
+        }
+        if model.syncStatus.isSyncingIndex, !model.isLocalIndexReady {
+            return Text("Your library is still being read from Flickr. Photos appear here once that finishes.")
         }
         switch model.source {
         case .notInAlbum: return Text("Every photo is filed in at least one album.")
@@ -497,7 +502,8 @@ struct PhotoGridView: View {
                                 shoot: shoot,
                                 canWrite: model.canWrite,
                                 onSelect: {
-                                    model.selection = Set(shoot.photos.map(\.id))
+                                    let ids = Set(shoot.photos.map(\.id))
+                                    Task { await model.select(photoIDs: ids) }
                                 },
                                 onCreateAlbum: { albumTitle in
                                     let ids = shoot.photos.map(\.id)

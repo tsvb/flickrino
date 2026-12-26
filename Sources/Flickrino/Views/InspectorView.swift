@@ -1,35 +1,32 @@
 import FlickrKit
 import SwiftUI
 
+/// Typed edits to one photo that aren't on Flickr yet.
 struct UnsavedPhotoDraft: Equatable {
     var photoID: String
     var displayTitle: String
     var title: String?
     var description: String?
     var tags: [String]?
+    /// The tags the edit started from, so saving only sends the difference.
+    var originalTags: [String]?
 }
 
 struct InspectorView: View {
     @Environment(AppModel.self) private var model
-    @State private var unsavedDraft: UnsavedPhotoDraft?
 
     var body: some View {
         VStack(spacing: 0) {
-            if let draft = unsavedDraft {
-                unsavedDraftBanner(draft)
+            if !model.photoDrafts.isEmpty {
+                unsavedDraftsBanner
                 Divider()
             }
 
             Group {
                 if let photo = model.singleSelectedPhoto {
-                    PhotoDetailView(
-                        photo: photo,
-                        onUnsavedDraft: { draft in
-                            unsavedDraft = draft
-                        }
-                    )
+                    PhotoDetailView(photo: photo)
                 } else if model.selection.count > 1 {
-                    MultiSelectionView(count: model.selection.count)
+                    MultiSelectionView(count: model.selectedPhotos.count)
                 } else {
                     ContentUnavailableView(
                         "No photo selected",
@@ -41,33 +38,28 @@ struct InspectorView: View {
         }
     }
 
-    private func unsavedDraftBanner(_ draft: UnsavedPhotoDraft) -> some View {
-        HStack(spacing: 8) {
+    private var unsavedDraftsBanner: some View {
+        let drafts = model.photoDrafts.values.sorted { $0.photoID < $1.photoID }
+        return HStack(spacing: 8) {
             Image(systemName: "pencil.circle.fill")
                 .foregroundStyle(.orange)
+                .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 1) {
-                Text("Unsaved edits")
+                Text(drafts.count == 1 ? "Unsaved edits" : "Unsaved edits on \(drafts.count) photos")
                     .font(.caption.weight(.semibold))
-                Text(draft.displayTitle)
+                Text(drafts.map(\.displayTitle).joined(separator: ", "))
                     .font(.caption2)
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
             }
             Spacer()
-            Button("Discard") {
-                unsavedDraft = nil
+            Button(drafts.count == 1 ? "Discard" : "Discard All") {
+                model.photoDrafts = [:]
             }
             .controlSize(.small)
-            Button("Save") {
-                let toSave = draft
-                unsavedDraft = nil
+            Button(drafts.count == 1 ? "Save" : "Save All") {
                 Task {
-                    await model.saveMetadataAndTags(
-                        photoID: toSave.photoID,
-                        title: toSave.title,
-                        description: toSave.description,
-                        tags: toSave.tags
-                    )
+                    for draft in drafts { await model.save(draft) }
                 }
             }
             .buttonStyle(.borderedProminent)
@@ -274,7 +266,7 @@ private struct BatchTagsSection: View {
                     let remove = parsedRemove
                     let targets = model.selectedPhotos
                     Task {
-                        await model.bulkEditTags(adding: add, removing: remove, for: targets)
+                        guard await model.bulkEditTags(adding: add, removing: remove, for: targets) else { return }
                         addTagText = ""
                         removeTagText = ""
                     }
@@ -322,6 +314,33 @@ private struct BatchVisibilityLicenseSection: View {
     @State private var safetyHiddenChoice: SafetyHiddenChoice = .unchanged
     @State private var hasInitializedDefaults = false
 
+    @State private var confirmVisibility = false
+    @State private var confirmLicense = false
+
+    /// Photos the chosen visibility would show to people who can't see them now.
+    private var moreVisibleCount: Int {
+        summary.visibilityCounts.reduce(0) { total, entry in
+            targetVisibility.reachesMorePeople(than: entry.key) ? total + entry.value : total
+        }
+    }
+
+    private func applyVisibility() {
+        let visibility = targetVisibility
+        let targets = model.selectedPhotos
+        Task { await model.bulkSetVisibility(visibility, for: targets) }
+    }
+
+    private func applyLicense() {
+        let license = targetLicense
+        let targets = model.selectedPhotos
+        Task { await model.bulkSetLicense(license, for: targets) }
+    }
+
+    private func resetChoices() {
+        if let first = summary.firstVisibility { targetVisibility = first }
+        if let first = summary.firstLicense { targetLicense = first }
+    }
+
     private var visibilityChangeCount: Int {
         max(0, summary.count - (summary.visibilityCounts[targetVisibility] ?? 0))
     }
@@ -349,20 +368,30 @@ private struct BatchVisibilityLicenseSection: View {
                         .foregroundStyle(.secondary)
                 }
                 Spacer()
+                // Works even when nothing seems to need it: the photos may have changed on flickr.com.
                 Button("Apply Visibility") {
-                    let vis = targetVisibility
-                    let targets = model.selectedPhotos
-                    Task { await model.bulkSetVisibility(vis, for: targets) }
+                    if moreVisibleCount > 0 { confirmVisibility = true } else { applyVisibility() }
                 }
-                .disabled(visibilityChangeCount == 0)
+                .confirmationDialog(
+                    "Change \(count) photo\(count == 1 ? "" : "s") to \(targetVisibility.label)?",
+                    isPresented: $confirmVisibility,
+                    titleVisibility: .visible
+                ) {
+                    Button("Change to \(targetVisibility.label)") { applyVisibility() }
+                    Button("Cancel", role: .cancel) {}
+                } message: {
+                    Text("\(moreVisibleCount.formatted()) of them will be visible to \(targetVisibility.isPublic ? "anyone on Flickr" : "more people than now").")
+                }
             }
         }
-        .onChange(of: summary.firstVisibility, initial: true) { _, firstVis in
-            guard !hasInitializedDefaults, let firstVis else { return }
-            targetVisibility = firstVis
-            if let lic = summary.firstLicense {
-                targetLicense = lic
-            }
+        .onChange(of: model.selection) {
+            // A choice made for other photos must not carry over to these.
+            hasInitializedDefaults = false
+            resetChoices()
+        }
+        .onChange(of: summary, initial: true) {
+            guard !hasInitializedDefaults, summary.firstVisibility != nil else { return }
+            resetChoices()
             hasInitializedDefaults = true
         }
 
@@ -380,11 +409,18 @@ private struct BatchVisibilityLicenseSection: View {
                     .foregroundStyle(.secondary)
                 Spacer()
                 Button("Apply License") {
-                    let lic = targetLicense
-                    let targets = model.selectedPhotos
-                    Task { await model.bulkSetLicense(lic, for: targets) }
+                    if targetLicense.permitsReuse, licenseChangeCount > 0 { confirmLicense = true } else { applyLicense() }
                 }
-                .disabled(licenseChangeCount == 0)
+                .confirmationDialog(
+                    "License \(count) photo\(count == 1 ? "" : "s") as \(targetLicense.shortLabel)?",
+                    isPresented: $confirmLicense,
+                    titleVisibility: .visible
+                ) {
+                    Button("Apply \(targetLicense.shortLabel)") { applyLicense() }
+                    Button("Cancel", role: .cancel) {}
+                } message: {
+                    Text("This lets other people reuse the photos. You can change the license later, but not for copies made in the meantime.")
+                }
             }
 
             Divider()
@@ -508,8 +544,9 @@ private struct BatchDescriptionSection: View {
         let text = descriptionText
         let targets = model.selectedPhotos
         Task {
-            await model.bulkEditDescription(mode: mode, text: text, for: targets)
-            descriptionText = ""
+            if await model.bulkEditDescription(mode: mode, text: text, for: targets) {
+                descriptionText = ""
+            }
         }
     }
 }
@@ -905,7 +942,6 @@ private struct BatchLocationSection: View {
 struct PhotoDetailView: View {
     @Environment(AppModel.self) private var model
     let photo: Photo
-    var onUnsavedDraft: (UnsavedPhotoDraft?) -> Void = { _ in }
 
     private struct DetailLoadKey: Equatable {
         let photoID: String
@@ -928,10 +964,7 @@ struct PhotoDetailView: View {
                 .onTapGesture { model.openLightbox(for: photo.id) }
                 .help("Click to view full size (Space)")
 
-                PhotoMetadataEditorView(
-                    photo: photo,
-                    onUnsavedDraft: onUnsavedDraft
-                )
+                PhotoMetadataEditorView(photo: photo)
                 Divider()
                 PhotoFactsSection(photo: photo)
                 Divider()
@@ -973,12 +1006,16 @@ struct PhotoDetailView: View {
 private struct PhotoMetadataEditorView: View {
     @Environment(AppModel.self) private var model
     let photo: Photo
-    let onUnsavedDraft: (UnsavedPhotoDraft?) -> Void
 
     @State private var title = ""
     @State private var description = ""
     @State private var tagText = ""
     @State private var loadedPhoto: Photo?
+    @State private var loadedAccount = 0
+    /// The tags as they were when the user began changing them. Unlike `loadedPhoto`, this doesn't
+    /// follow later changes, which would read as removals the user never made.
+    @State private var originalTags: [String] = []
+    @State private var pendingVisibility: PhotoVisibility?
     @State private var isTitleDirty = false
     @State private var isDescriptionDirty = false
     @State private var isTagsDirty = false
@@ -1040,7 +1077,11 @@ private struct PhotoMetadataEditorView: View {
                 get: { photo.visibility },
                 set: { newValue in
                     guard newValue != photo.visibility else { return }
-                    Task { await model.setVisibility(photoID: photo.id, visibility: newValue) }
+                    if newValue.reachesMorePeople(than: photo.visibility) {
+                        pendingVisibility = newValue
+                    } else {
+                        Task { await model.setVisibility(photoID: photo.id, visibility: newValue) }
+                    }
                 }
             )) {
                 ForEach(PhotoVisibility.allCases, id: \.self) { level in
@@ -1060,24 +1101,11 @@ private struct PhotoMetadataEditorView: View {
                 Spacer()
 
                 Button("Save") {
-                    let titleChanged = isTitleDirty && title != photo.title
-                    let descriptionChanged = isDescriptionDirty && description != photo.description
-                    let parsedTags = FlickrTags.parse(tagText)
-                    let tagsChanged = isTagsDirty && parsedTags != photo.tags
-                    guard titleChanged || descriptionChanged || tagsChanged else { return }
-
-                    let targetPhotoID = photo.id
-                    let titleToSave = titleChanged ? title : nil
-                    let descriptionToSave = descriptionChanged ? description : nil
-                    let tagsToSave = tagsChanged ? parsedTags : nil
-                    onUnsavedDraft(nil)
+                    guard let draft = makeDraft() else { return }
                     Task {
-                        await model.saveMetadataAndTags(
-                            photoID: targetPhotoID,
-                            title: titleToSave,
-                            description: descriptionToSave,
-                            tags: tagsToSave
-                        )
+                        guard await model.save(draft), makeDraft() == draft else { return }
+                        // Everything typed is on Flickr now.
+                        syncFields(from: model.inMemoryPhoto(for: draft.photoID) ?? photo)
                     }
                 }
                 .buttonStyle(.borderedProminent)
@@ -1090,11 +1118,35 @@ private struct PhotoMetadataEditorView: View {
             }
         }
         .onChange(of: photo.id, initial: true) {
-            stashUnsavedDraftIfNeeded(beforeSwitchingTo: photo)
-            syncFields(from: photo)
+            stashUnsavedDraft()
+            loadFields(for: photo)
         }
         .onDisappear {
-            stashUnsavedDraftIfNeeded(beforeSwitchingTo: nil)
+            stashUnsavedDraft()
+            loadedPhoto = nil
+            model.hasOpenEdits = false
+        }
+        .onChange(of: hasUnsavedChanges, initial: true) { _, unsaved in
+            model.hasOpenEdits = unsaved
+        }
+        .confirmationDialog(
+            "Change visibility to \(pendingVisibility?.label ?? "")?",
+            isPresented: Binding(
+                get: { pendingVisibility != nil },
+                set: { if !$0 { pendingVisibility = nil } }
+            ),
+            titleVisibility: .visible,
+            presenting: pendingVisibility
+        ) { visibility in
+            Button("Change to \(visibility.label)") {
+                let photoID = photo.id
+                Task { await model.setVisibility(photoID: photoID, visibility: visibility) }
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: { visibility in
+            Text(visibility.isPublic
+                ? "Anyone will be able to see this photo on Flickr."
+                : "More people will be able to see this photo on Flickr.")
         }
         .onChange(of: photo.title) { _, newValue in
             guard loadedPhoto?.id == photo.id else { return }
@@ -1118,6 +1170,7 @@ private struct PhotoMetadataEditorView: View {
             guard loadedPhoto?.id == photo.id else { return }
             loadedPhoto?.tags = newValue
             if !isTagsDirty {
+                originalTags = newValue
                 tagText = newValue.joined(separator: ", ")
             } else {
                 isTagsDirty = (FlickrTags.parse(tagText) != newValue)
@@ -1125,28 +1178,59 @@ private struct PhotoMetadataEditorView: View {
         }
     }
 
-    private func stashUnsavedDraftIfNeeded(beforeSwitchingTo next: Photo?) {
-        guard let prev = loadedPhoto, prev.id != next?.id else { return }
-        let titleChanged = isTitleDirty && title != prev.title
-        let descriptionChanged = isDescriptionDirty && description != prev.description
+    /// What the user changed on the loaded photo, or `nil` when that's nothing.
+    private func makeDraft() -> UnsavedPhotoDraft? {
+        guard let loaded = loadedPhoto else { return nil }
+        let titleChanged = isTitleDirty && title != loaded.title
+        let descriptionChanged = isDescriptionDirty && description != loaded.description
         let parsedTags = FlickrTags.parse(tagText)
-        let tagsChanged = isTagsDirty && parsedTags != prev.tags
-        guard titleChanged || descriptionChanged || tagsChanged else { return }
+        let tagsChanged = isTagsDirty && parsedTags != loaded.tags
+        guard titleChanged || descriptionChanged || tagsChanged else { return nil }
 
-        onUnsavedDraft(UnsavedPhotoDraft(
-            photoID: prev.id,
-            displayTitle: prev.title.isEmpty ? "Untitled (\(prev.id))" : prev.title,
+        return UnsavedPhotoDraft(
+            photoID: loaded.id,
+            displayTitle: loaded.title.isEmpty ? "Untitled (\(loaded.id))" : loaded.title,
             title: titleChanged ? title : nil,
             description: descriptionChanged ? description : nil,
-            tags: tagsChanged ? parsedTags : nil
-        ))
+            tags: tagsChanged ? parsedTags : nil,
+            originalTags: tagsChanged ? originalTags : nil
+        )
+    }
+
+    private func stashUnsavedDraft() {
+        // Not after signing out, or for a photo that was just deleted.
+        guard loadedAccount == model.accountGeneration,
+              let draft = makeDraft(),
+              !model.deletedPhotoIDs.contains(draft.photoID) else { return }
+        model.photoDrafts[draft.photoID] = draft
+    }
+
+    /// Shows the photo's values, with any edits put aside earlier on top.
+    private func loadFields(for photo: Photo) {
+        syncFields(from: photo)
+        guard let draft = model.photoDrafts.removeValue(forKey: photo.id) else { return }
+        if let edited = draft.title {
+            title = edited
+            isTitleDirty = edited != photo.title
+        }
+        if let edited = draft.description {
+            description = edited
+            isDescriptionDirty = edited != photo.description
+        }
+        if let edited = draft.tags {
+            originalTags = draft.originalTags ?? photo.tags
+            tagText = edited.joined(separator: ", ")
+            isTagsDirty = edited != photo.tags
+        }
     }
 
     private func syncFields(from photo: Photo) {
         loadedPhoto = photo
+        loadedAccount = model.accountGeneration
         title = photo.title
         description = photo.description
         tagText = photo.tags.joined(separator: ", ")
+        originalTags = photo.tags
         isTitleDirty = false
         isDescriptionDirty = false
         isTagsDirty = false
@@ -1346,7 +1430,11 @@ private struct PhotoExifSection: View {
                 Text("EXIF").font(.headline)
                 if model.isLoadingExif { ProgressView().controlSize(.mini) }
             }
-            if model.exifEntries.isEmpty && !model.isLoadingExif {
+            if model.exifLoadFailed {
+                Text("The EXIF couldn\u{2019}t be loaded from Flickr. Select the photo again to retry.")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+            } else if model.exifEntries.isEmpty && !model.isLoadingExif {
                 Text("No EXIF available for this photo.")
                     .font(.callout)
                     .foregroundStyle(.secondary)
@@ -1439,6 +1527,7 @@ private struct SinglePhotoDateShiftPopover: View {
             HStack {
                 Spacer()
                 Button("Cancel") { isPresented = false }
+                    .keyboardShortcut(.cancelAction)
                 Button("Save Date") {
                     let shift = computedShift
                     isPresented = false

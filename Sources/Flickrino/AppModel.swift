@@ -134,15 +134,29 @@ struct Banner: Identifiable {
 @Observable
 final class AppModel {
     private static let visionSettingsKey = "flickrino.visionSettings.v1"
-    private static let localPageSize = 200
+    static let localPageSize = 200
     private static let visionBatchFlushThreshold = 20
-    private static let uiBatchFlushInterval: CFAbsoluteTime = 0.1
+    static let uiBatchFlushInterval: CFAbsoluteTime = 0.1
 
     // MARK: Extracted Observable Sub-Stores
 
     let activity = ActivityProgressStore()
     let syncStatus = SyncStatusStore()
     let mutationCoordinator = PhotoMutationCoordinator()
+    /// Photos a bulk edit is working through, so the same edit can't run on them twice at once.
+    @ObservationIgnored var photosBeingEdited: Set<String> = []
+    @ObservationIgnored private var photosEditedSinceLoad = false
+    /// Goes up when an account's data is torn down, so work that was waiting can tell and stop.
+    @ObservationIgnored private(set) var accountGeneration = 0
+    @ObservationIgnored private(set) var deletedPhotoIDs: Set<String> = []
+    /// Whether a photo list has been loaded since connecting, so an empty grid means there are none.
+    private(set) var hasLoadedPhotos = false
+    /// A sheet is open over the main window, so menu commands that would replace it have to wait.
+    var isSheetOpen = false
+    /// Typed edits that weren't saved before another photo was selected, by photo ID.
+    var photoDrafts: [String: UnsavedPhotoDraft] = [:]
+    /// Whether the inspector has edits that aren't saved or in `photoDrafts` yet.
+    var hasOpenEdits = false
 
     // MARK: Credentials
 
@@ -276,7 +290,7 @@ final class AppModel {
     }
 
     @ObservationIgnored
-    private let placeGeocoder = PlaceGeocoder()
+    let placeGeocoder = PlaceGeocoder()
 
     var page = 1
     var totalPages = 1
@@ -318,6 +332,9 @@ final class AppModel {
 
     var exifEntries: [ExifEntry] = []
     var isLoadingExif = false
+    /// The EXIF couldn't be read, which isn't the same as the photo having none.
+    var exifLoadFailed = false
+    @ObservationIgnored private var shownExifPhotoID: String?
     var selectedPhotoAlbums: [Album] = []
     var selectedPhotoPlace: PlaceInfo?
     var visionResults: [String: VisionResult] = [:]
@@ -330,6 +347,7 @@ final class AppModel {
     /// When set, Lightbox opens directly in 2-up Side-by-Side Compare mode against this second photo.
     var lightboxComparePhotoID: String?
     var banner: Banner?
+    @ObservationIgnored private var unreadFailure: Banner?
 
     var busyMessage: String? {
         get { activity.busyMessage }
@@ -433,7 +451,7 @@ final class AppModel {
         mapPhotoIndexByID = index
     }
 
-    private func inMemoryPhoto(for photoID: String) -> Photo? {
+    func inMemoryPhoto(for photoID: String) -> Photo? {
         if let idx = photoIndex(for: photoID) {
             return photos[idx]
         }
@@ -467,7 +485,7 @@ final class AppModel {
     /// Off-main authoritative resolution for remote mutations: checks SQLite first (draining any
     /// queued write for this photo), then in-memory collections, then `client.photo(for:)` if absent
     /// locally, before `fallback`.
-    nonisolated private func resolveAuthoritativePhotoOffMain(
+    nonisolated func resolveAuthoritativePhotoOffMain(
         for photoID: String,
         client: FlickrClient,
         fallback: Photo
@@ -804,8 +822,22 @@ final class AppModel {
             }
         }
 
+        // For example a duplicate or a queued photo opened in the lightbox, which no list here has.
+        if resolved.isEmpty, let single = singleSelectedPhoto { return [single] }
+
         cachedSelectedPhotos = resolved
         return resolved
+    }
+
+    /// Selects photos of the current view, loading the rest of it first if some aren't in the grid
+    /// yet. Bulk actions only reach loaded photos, so the count shown has to match them.
+    func select(photoIDs: Set<String>) async {
+        if photoIDs.contains(where: { photoIndexByID[$0] == nil }), isLocalIndexReady, !source.isWorkspace {
+            let activeSource = source
+            await loadPhotosLocally(reset: true, minimumCount: .max)
+            guard source == activeSource else { return }
+        }
+        selection = photoIDs.filter { photoIndexByID[$0] != nil }
     }
 
     private func resolveSelection(
@@ -930,28 +962,41 @@ final class AppModel {
     // MARK: - Messaging
 
     func report(_ message: String, kind: Banner.Kind = .info) {
+        if kind == .failure {
+            unreadFailure = nil
+        } else if let banner, banner.kind == .failure {
+            unreadFailure = banner
+        }
         banner = Banner(kind: kind, message: message)
+    }
+
+    /// Removes the banner, and brings back a failure it covered up before anyone dismissed that.
+    func dismissBanner() {
+        banner = unreadFailure
+        unreadFailure = nil
     }
 
     func report(_ error: Error) {
         if error is CancellationError { return }
+        report(Self.message(for: error), kind: .failure)
+    }
+
+    nonisolated static func message(for error: Error) -> String {
         if case let FlickrError.api(code, _) = error, code == 98 {
-            banner = Banner(
-                kind: .failure,
-                message: "Your Flickr session has expired or been revoked. Reconnect your account in Settings."
-            )
-            return
+            return "Your Flickr session has expired or been revoked. Reconnect your account in Settings."
         }
-        banner = Banner(
-            kind: .failure,
-            message: HardenedSession.redactSensitiveText(error.localizedDescription)
-        )
+        return HardenedSession.redactSensitiveText(error.localizedDescription)
     }
 
     /// Wraps a unit of work with overlapping-run status accounting, uniform redacted error
     /// reporting, and task registration so `signOut()` cancels in-flight mutations cleanly.
-    func run(_ label: String, _ work: @MainActor @escaping () async throws -> Void) async {
-        let runID = activity.beginRun(label: label)
+    /// Pass `stop` if the work checks it, so the progress card can offer a Stop button.
+    func run(
+        _ label: String,
+        stop: StopSignal? = nil,
+        _ work: @MainActor @escaping () async throws -> Void
+    ) async {
+        let runID = activity.beginRun(label: label, stop: stop)
         let taskID = UUID()
         let task = Task<Void, Never> {
             do {
@@ -1057,13 +1102,15 @@ final class AppModel {
     }
 
     private func enqueuePersist(
+        onFailure: (@MainActor (Error) -> Void)? = nil,
         onSuccess: (@MainActor () -> Void)? = nil
     ) {
+        let fail: @MainActor (Error) -> Void = onFailure ?? { self.report($0) }
         let snapshot: StoredCredentials
         do {
             snapshot = try buildCredentialsSnapshot()
         } catch {
-            report(error)
+            fail(error)
             return
         }
         let previous = keychainSaveTask
@@ -1075,33 +1122,38 @@ final class AppModel {
                 }.value
                 onSuccess?()
             } catch {
-                self.report(error)
+                fail(error)
             }
         }
     }
 
     func adoptGoogleOAuthToken(_ token: GoogleOAuthToken, silent: Bool = false) {
         googleOAuthToken = token
-        enqueuePersist {
+        enqueuePersist(onSuccess: {
             guard !silent else { return }
             let label = token.email.isEmpty ? "Google Cloud OAuth" : token.email
             self.report("Connected Google Gemini as \(label).", kind: .success)
-        }
+        })
     }
 
     func signOutGoogle() {
         googleRefreshTask?.cancel()
         googleRefreshTask = nil
         googleOAuthToken = nil
-        enqueuePersist {
+        enqueuePersist(onSuccess: {
             self.report("Signed out of Google OAuth.")
-        }
+        })
     }
 
-    func saveCredentials() {
+    /// - Parameter completion: gets the reason when saving to the keychain failed, otherwise `nil`.
+    func saveCredentials(completion: (@MainActor (String?) -> Void)? = nil) {
         flushVisionSettingsPersistence()
-        enqueuePersist {
+        enqueuePersist { error in
+            self.report(error)
+            completion?(Self.message(for: error))
+        } onSuccess: {
             self.report("Saved.", kind: .success)
+            completion?(nil)
         }
     }
 
@@ -1115,7 +1167,12 @@ final class AppModel {
         }
         UserDefaults.standard.removeObject(forKey: SavedSmartView.legacyDefaultsKey)
 
-        enqueuePersist {
+        enqueuePersist { error in
+            self.report(
+                "You\u{2019}re signed out for now, but your sign-in couldn\u{2019}t be removed from the keychain, so Flickrino may reconnect when it opens again. To cut off access, remove Flickrino from the apps in your account settings on flickr.com. \(Self.message(for: error))",
+                kind: .failure
+            )
+        } onSuccess: {
             self.report("Signed out of Flickr.")
         }
     }
@@ -1126,6 +1183,11 @@ final class AppModel {
         // see `isConnected == false` and skip touching SQLite/stats during cleanup.
         token = nil
         permission = .read
+        accountGeneration += 1
+        deletedPhotoIDs = []
+        hasLoadedPhotos = false
+        photoDrafts = [:]
+        hasOpenEdits = false
 
         // Cancel every in-flight mutation, write-through SQLite task, sync, refresh, and background job.
         let previousTracked = Array(trackedMutationTasks.values)
@@ -1186,6 +1248,8 @@ final class AppModel {
         tagCounts = []
         dismissedTagVariantGroupIDs = []
         exifEntries = []
+        exifLoadFailed = false
+        shownExifPhotoID = nil
         isLoadingExif = false
         selectedPhotoAlbums = []
         visionResults = [:]
@@ -1227,9 +1291,9 @@ final class AppModel {
         if previousUserID != token.userID {
             loadSavedSmartViews(forUserID: token.userID)
         }
-        enqueuePersist {
+        enqueuePersist(onSuccess: {
             self.report("Connected as \(token.username.isEmpty ? token.userID : token.username).", kind: .success)
-        }
+        })
     }
 
     // MARK: - Boot & Local Index Sync
@@ -1256,20 +1320,22 @@ final class AppModel {
     /// - Parameter preservingPosition: reloads as many photos as are already shown and keeps the
     ///   selection, so a background sync does not throw the user back to the top of the grid.
     private func hydrateFromLocalIndex(preservingPosition: Bool = false) async {
-        if let cachedAlbums = try? await libraryIndex.loadAlbums() {
+        let account = accountGeneration
+        if let cachedAlbums = try? await libraryIndex.loadAlbums(), account == accountGeneration {
             albums = cachedAlbums
         }
-        if let counts = try? await libraryIndex.tagCounts() {
+        if let counts = try? await libraryIndex.tagCounts(), account == accountGeneration {
             tagCounts = counts
             availableTags = counts.map(\.tag)
         }
-        if let savedVision = try? await libraryIndex.loadVisionResults() {
+        if let savedVision = try? await libraryIndex.loadVisionResults(), account == accountGeneration {
             // Memory is at least as fresh as SQLite: recent results wait up to two seconds to be written.
             visionResults = savedVision.merging(visionResults.filter { $0.value.analysis != nil }) { _, recent in recent }
         }
-        if let places = try? await libraryIndex.placeCounts() {
+        if let places = try? await libraryIndex.placeCounts(), account == accountGeneration {
             placeCounts = places
         }
+        guard account == accountGeneration else { return }
         if preservingPosition, !source.isWorkspace, isLocalIndexReady {
             await loadPhotosLocally(reset: true, minimumCount: photos.count)
         } else {
@@ -1394,8 +1460,10 @@ final class AppModel {
 
     func loadAlbums() async {
         guard let client else { return }
+        let account = accountGeneration
         do {
             let fetched = try await client.albums()
+            guard account == accountGeneration else { return }
             albums = fetched
             try? await libraryIndex.replaceAlbums(fetched)
         } catch {
@@ -1512,12 +1580,14 @@ final class AppModel {
         autoStart: Bool
     ) async {
         guard let client, !photoIDs.isEmpty else { return }
+        let account = accountGeneration
 
         let fetched = await runConcurrent(photoIDs, maxConcurrent: 3) { id -> Photo? in
             try? await client.photo(for: id)
         } onResult: { _, _, _ in }
         .compactMap { $0 }
 
+        guard account == accountGeneration else { return }
         guard !fetched.isEmpty else {
             report("Uploads succeeded, but Flickr hasn't indexed them for AI analysis yet.", kind: .info)
             return
@@ -1525,6 +1595,7 @@ final class AppModel {
 
         try? await libraryIndex.upsertPhotos(fetched)
         await refreshIndexStats()
+        guard account == accountGeneration else { return }
 
         // The upload sheet's choice covers these photos either way, so the queue's own switches don't apply.
         let applies = autoTagAndDescribe && canWrite
@@ -1870,205 +1941,6 @@ final class AppModel {
         }
     }
 
-    /// Resolves a duplicate group by optionally consolidating tags & album memberships onto
-    /// `keeper`, then either permanently deleting `others` or tagging them with `flagTag`.
-    func resolveDuplicateGroup(
-        _ group: DuplicateGroup,
-        keeper: Photo,
-        others: [Photo],
-        mergeTags: Bool,
-        mergeAlbums: Bool,
-        deleteOthers: Bool,
-        flagTag: String? = nil
-    ) async {
-        guard let client, !others.isEmpty else { return }
-        if deleteOthers && !canDelete { return }
-        if !deleteOthers && !canWrite { return }
-
-        let actionLabel = deleteOthers
-            ? "Keeping best & deleting \(others.count) duplicate\(others.count == 1 ? "" : "s")…"
-            : "Consolidating & flagging \(others.count) duplicate\(others.count == 1 ? "" : "s")…"
-
-        let coordinator = mutationCoordinator
-        let index = libraryIndex
-
-        await run(actionLabel) {
-            var currentKeeper = self.inMemoryPhoto(for: keeper.id) ?? keeper
-
-            // 1. Merge tags from removed copies into the keeper (serialized & authoritative)
-            if mergeTags && self.canWrite {
-                var extraTags: [String] = []
-                for other in others {
-                    // Read tags live: the copy may be deleted next, and only Flickr has their raw spelling.
-                    do {
-                        extraTags.append(contentsOf: try await client.photo(for: other.id).tags)
-                    } catch let FlickrError.api(code, _) where code == 1 {
-                        continue // Already deleted on Flickr, so it has no tags left to keep.
-                    }
-                }
-                let collectedExtraTags = extraTags
-                let keeperSnapshot = currentKeeper
-                let mergedTags: [String]? = try await coordinator.serialized(for: keeper.id) {
-                    let authoritativeKeeper = await self.resolveAuthoritativePhotoOffMain(
-                        for: keeper.id,
-                        client: client,
-                        fallback: keeperSnapshot
-                    )
-                    guard let merged = BulkMetadata.updatedTags(
-                        existing: authoritativeKeeper.tags,
-                        adding: collectedExtraTags,
-                        removing: []
-                    ) else { return nil }
-                    try await client.addTags(photoID: keeper.id, tags: collectedExtraTags)
-                    try? await index.updatePhotoTags(photoID: keeper.id, tags: merged)
-                    return merged
-                }
-                if let mergedTags {
-                    currentKeeper.tags = mergedTags
-                    self.applyInMemoryBatch([keeper.id: mergedTags]) { photo, nextTags in
-                        photo.tags = nextTags
-                    }
-                }
-            }
-
-            guard !Task.isCancelled else { return }
-
-            // 2. Copy album memberships from removed copies onto the keeper (batched lookup)
-            if mergeAlbums && self.canWrite {
-                let lookupIDs = Set([currentKeeper.id] + others.map(\.id))
-                let memberships = (try? await index.albumsContaining(photoIDs: lookupIDs)) ?? [:]
-                let keeperAlbumIDs = Set((memberships[currentKeeper.id] ?? []).map(\.id))
-                var albumsToJoin: [Album] = []
-                var seenAlbumIDs = keeperAlbumIDs
-                for other in others {
-                    let otherAlbums = memberships[other.id]
-                        ?? self.duplicateAlbumMemberships[other.id]
-                        ?? []
-                    for album in otherAlbums where seenAlbumIDs.insert(album.id).inserted {
-                        albumsToJoin.append(album)
-                    }
-                }
-                for album in albumsToJoin {
-                    try Task.checkCancellation()
-                    do {
-                        try await client.addPhoto(currentKeeper.id, toAlbum: album.id)
-                        try? await index.addPhoto(currentKeeper.id, toAlbum: album.id)
-                    } catch let FlickrError.api(code, _) where code == 3 {
-                        try? await index.addPhoto(currentKeeper.id, toAlbum: album.id)
-                    }
-                }
-                if !albumsToJoin.isEmpty {
-                    await self.loadAlbums()
-                }
-            }
-
-            guard !Task.isCancelled else { return }
-
-            // 3. Delete or flag the non-keeper duplicates
-            if deleteOthers {
-                // The keeper may have been deleted on flickr.com since the last sync. Deleting the
-                // others would then destroy the last copy.
-                do {
-                    _ = try await client.info(for: keeper.id)
-                } catch is CancellationError {
-                    return
-                } catch {
-                    let reason = HardenedSession.redactSensitiveText(error.localizedDescription)
-                    self.report(
-                        "Nothing was deleted: couldn\u{2019}t confirm that the photo you\u{2019}re keeping is still on Flickr. \(reason)",
-                        kind: .failure
-                    )
-                    return
-                }
-                var deletedIDs: [String] = []
-                var failed = 0
-                for (i, photo) in others.enumerated() {
-                    if Task.isCancelled { break }
-                    self.activity.setProgressThrottled(Double(i) / Double(others.count), force: i == 0)
-                    do {
-                        try await coordinator.serialized(for: photo.id) {
-                            try await client.delete(photoID: photo.id)
-                        }
-                        deletedIDs.append(photo.id)
-                    } catch is CancellationError {
-                        break
-                    } catch {
-                        failed += 1
-                    }
-                }
-                guard !Task.isCancelled else { return }
-                self.activity.setProgressThrottled(1.0, force: true)
-
-                if !deletedIDs.isEmpty {
-                    let deletedSet = Set(deletedIDs)
-                    self.purgeDeletedPhotosFromMemory(deletedSet)
-                    try? await index.deletePhotos(deletedIDs)
-                    await self.refreshIndexStats()
-                    await self.refreshLocalTagCounts()
-                }
-                self.duplicateGroups.removeAll { $0.id == group.id }
-                if failed == 0 {
-                    self.report("Kept \u{201C}\(currentKeeper.title.isEmpty ? "Untitled" : currentKeeper.title)\u{201D} and deleted \(deletedIDs.count) duplicate\(deletedIDs.count == 1 ? "" : "s").", kind: .success)
-                } else {
-                    self.report("Deleted \(deletedIDs.count); \(failed) failed.", kind: .failure)
-                }
-            } else if let flagTag, !flagTag.isEmpty {
-                var flagged = 0
-                var failed = 0
-                var pendingUIUpdates: [String: [String]] = [:]
-                var lastUIFlush = CFAbsoluteTimeGetCurrent()
-
-                for (i, photo) in others.enumerated() {
-                    if Task.isCancelled { break }
-                    self.activity.setProgressThrottled(Double(i) / Double(others.count), force: i == 0)
-                    do {
-                        let appliedTags: [String]? = try await coordinator.serialized(for: photo.id) {
-                            let authoritative = await self.resolveAuthoritativePhotoOffMain(
-                                for: photo.id,
-                                client: client,
-                                fallback: photo
-                            )
-                            guard let nextTags = BulkMetadata.updatedTags(
-                                existing: authoritative.tags,
-                                adding: [flagTag],
-                                removing: []
-                            ) else { return nil }
-                            try await client.addTags(photoID: photo.id, tags: [flagTag])
-                            try? await index.updatePhotoTags(photoID: photo.id, tags: nextTags)
-                            return nextTags
-                        }
-                        if let appliedTags {
-                            pendingUIUpdates[photo.id] = appliedTags
-                            let now = CFAbsoluteTimeGetCurrent()
-                            if now - lastUIFlush >= Self.uiBatchFlushInterval {
-                                self.applyInMemoryBatch(pendingUIUpdates) { $0.tags = $1 }
-                                pendingUIUpdates.removeAll(keepingCapacity: true)
-                                lastUIFlush = now
-                            }
-                        }
-                        flagged += 1
-                    } catch is CancellationError {
-                        break
-                    } catch {
-                        failed += 1
-                    }
-                }
-                guard !Task.isCancelled else { return }
-                self.activity.setProgressThrottled(1.0, force: true)
-                if !pendingUIUpdates.isEmpty {
-                    self.applyInMemoryBatch(pendingUIUpdates) { $0.tags = $1 }
-                }
-                await self.refreshLocalTagCounts()
-                self.duplicateGroups.removeAll { $0.id == group.id }
-                if failed == 0 {
-                    self.report("Flagged \(flagged) photo\(flagged == 1 ? "" : "s") with tag \u{201C}\(flagTag)\u{201D}.", kind: .success)
-                } else {
-                    self.report("Flagged \(flagged); \(failed) failed.", kind: .failure)
-                }
-            }
-        }
-    }
-
     /// Pre-upload duplicate check: reads local EXIF capture timestamps & pixel dimensions and
     /// checks SQLite for already-uploaded matches.
     func checkUploadDuplicates(for urls: [URL]) async -> [URL: [UploadDuplicateMatch]] {
@@ -2154,11 +2026,52 @@ final class AppModel {
 
     func loadPhotos(reset: Bool) async {
         guard !source.isWorkspace else { return }
+        let account = accountGeneration
         if isLocalIndexReady {
             await loadPhotosLocally(reset: reset)
-            return
+        } else {
+            await loadPhotosFromFlickr(reset: reset)
         }
-        await loadPhotosFromFlickr(reset: reset)
+        if account == accountGeneration, !Task.isCancelled { hasLoadedPhotos = true }
+    }
+
+    /// Writes what is normally saved a moment after it changes, before the app quits.
+    func finishSaving() async {
+        flushVisionSettingsPersistence()
+        await flushPendingVisionPersistence()
+        await keychainSaveTask?.value
+    }
+
+    /// Why quitting now would lose something, or `nil` when it wouldn't.
+    var unfinishedWork: String? {
+        var parts: [String] = []
+        if activity.activeRunCount > 0 { parts.append("Changes are still being made on Flickr.") }
+        if let transfer = activity.transfer { parts.append(transfer) }
+        if visionQueue.isRunning { parts.append("The AI queue is still running.") }
+        let drafts = photoDrafts.count + (hasOpenEdits ? 1 : 0)
+        if drafts > 0 {
+            parts.append("Edits you typed on \(drafts) photo\(drafts == 1 ? "" : "s") aren\u{2019}t saved.")
+        }
+        return parts.isEmpty ? nil : parts.joined(separator: " ")
+    }
+
+    /// Saves edits typed in the inspector, and forgets the draft only once they're on Flickr.
+    @discardableResult
+    func save(_ draft: UnsavedPhotoDraft) async -> Bool {
+        let saved = await saveMetadataAndTags(
+            photoID: draft.photoID,
+            title: draft.title,
+            description: draft.description,
+            tags: draft.tags,
+            originalTags: draft.originalTags
+        )
+        if saved, let stashed = photoDrafts[draft.photoID],
+           stashed.title == draft.title,
+           stashed.description == draft.description,
+           stashed.tags == draft.tags {
+            photoDrafts.removeValue(forKey: draft.photoID)
+        }
+        return saved
     }
 
     private func loadPhotosLocally(reset: Bool, minimumCount: Int = 0) async {
@@ -2174,7 +2087,11 @@ final class AppModel {
         let generation = photoLoadGeneration
         let activeSource = source
         let effectiveFilter = effectiveFilter(for: activeSource, base: filter)
-        let offset = reset ? 0 : photos.count
+        // An edit can take loaded photos out of this view ("Untagged", after tagging them). They stay
+        // in the grid, but the query no longer counts them, so continuing at `photos.count` would skip
+        // that many others. Ask for everything up to the next page instead.
+        let startsOver = reset || photosEditedSinceLoad
+        let limit = reset ? max(Self.localPageSize, minimumCount) : Self.localPageSize
 
         defer {
             if generation == photoLoadGeneration {
@@ -2187,27 +2104,38 @@ final class AppModel {
             let result = try await libraryIndex.search(
                 scope: activeSource.indexScope,
                 filter: effectiveFilter,
-                limit: reset ? max(Self.localPageSize, minimumCount) : Self.localPageSize,
-                offset: offset
+                limit: reset || !startsOver ? limit : photos.count + limit,
+                offset: startsOver ? 0 : photos.count
             )
             guard !Task.isCancelled, generation == photoLoadGeneration else { return }
 
+            var noLongerMatching = 0
             if reset {
+                if let openID = lightboxPhotoID, lightboxPhotoContext == nil,
+                   photoIndexByID[openID] != nil, !result.photos.contains(where: { $0.id == openID }) {
+                    // Keep what the lightbox is showing, or it would go blank.
+                    lightboxPhotoContext = photos
+                }
                 photos = result.photos
-                if minimumCount > 0 {
-                    // Never leave photos selected that bulk actions can no longer see.
+                photosEditedSinceLoad = false
+                // Never leave photos selected that bulk actions can no longer see.
+                if lightboxPhotoID == nil {
                     let remaining = selection.filter { photoIndexByID[$0] != nil }
                     if remaining.count != selection.count { selection = remaining }
                 }
             } else {
+                if startsOver {
+                    let matching = Set(result.photos.map(\.id))
+                    noLongerMatching = photos.count { !matching.contains($0.id) }
+                }
                 let fresh = result.photos.filter { photoIndexByID[$0.id] == nil }
                 if !fresh.isEmpty {
                     photos.append(contentsOf: fresh)
                 }
             }
-            totalPhotos = result.total
+            totalPhotos = result.total + noLongerMatching
             page = max(1, (photos.count + Self.localPageSize - 1) / Self.localPageSize)
-            totalPages = max(1, (result.total + Self.localPageSize - 1) / Self.localPageSize)
+            totalPages = max(1, (totalPhotos + Self.localPageSize - 1) / Self.localPageSize)
             lastSearchDurationMs = result.durationMs
             photoLoadError = nil
 
@@ -2434,181 +2362,6 @@ final class AppModel {
         }
     }
 
-    /// Renames a single tag or merges multiple variant tags into one canonical tag across
-    /// every affected photo in Flickr and the local SQLite index.
-    func globalMergeTags(sources: [String], into canonical: String) async {
-        guard let client, canWrite else { return }
-        let trimmedCanonical = canonical.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmedCanonical.isEmpty, !sources.isEmpty else { return }
-
-        guard isLocalIndexComplete else {
-            report("Tags can be changed library-wide once indexing finishes.", kind: .info)
-            return
-        }
-        let affected = await photosWithAnyTag(sources)
-        let plan = TagTaxonomy.planMerge(sourceTags: sources, into: trimmedCanonical, photos: affected)
-        guard !plan.isEmpty else {
-            report("No photos needed tag updates.")
-            return
-        }
-
-        let isSingleRename = sources.count == 1
-        let verb = isSingleRename
-            ? "Renaming \u{201C}\(sources[0])\u{201D} → \u{201C}\(trimmedCanonical)\u{201D}"
-            : "Merging \(sources.count) tags into \u{201C}\(trimmedCanonical)\u{201D}"
-
-        let coordinator = mutationCoordinator
-        let index = libraryIndex
-
-        await run("\(verb) (\(plan.count) photo\(plan.count == 1 ? "" : "s"))…") {
-            var updatedCount = 0
-            var failed = 0
-            var pendingUIUpdates: [String: [String]] = [:]
-            var lastUIFlush = CFAbsoluteTimeGetCurrent()
-
-            _ = await runConcurrent(plan, maxConcurrent: 3) { item -> (String, [String]?, Bool) in
-                do {
-                    let applied: [String]? = try await coordinator.serialized(for: item.photo.id) {
-                        let authoritative = await self.resolveAuthoritativePhotoOffMain(
-                            for: item.photo.id,
-                            client: client,
-                            fallback: item.photo
-                        )
-                        guard let nextTags = TagTaxonomy.planMerge(
-                            sourceTags: sources,
-                            into: trimmedCanonical,
-                            photos: [authoritative]
-                        ).first?.newTags else { return nil }
-                        try await client.updateTags(
-                            photoID: item.photo.id,
-                            adding: [trimmedCanonical],
-                            removing: sources
-                        )
-                        try? await index.updatePhotoTags(photoID: item.photo.id, tags: nextTags)
-                        return nextTags
-                    }
-                    return (item.photo.id, applied, true)
-                } catch {
-                    return (item.photo.id, nil, false)
-                }
-            } onResult: { outcome, done, total in
-                guard !Task.isCancelled else { return }
-                self.activity.setProgressThrottled(Double(done) / Double(total), force: done == total)
-                if outcome.2 {
-                    if let newTags = outcome.1 {
-                        updatedCount += 1
-                        pendingUIUpdates[outcome.0] = newTags
-                        let now = CFAbsoluteTimeGetCurrent()
-                        if now - lastUIFlush >= Self.uiBatchFlushInterval || done == total {
-                            self.applyInMemoryBatch(pendingUIUpdates) { $0.tags = $1 }
-                            pendingUIUpdates.removeAll(keepingCapacity: true)
-                            lastUIFlush = now
-                        }
-                    }
-                } else {
-                    failed += 1
-                }
-            }
-
-            guard !Task.isCancelled else { return }
-            if !pendingUIUpdates.isEmpty {
-                self.applyInMemoryBatch(pendingUIUpdates) { $0.tags = $1 }
-            }
-            if updatedCount > 0 {
-                await self.refreshLocalTagCounts()
-            }
-
-            if failed == 0 {
-                let doneVerb = isSingleRename
-                    ? "Renamed \u{201C}\(sources[0])\u{201D} to \u{201C}\(trimmedCanonical)\u{201D}"
-                    : "Merged \(sources.count) tags into \u{201C}\(trimmedCanonical)\u{201D}"
-                self.report("\(doneVerb) across \(updatedCount) photo\(updatedCount == 1 ? "" : "s").", kind: .success)
-            } else {
-                self.report("Updated \(updatedCount) photos; \(failed) failed.", kind: .failure)
-            }
-        }
-    }
-
-    /// Deletes one or more tags globally across every photo carrying them.
-    func globalDeleteTags(_ tags: [String]) async {
-        guard let client, canWrite, !tags.isEmpty else { return }
-
-        guard isLocalIndexComplete else {
-            report("Tags can be changed library-wide once indexing finishes.", kind: .info)
-            return
-        }
-        let affected = await photosWithAnyTag(tags)
-        let plan = TagTaxonomy.planDelete(tags: tags, photos: affected)
-        guard !plan.isEmpty else {
-            report("No photos carry the selected tag\(tags.count == 1 ? "" : "s").")
-            return
-        }
-
-        let label = tags.count == 1 ? "\u{201C}\(tags[0])\u{201D}" : "\(tags.count) tags"
-        let coordinator = mutationCoordinator
-        let index = libraryIndex
-
-        await run("Deleting \(label) from \(plan.count) photo\(plan.count == 1 ? "" : "s")…") {
-            var updatedCount = 0
-            var failed = 0
-            var pendingUIUpdates: [String: [String]] = [:]
-            var lastUIFlush = CFAbsoluteTimeGetCurrent()
-
-            _ = await runConcurrent(plan, maxConcurrent: 3) { item -> (String, [String]?, Bool) in
-                do {
-                    let applied: [String]? = try await coordinator.serialized(for: item.photo.id) {
-                        let authoritative = await self.resolveAuthoritativePhotoOffMain(
-                            for: item.photo.id,
-                            client: client,
-                            fallback: item.photo
-                        )
-                        guard let nextTags = TagTaxonomy.planDelete(
-                            tags: tags,
-                            photos: [authoritative]
-                        ).first?.newTags else { return nil }
-                        try await client.updateTags(photoID: item.photo.id, adding: [], removing: tags)
-                        try? await index.updatePhotoTags(photoID: item.photo.id, tags: nextTags)
-                        return nextTags
-                    }
-                    return (item.photo.id, applied, true)
-                } catch {
-                    return (item.photo.id, nil, false)
-                }
-            } onResult: { outcome, done, total in
-                guard !Task.isCancelled else { return }
-                self.activity.setProgressThrottled(Double(done) / Double(total), force: done == total)
-                if outcome.2 {
-                    if let newTags = outcome.1 {
-                        updatedCount += 1
-                        pendingUIUpdates[outcome.0] = newTags
-                        let now = CFAbsoluteTimeGetCurrent()
-                        if now - lastUIFlush >= Self.uiBatchFlushInterval || done == total {
-                            self.applyInMemoryBatch(pendingUIUpdates) { $0.tags = $1 }
-                            pendingUIUpdates.removeAll(keepingCapacity: true)
-                            lastUIFlush = now
-                        }
-                    }
-                } else {
-                    failed += 1
-                }
-            }
-
-            guard !Task.isCancelled else { return }
-            if !pendingUIUpdates.isEmpty {
-                self.applyInMemoryBatch(pendingUIUpdates) { $0.tags = $1 }
-            }
-            if updatedCount > 0 {
-                await self.refreshLocalTagCounts()
-            }
-
-            if failed == 0 {
-                self.report("Deleted \(label) from \(updatedCount) photo\(updatedCount == 1 ? "" : "s").", kind: .success)
-            } else {
-                self.report("Updated \(updatedCount) photos; \(failed) failed.", kind: .failure)
-            }
-        }
-    }
-
     func applyFilter() {
         guard !source.isWorkspace else { return }
         selection = []
@@ -2654,6 +2407,13 @@ final class AppModel {
         let generation = exifLoadGeneration
         activeExifPhotoID = photoID
         isLoadingExif = true
+        exifLoadFailed = false
+        if shownExifPhotoID != photoID {
+            // Don't show the previous photo's camera settings and albums while these load.
+            shownExifPhotoID = photoID
+            exifEntries = []
+            selectedPhotoAlbums = []
+        }
 
         let task = Task {
             defer {
@@ -2692,7 +2452,7 @@ final class AppModel {
                 self.exifEntries = []
             } catch {
                 guard !Task.isCancelled && self.exifLoadGeneration == generation else { return }
-                self.exifEntries = []
+                self.exifLoadFailed = true
             }
         }
 
@@ -2798,11 +2558,12 @@ final class AppModel {
     /// Applies a batch of in-memory photo mutations across `photos`, `mapPhotos`,
     /// `ungeotaggedMapPhotos`, `lightboxPhotoContext`, `visionQueue.items`, and `duplicateGroups`
     /// in one CoW pass per collection using O(1) index lookups.
-    private func applyInMemoryBatch<Value>(
+    func applyInMemoryBatch<Value>(
         _ updatesByID: [String: Value],
         mutate: (inout Photo, Value) -> Void
     ) {
         guard !updatesByID.isEmpty else { return }
+        photosEditedSinceLoad = true
 
         if !photos.isEmpty {
             var touchedPhotos = false
@@ -2894,8 +2655,9 @@ final class AppModel {
         }
     }
 
-    private func applyLocationsInMemoryBatch(_ updatedPhotos: [Photo]) {
+    func applyLocationsInMemoryBatch(_ updatedPhotos: [Photo]) {
         guard !updatedPhotos.isEmpty else { return }
+        photosEditedSinceLoad = true
         var byID: [String: Photo] = [:]
         byID.reserveCapacity(updatedPhotos.count)
         for photo in updatedPhotos {
@@ -2989,7 +2751,7 @@ final class AppModel {
         }
     }
 
-    private func purgeDeletedPhotosFromMemory(_ deletedSet: Set<String>) {
+    func purgeDeletedPhotosFromMemory(_ deletedSet: Set<String>) {
         guard !deletedSet.isEmpty else { return }
 
         if !photos.isEmpty {
@@ -3008,7 +2770,9 @@ final class AppModel {
                 return updated.photos.count >= 2 ? updated : nil
             }
         }
+        deletedPhotoIDs.formUnion(deletedSet)
         for id in deletedSet {
+            photoDrafts.removeValue(forKey: id)
             duplicateAlbumMemberships.removeValue(forKey: id)
             visionResults.removeValue(forKey: id)
             pendingVisionPersistence.removeValue(forKey: id)
@@ -3074,28 +2838,34 @@ final class AppModel {
         }
     }
 
-    private func refreshLocalTagCounts() async {
+    func refreshLocalTagCounts() async {
         if let counts = try? await libraryIndex.tagCounts() {
             tagCounts = counts
             availableTags = counts.map(\.tag)
         }
     }
 
+    /// - Parameter originalTags: the tags the user started editing from. Tags that something else added
+    ///   to the photo in the meantime are kept. Without it, the edit is compared with the local index.
+    /// - Returns: whether everything was saved.
+    @discardableResult
     func saveMetadataAndTags(
         photoID: String,
         title: String?,
         description: String?,
-        tags: [String]?
-    ) async {
-        guard let client, canWrite else { return }
-        guard title != nil || description != nil || tags != nil else { return }
+        tags: [String]?,
+        originalTags: [String]? = nil
+    ) async -> Bool {
+        guard let client, canWrite else { return false }
+        guard title != nil || description != nil || tags != nil else { return true }
+        var saved = false
         let coordinator = mutationCoordinator
         let index = libraryIndex
         let knownPhoto = inMemoryPhoto(for: photoID)
         let fallbackPhoto = knownPhoto ?? Photo(id: photoID)
 
         await run("Saving…") {
-            let appliedMeta: (String, String)? = try await coordinator.serialized(for: photoID) {
+            let applied: (meta: (String, String)?, tags: [String]?) = try await coordinator.serialized(for: photoID) {
                 var resolvedMeta: (String, String)?
                 if title != nil || description != nil {
                     let finalTitle: String
@@ -3116,198 +2886,45 @@ final class AppModel {
                     try? await index.updatePhotoMeta(photoID: photoID, title: finalTitle, description: finalDescription)
                     resolvedMeta = (finalTitle, finalDescription)
                 }
-                if let tags {
-                    if let known = try? await index.photo(id: photoID) ?? knownPhoto {
-                        // Send only what changed; see `updateTags` for why the full list is unsafe.
-                        let before = Set(known.tags.map { $0.lowercased() })
-                        let after = Set(tags.map { $0.lowercased() })
-                        try await client.updateTags(
-                            photoID: photoID,
-                            adding: tags.filter { !before.contains($0.lowercased()) },
-                            removing: known.tags.filter { !after.contains($0.lowercased()) }
-                        )
-                    } else {
-                        try await client.setTags(photoID: photoID, tags: tags)
-                    }
-                    try? await index.updatePhotoTags(photoID: photoID, tags: tags)
+                guard let tags else { return (resolvedMeta, nil) }
+
+                let known = try? await index.photo(id: photoID) ?? knownPhoto
+                guard let original = originalTags ?? known?.tags else {
+                    try await client.setTags(photoID: photoID, tags: tags)
+                    return (resolvedMeta, tags)
                 }
-                return resolvedMeta
+                // Send only what changed; see `updateTags` for why the full list is unsafe.
+                let before = Set(original.map(BulkMetadata.normalizedTag))
+                let after = Set(tags.map(BulkMetadata.normalizedTag))
+                try await client.updateTags(
+                    photoID: photoID,
+                    adding: tags.filter { !before.contains(BulkMetadata.normalizedTag($0)) },
+                    removing: original.filter { !after.contains(BulkMetadata.normalizedTag($0)) }
+                )
+                let addedMeanwhile = (known?.tags ?? []).filter {
+                    let key = BulkMetadata.normalizedTag($0)
+                    return !before.contains(key) && !after.contains(key)
+                }
+                let result = tags + addedMeanwhile
+                try? await index.updatePhotoTags(photoID: photoID, tags: result)
+                return (resolvedMeta, result)
             }
 
             guard !Task.isCancelled else { return }
-            if let appliedMeta {
-                self.applyInMemoryBatch([photoID: appliedMeta]) { photo, meta in
+            if let meta = applied.meta {
+                self.applyInMemoryBatch([photoID: meta]) { photo, meta in
                     photo.title = meta.0
                     photo.description = meta.1
                 }
             }
-            if let tags {
+            if let tags = applied.tags {
                 self.applyInMemoryBatch([photoID: tags]) { $0.tags = $1 }
                 await self.refreshLocalTagCounts()
             }
+            saved = true
             self.report("Saved.", kind: .success)
         }
-    }
-
-    func setVisibility(photoID: String, visibility: PhotoVisibility) async {
-        guard let client, canWrite else { return }
-        let coordinator = mutationCoordinator
-        let index = libraryIndex
-
-        await run("Updating visibility…") {
-            try await coordinator.serialized(for: photoID) {
-                try await client.setPerms(
-                    photoID: photoID,
-                    isPublic: visibility.isPublic,
-                    isFriend: visibility.isFriend,
-                    isFamily: visibility.isFamily
-                )
-                try? await index.updatePhotoVisibility(
-                    photoID: photoID,
-                    isPublic: visibility.isPublic,
-                    isFriend: visibility.isFriend,
-                    isFamily: visibility.isFamily
-                )
-            }
-            guard !Task.isCancelled else { return }
-            self.applyInMemoryBatch([photoID: visibility]) { photo, vis in
-                photo.isPublic = vis.isPublic
-                photo.isFriend = vis.isFriend
-                photo.isFamily = vis.isFamily
-            }
-            self.report("Visibility set to \(visibility.label).", kind: .success)
-        }
-    }
-
-    func bulkSetLicense(_ license: FlickrLicense, for targets: [Photo]) async {
-        guard let client, canWrite else { return }
-        let toUpdate = targets.filter { $0.license != license.rawValue }
-        guard !toUpdate.isEmpty else {
-            report("All selected photos already have \(license.shortLabel).")
-            return
-        }
-
-        let skipped = targets.count - toUpdate.count
-        let coordinator = mutationCoordinator
-        let index = libraryIndex
-
-        await run("Setting license on \(toUpdate.count) photo\(toUpdate.count == 1 ? "" : "s")…") {
-            var updatedCount = 0
-            var failed = 0
-            var pendingUIUpdates: [String: String] = [:]
-            var lastUIFlush = CFAbsoluteTimeGetCurrent()
-
-            _ = await runConcurrent(toUpdate, maxConcurrent: 3) { photo -> (String, Bool) in
-                do {
-                    try await coordinator.serialized(for: photo.id) {
-                        try await client.setLicense(photoID: photo.id, license: license)
-                        try? await index.updatePhotoLicense(photoID: photo.id, license: license.rawValue)
-                    }
-                    return (photo.id, true)
-                } catch {
-                    return (photo.id, false)
-                }
-            } onResult: { outcome, done, total in
-                guard !Task.isCancelled else { return }
-                self.activity.setProgressThrottled(Double(done) / Double(total), force: done == total)
-                if outcome.1 {
-                    updatedCount += 1
-                    pendingUIUpdates[outcome.0] = license.rawValue
-                    let now = CFAbsoluteTimeGetCurrent()
-                    if now - lastUIFlush >= Self.uiBatchFlushInterval || done == total {
-                        self.applyInMemoryBatch(pendingUIUpdates) { $0.license = $1 }
-                        pendingUIUpdates.removeAll(keepingCapacity: true)
-                        lastUIFlush = now
-                    }
-                } else {
-                    failed += 1
-                }
-            }
-
-            guard !Task.isCancelled else { return }
-            if !pendingUIUpdates.isEmpty {
-                self.applyInMemoryBatch(pendingUIUpdates) { $0.license = $1 }
-            }
-
-            if failed == 0 {
-                let extra = skipped > 0 ? " (\(skipped) unchanged)" : ""
-                self.report("Set license to \(license.shortLabel) on \(updatedCount) photo\(updatedCount == 1 ? "" : "s")\(extra).", kind: .success)
-            } else {
-                self.report("Updated license on \(updatedCount); \(failed) failed.", kind: .failure)
-            }
-        }
-    }
-
-    func bulkSetContentType(_ contentType: FlickrContentType, for targets: [Photo]) async {
-        guard let client, canWrite, !targets.isEmpty else { return }
-        let coordinator = mutationCoordinator
-
-        await run("Setting content type on \(targets.count) photo\(targets.count == 1 ? "" : "s")…") {
-            var succeeded = 0
-            var failed = 0
-
-            _ = await runConcurrent(targets, maxConcurrent: 3) { photo -> Bool in
-                do {
-                    try await coordinator.serialized(for: photo.id) {
-                        try await client.setContentType(photoID: photo.id, contentType: contentType)
-                    }
-                    return true
-                } catch {
-                    return false
-                }
-            } onResult: { ok, done, total in
-                guard !Task.isCancelled else { return }
-                self.activity.setProgressThrottled(Double(done) / Double(total), force: done == total)
-                if ok { succeeded += 1 } else { failed += 1 }
-            }
-
-            guard !Task.isCancelled else { return }
-            if failed == 0 {
-                self.report("Set content type to \(contentType.label) on \(succeeded) photo\(succeeded == 1 ? "" : "s").", kind: .success)
-            } else {
-                self.report("Updated content type on \(succeeded); \(failed) failed.", kind: .failure)
-            }
-        }
-    }
-
-    func bulkSetSafetyLevel(
-        _ safetyLevel: FlickrSafetyLevel,
-        hidden: Bool?,
-        for targets: [Photo]
-    ) async {
-        guard let client, canWrite, !targets.isEmpty else { return }
-        let coordinator = mutationCoordinator
-
-        await run("Setting safety level on \(targets.count) photo\(targets.count == 1 ? "" : "s")…") {
-            var succeeded = 0
-            var failed = 0
-
-            _ = await runConcurrent(targets, maxConcurrent: 3) { photo -> Bool in
-                do {
-                    try await coordinator.serialized(for: photo.id) {
-                        try await client.setSafetyLevel(
-                            photoID: photo.id,
-                            safetyLevel: safetyLevel,
-                            hidden: hidden
-                        )
-                    }
-                    return true
-                } catch {
-                    return false
-                }
-            } onResult: { ok, done, total in
-                guard !Task.isCancelled else { return }
-                self.activity.setProgressThrottled(Double(done) / Double(total), force: done == total)
-                if ok { succeeded += 1 } else { failed += 1 }
-            }
-
-            guard !Task.isCancelled else { return }
-            if failed == 0 {
-                self.report("Set safety level to \(safetyLevel.label) on \(succeeded) photo\(succeeded == 1 ? "" : "s").", kind: .success)
-            } else {
-                self.report("Updated safety level on \(succeeded); \(failed) failed.", kind: .failure)
-            }
-        }
+        return saved
     }
 
     /// Computes suggested auto-grouped shoots for unfiled photos in "Not in an album".
@@ -3323,874 +2940,6 @@ final class AppModel {
         return await Task.detached(priority: .userInitiated) {
             ShootClusterer.group(photos: unfiled, placeLabels: labels, options: options)
         }.value
-    }
-
-    func bulkSetVisibility(_ visibility: PhotoVisibility, for targets: [Photo]) async {
-        guard let client, canWrite else { return }
-        let toUpdate = targets.filter { $0.visibility != visibility }
-        guard !toUpdate.isEmpty else {
-            report("All selected photos are already \(visibility.label.lowercased()).")
-            return
-        }
-
-        let skipped = targets.count - toUpdate.count
-        let coordinator = mutationCoordinator
-        let index = libraryIndex
-
-        await run("Setting visibility on \(toUpdate.count) photo\(toUpdate.count == 1 ? "" : "s")…") {
-            var updatedCount = 0
-            var failed = 0
-            var pendingUIUpdates: [String: PhotoVisibility] = [:]
-            var lastUIFlush = CFAbsoluteTimeGetCurrent()
-
-            _ = await runConcurrent(toUpdate, maxConcurrent: 3) { photo -> (String, Bool) in
-                do {
-                    try await coordinator.serialized(for: photo.id) {
-                        try await client.setPerms(
-                            photoID: photo.id,
-                            isPublic: visibility.isPublic,
-                            isFriend: visibility.isFriend,
-                            isFamily: visibility.isFamily
-                        )
-                        try? await index.updatePhotoVisibility(
-                            photoID: photo.id,
-                            isPublic: visibility.isPublic,
-                            isFriend: visibility.isFriend,
-                            isFamily: visibility.isFamily
-                        )
-                    }
-                    return (photo.id, true)
-                } catch {
-                    return (photo.id, false)
-                }
-            } onResult: { outcome, done, total in
-                guard !Task.isCancelled else { return }
-                self.activity.setProgressThrottled(Double(done) / Double(total), force: done == total)
-                if outcome.1 {
-                    updatedCount += 1
-                    pendingUIUpdates[outcome.0] = visibility
-                    let now = CFAbsoluteTimeGetCurrent()
-                    if now - lastUIFlush >= Self.uiBatchFlushInterval || done == total {
-                        self.applyInMemoryBatch(pendingUIUpdates) { photo, vis in
-                            photo.isPublic = vis.isPublic
-                            photo.isFriend = vis.isFriend
-                            photo.isFamily = vis.isFamily
-                        }
-                        pendingUIUpdates.removeAll(keepingCapacity: true)
-                        lastUIFlush = now
-                    }
-                } else {
-                    failed += 1
-                }
-            }
-
-            guard !Task.isCancelled else { return }
-            if !pendingUIUpdates.isEmpty {
-                self.applyInMemoryBatch(pendingUIUpdates) { photo, vis in
-                    photo.isPublic = vis.isPublic
-                    photo.isFriend = vis.isFriend
-                    photo.isFamily = vis.isFamily
-                }
-            }
-
-            if failed == 0 {
-                let extra = skipped > 0 ? " (\(skipped) unchanged)" : ""
-                self.report("Set \(updatedCount) photo\(updatedCount == 1 ? "" : "s") to \(visibility.label)\(extra).", kind: .success)
-            } else {
-                self.report("Updated \(updatedCount); \(failed) failed.", kind: .failure)
-            }
-        }
-    }
-
-    func bulkEditTags(adding: [String], removing: [String], for targets: [Photo]) async {
-        guard let client, canWrite else { return }
-        let plan: [(photo: Photo, newTags: [String])] = targets.compactMap { photo in
-            guard let updated = BulkMetadata.updatedTags(
-                existing: photo.tags,
-                adding: adding,
-                removing: removing
-            ) else { return nil }
-            return (photo, updated)
-        }
-        guard !plan.isEmpty else {
-            report("No tag changes needed for the selected photos.")
-            return
-        }
-
-        let initialSkipped = targets.count - plan.count
-        let coordinator = mutationCoordinator
-        let index = libraryIndex
-
-        await run("Updating tags on \(plan.count) photo\(plan.count == 1 ? "" : "s")…") {
-            var updatedCount = 0
-            var skippedExtra = 0
-            var failed = 0
-            var pendingUIUpdates: [String: [String]] = [:]
-            var lastUIFlush = CFAbsoluteTimeGetCurrent()
-
-            _ = await runConcurrent(plan, maxConcurrent: 3) { item -> (String, [String]?, Bool) in
-                do {
-                    let applied: [String]? = try await coordinator.serialized(for: item.photo.id) {
-                        let authoritative = await self.resolveAuthoritativePhotoOffMain(
-                            for: item.photo.id,
-                            client: client,
-                            fallback: item.photo
-                        )
-                        guard let nextTags = BulkMetadata.updatedTags(
-                            existing: authoritative.tags,
-                            adding: adding,
-                            removing: removing
-                        ) else { return nil }
-                        try await client.updateTags(photoID: item.photo.id, adding: adding, removing: removing)
-                        try? await index.updatePhotoTags(photoID: item.photo.id, tags: nextTags)
-                        return nextTags
-                    }
-                    return (item.photo.id, applied, true)
-                } catch {
-                    return (item.photo.id, nil, false)
-                }
-            } onResult: { outcome, done, total in
-                guard !Task.isCancelled else { return }
-                self.activity.setProgressThrottled(Double(done) / Double(total), force: done == total)
-                if outcome.2 {
-                    if let newTags = outcome.1 {
-                        updatedCount += 1
-                        pendingUIUpdates[outcome.0] = newTags
-                        let now = CFAbsoluteTimeGetCurrent()
-                        if now - lastUIFlush >= Self.uiBatchFlushInterval || done == total {
-                            self.applyInMemoryBatch(pendingUIUpdates) { $0.tags = $1 }
-                            pendingUIUpdates.removeAll(keepingCapacity: true)
-                            lastUIFlush = now
-                        }
-                    } else {
-                        skippedExtra += 1
-                    }
-                } else {
-                    failed += 1
-                }
-            }
-
-            guard !Task.isCancelled else { return }
-            if !pendingUIUpdates.isEmpty {
-                self.applyInMemoryBatch(pendingUIUpdates) { $0.tags = $1 }
-            }
-            if updatedCount > 0 {
-                await self.refreshLocalTagCounts()
-            }
-
-            let totalSkipped = initialSkipped + skippedExtra
-            if failed == 0 {
-                let extra = totalSkipped > 0 ? " (\(totalSkipped) unchanged)" : ""
-                self.report("Updated tags on \(updatedCount) photo\(updatedCount == 1 ? "" : "s")\(extra).", kind: .success)
-            } else {
-                self.report("Updated tags on \(updatedCount); \(failed) failed.", kind: .failure)
-            }
-        }
-    }
-
-    func bulkEditDescription(
-        mode: BulkMetadata.DescriptionMode,
-        text: String,
-        for targets: [Photo]
-    ) async {
-        guard let client, canWrite else { return }
-        let plan: [(photo: Photo, newDescription: String)] = targets.compactMap { photo in
-            guard let updated = BulkMetadata.updatedDescription(
-                existing: photo.description,
-                mode: mode,
-                text: text
-            ) else { return nil }
-            return (photo, updated)
-        }
-        guard !plan.isEmpty else {
-            report("No description changes needed for the selected photos.")
-            return
-        }
-
-        let initialSkipped = targets.count - plan.count
-        let coordinator = mutationCoordinator
-        let index = libraryIndex
-
-        await run("Updating descriptions on \(plan.count) photo\(plan.count == 1 ? "" : "s")…") {
-            var updatedCount = 0
-            var skippedExtra = 0
-            var failed = 0
-            var pendingUIUpdates: [String: (String, String)] = [:]
-            var lastUIFlush = CFAbsoluteTimeGetCurrent()
-
-            _ = await runConcurrent(plan, maxConcurrent: 3) { item -> (String, (String, String)?, Bool) in
-                do {
-                    let applied: (String, String)? = try await coordinator.serialized(for: item.photo.id) {
-                        let authoritative = try await self.resolvePhotoForMetaWrite(
-                            for: item.photo.id,
-                            client: client,
-                            fallback: item.photo
-                        )
-                        guard let nextDescription = BulkMetadata.updatedDescription(
-                            existing: authoritative.description,
-                            mode: mode,
-                            text: text
-                        ) else { return nil }
-                        try await client.setMeta(
-                            photoID: item.photo.id,
-                            title: authoritative.title,
-                            description: nextDescription
-                        )
-                        try? await index.updatePhotoMeta(
-                            photoID: item.photo.id,
-                            title: authoritative.title,
-                            description: nextDescription
-                        )
-                        return (authoritative.title, nextDescription)
-                    }
-                    return (item.photo.id, applied, true)
-                } catch {
-                    return (item.photo.id, nil, false)
-                }
-            } onResult: { outcome, done, total in
-                guard !Task.isCancelled else { return }
-                self.activity.setProgressThrottled(Double(done) / Double(total), force: done == total)
-                if outcome.2 {
-                    if let meta = outcome.1 {
-                        updatedCount += 1
-                        pendingUIUpdates[outcome.0] = meta
-                        let now = CFAbsoluteTimeGetCurrent()
-                        if now - lastUIFlush >= Self.uiBatchFlushInterval || done == total {
-                            self.applyInMemoryBatch(pendingUIUpdates) { photo, pair in
-                                photo.title = pair.0
-                                photo.description = pair.1
-                            }
-                            pendingUIUpdates.removeAll(keepingCapacity: true)
-                            lastUIFlush = now
-                        }
-                    } else {
-                        skippedExtra += 1
-                    }
-                } else {
-                    failed += 1
-                }
-            }
-
-            guard !Task.isCancelled else { return }
-            if !pendingUIUpdates.isEmpty {
-                self.applyInMemoryBatch(pendingUIUpdates) { photo, pair in
-                    photo.title = pair.0
-                    photo.description = pair.1
-                }
-            }
-
-            let totalSkipped = initialSkipped + skippedExtra
-            if failed == 0 {
-                let extra = totalSkipped > 0 ? " (\(totalSkipped) skipped)" : ""
-                self.report("Updated descriptions on \(updatedCount) photo\(updatedCount == 1 ? "" : "s")\(extra).", kind: .success)
-            } else {
-                self.report("Updated descriptions on \(updatedCount); \(failed) failed.", kind: .failure)
-            }
-        }
-    }
-
-    /// Shifts `dateTaken` by `shift` across `targets` via `flickr.photos.setDates`
-    /// and writes the updated timestamps through to memory and SQLite.
-    func bulkShiftCaptureDate(_ shift: BulkMetadata.DateShift, for targets: [Photo]) async {
-        guard let client, canWrite else { return }
-        let plan = BulkMetadata.dateShiftPlan(for: targets, shift: shift)
-        guard !plan.isEmpty else {
-            report(shift.isZero
-                ? "Enter a non-zero offset to shift capture dates."
-                : "None of the selected photos have a capture date to shift.")
-            return
-        }
-
-        let skipped = targets.count - plan.count
-        let coordinator = mutationCoordinator
-        let index = libraryIndex
-
-        await run("Shifting capture dates (\(shift.summary)) on \(plan.count) photo\(plan.count == 1 ? "" : "s")…") {
-            var updatedCount = 0
-            var failed = 0
-            var pendingUIUpdates: [String: Date] = [:]
-            var lastUIFlush = CFAbsoluteTimeGetCurrent()
-
-            _ = await runConcurrent(plan, maxConcurrent: 3) { entry -> (String, Date, Bool) in
-                do {
-                    try await coordinator.serialized(for: entry.photo.id) {
-                        try await client.setDates(
-                            photoID: entry.photo.id,
-                            dateTaken: entry.newDate,
-                            dateTakenGranularity: 0
-                        )
-                        try? await index.updatePhotoDates(photoID: entry.photo.id, dateTaken: entry.newDate)
-                    }
-                    return (entry.photo.id, entry.newDate, true)
-                } catch {
-                    return (entry.photo.id, entry.newDate, false)
-                }
-            } onResult: { outcome, done, total in
-                guard !Task.isCancelled else { return }
-                self.activity.setProgressThrottled(Double(done) / Double(total), force: done == total)
-                if outcome.2 {
-                    updatedCount += 1
-                    pendingUIUpdates[outcome.0] = outcome.1
-                    let now = CFAbsoluteTimeGetCurrent()
-                    if now - lastUIFlush >= Self.uiBatchFlushInterval || done == total {
-                        self.applyInMemoryBatch(pendingUIUpdates) { $0.dateTaken = $1 }
-                        pendingUIUpdates.removeAll(keepingCapacity: true)
-                        lastUIFlush = now
-                    }
-                } else {
-                    failed += 1
-                }
-            }
-
-            guard !Task.isCancelled else { return }
-            if !pendingUIUpdates.isEmpty {
-                self.applyInMemoryBatch(pendingUIUpdates) { $0.dateTaken = $1 }
-            }
-
-            if failed == 0 {
-                let extra = skipped > 0 ? " (\(skipped) without capture date skipped)" : ""
-                self.report(
-                    "Shifted \(updatedCount) photo\(updatedCount == 1 ? "" : "s") by \(shift.summary)\(extra).",
-                    kind: .success
-                )
-            } else {
-                self.report("Shifted \(updatedCount); \(failed) failed.", kind: .failure)
-            }
-        }
-    }
-
-    /// Assigns a single GPS coordinate (and optional resolved `PlaceInfo`) to one or more photos
-    /// via `flickr.photos.geo.setLocation`, updating memory and SQLite immediately.
-    func bulkSetLocation(
-        latitude: Double,
-        longitude: Double,
-        place: PlaceInfo? = nil,
-        for targets: [Photo]
-    ) async {
-        guard let client, canWrite, !targets.isEmpty else { return }
-        guard NumericGuards.isValidCoordinate(latitude: latitude, longitude: longitude) else {
-            report("Invalid GPS coordinates.", kind: .failure)
-            return
-        }
-
-        let coordinator = mutationCoordinator
-        let index = libraryIndex
-
-        await run("Setting location on \(targets.count) photo\(targets.count == 1 ? "" : "s")…") {
-            var updatedPhotos: [Photo] = []
-            var pendingUIUpdates: [Photo] = []
-            var lastUIFlush = CFAbsoluteTimeGetCurrent()
-            var failed = 0
-
-            _ = await runConcurrent(targets, maxConcurrent: 3) { photo -> (Photo, Bool) in
-                do {
-                    try await coordinator.serialized(for: photo.id) {
-                        try await client.setLocation(photoID: photo.id, latitude: latitude, longitude: longitude)
-                        try? await index.updatePhotoLocation(
-                            photoID: photo.id,
-                            latitude: latitude,
-                            longitude: longitude
-                        )
-                    }
-                    var updated = photo
-                    updated.latitude = latitude
-                    updated.longitude = longitude
-                    return (updated, true)
-                } catch {
-                    return (photo, false)
-                }
-            } onResult: { outcome, done, total in
-                guard !Task.isCancelled else { return }
-                self.activity.setProgressThrottled(Double(done) / Double(total), force: done == total)
-                if outcome.1 {
-                    let updated = outcome.0
-                    updatedPhotos.append(updated)
-                    pendingUIUpdates.append(updated)
-                    let now = CFAbsoluteTimeGetCurrent()
-                    if now - lastUIFlush >= Self.uiBatchFlushInterval || done == total {
-                        self.applyLocationsInMemoryBatch(pendingUIUpdates)
-                        pendingUIUpdates.removeAll(keepingCapacity: true)
-                        lastUIFlush = now
-                    }
-                } else {
-                    failed += 1
-                }
-            }
-
-            guard !Task.isCancelled else { return }
-            if !pendingUIUpdates.isEmpty {
-                self.applyLocationsInMemoryBatch(pendingUIUpdates)
-            }
-
-            if !updatedPhotos.isEmpty {
-                let resolvedPlace: PlaceInfo?
-                if let place, !place.isEmpty {
-                    resolvedPlace = place
-                    await self.placeGeocoder.seedCache(latitude: latitude, longitude: longitude, info: place)
-                } else {
-                    resolvedPlace = await self.placeGeocoder.reverseGeocode(latitude: latitude, longitude: longitude)
-                }
-                if let resolvedPlace, !resolvedPlace.isEmpty {
-                    var updates: [String: PlaceInfo] = [:]
-                    updates.reserveCapacity(updatedPhotos.count)
-                    for p in updatedPhotos { updates[p.id] = resolvedPlace }
-                    try? await index.updatePlaces(updates)
-                    if let selID = self.singleSelectedPhoto?.id, updates[selID] != nil {
-                        self.selectedPhotoPlace = resolvedPlace
-                    }
-                }
-                await self.refreshIndexStats()
-                await self.refreshPlaceCounts()
-            }
-
-            let placeSuffix = (place?.displayLabel).flatMap { $0.isEmpty ? nil : " (\($0))" } ?? ""
-            if failed == 0 {
-                self.report(
-                    "Set location on \(updatedPhotos.count) photo\(updatedPhotos.count == 1 ? "" : "s")\(placeSuffix).",
-                    kind: .success
-                )
-            } else {
-                self.report("Geotagged \(updatedPhotos.count); \(failed) failed.", kind: .failure)
-            }
-        }
-    }
-
-    /// Removes GPS coordinates from `targets` via `flickr.photos.geo.removeLocation`.
-    func bulkRemoveLocation(for targets: [Photo]) async {
-        guard let client, canWrite else { return }
-        let geotagged = targets.filter(\.hasLocation)
-        guard !geotagged.isEmpty else {
-            report("None of the selected photos have location data.")
-            return
-        }
-
-        let coordinator = mutationCoordinator
-        let index = libraryIndex
-
-        await run("Removing location from \(geotagged.count) photo\(geotagged.count == 1 ? "" : "s")…") {
-            var updatedPhotos: [Photo] = []
-            var pendingUIUpdates: [Photo] = []
-            var lastUIFlush = CFAbsoluteTimeGetCurrent()
-            var failed = 0
-
-            _ = await runConcurrent(geotagged, maxConcurrent: 3) { photo -> (Photo, Bool) in
-                do {
-                    try await coordinator.serialized(for: photo.id) {
-                        try await client.removeLocation(photoID: photo.id)
-                        try? await index.updatePhotoLocation(
-                            photoID: photo.id,
-                            latitude: nil,
-                            longitude: nil
-                        )
-                    }
-                    var updated = photo
-                    updated.latitude = nil
-                    updated.longitude = nil
-                    return (updated, true)
-                } catch {
-                    return (photo, false)
-                }
-            } onResult: { outcome, done, total in
-                guard !Task.isCancelled else { return }
-                self.activity.setProgressThrottled(Double(done) / Double(total), force: done == total)
-                if outcome.1 {
-                    let updated = outcome.0
-                    updatedPhotos.append(updated)
-                    pendingUIUpdates.append(updated)
-                    let now = CFAbsoluteTimeGetCurrent()
-                    if now - lastUIFlush >= Self.uiBatchFlushInterval || done == total {
-                        self.applyLocationsInMemoryBatch(pendingUIUpdates)
-                        pendingUIUpdates.removeAll(keepingCapacity: true)
-                        lastUIFlush = now
-                    }
-                } else {
-                    failed += 1
-                }
-            }
-
-            guard !Task.isCancelled else { return }
-            if !pendingUIUpdates.isEmpty {
-                self.applyLocationsInMemoryBatch(pendingUIUpdates)
-            }
-
-            if !updatedPhotos.isEmpty {
-                if let selID = self.singleSelectedPhoto?.id,
-                   updatedPhotos.contains(where: { $0.id == selID }) {
-                    self.selectedPhotoPlace = nil
-                }
-                await self.refreshIndexStats()
-                await self.refreshPlaceCounts()
-            }
-
-            if failed == 0 {
-                self.report("Removed location from \(updatedPhotos.count) photo\(updatedPhotos.count == 1 ? "" : "s").", kind: .success)
-            } else {
-                self.report("Removed location from \(updatedPhotos.count); \(failed) failed.", kind: .failure)
-            }
-        }
-    }
-
-    /// Applies per-photo GPX-interpolated coordinates via `flickr.photos.geo.setLocation`.
-    func applyGPXMatches(_ matches: [GPXPhotoMatch]) async {
-        guard let client, canWrite, !matches.isEmpty else { return }
-        let coordinator = mutationCoordinator
-        let index = libraryIndex
-
-        await run("Applying GPX coordinates to \(matches.count) photo\(matches.count == 1 ? "" : "s")…") {
-            var updatedPhotos: [Photo] = []
-            var pendingUIUpdates: [Photo] = []
-            var lastUIFlush = CFAbsoluteTimeGetCurrent()
-            var failed = 0
-
-            _ = await runConcurrent(matches, maxConcurrent: 3) { match -> (Photo, Bool) in
-                do {
-                    try await coordinator.serialized(for: match.photo.id) {
-                        try await client.setLocation(
-                            photoID: match.photo.id,
-                            latitude: match.coordinate.latitude,
-                            longitude: match.coordinate.longitude
-                        )
-                        try? await index.updatePhotoLocation(
-                            photoID: match.photo.id,
-                            latitude: match.coordinate.latitude,
-                            longitude: match.coordinate.longitude
-                        )
-                    }
-                    var updated = match.photo
-                    updated.latitude = match.coordinate.latitude
-                    updated.longitude = match.coordinate.longitude
-                    return (updated, true)
-                } catch {
-                    return (match.photo, false)
-                }
-            } onResult: { outcome, done, total in
-                guard !Task.isCancelled else { return }
-                self.activity.setProgressThrottled(Double(done) / Double(total), force: done == total)
-                if outcome.1 {
-                    let updated = outcome.0
-                    updatedPhotos.append(updated)
-                    pendingUIUpdates.append(updated)
-                    let now = CFAbsoluteTimeGetCurrent()
-                    if now - lastUIFlush >= Self.uiBatchFlushInterval || done == total {
-                        self.applyLocationsInMemoryBatch(pendingUIUpdates)
-                        pendingUIUpdates.removeAll(keepingCapacity: true)
-                        lastUIFlush = now
-                    }
-                } else {
-                    failed += 1
-                }
-            }
-
-            guard !Task.isCancelled else { return }
-            if !pendingUIUpdates.isEmpty {
-                self.applyLocationsInMemoryBatch(pendingUIUpdates)
-            }
-
-            if !updatedPhotos.isEmpty {
-                await self.refreshIndexStats()
-                await self.refreshPlaceCounts()
-            }
-
-            if failed == 0 {
-                self.report("Geotagged \(updatedPhotos.count) photo\(updatedPhotos.count == 1 ? "" : "s") from GPX track.", kind: .success)
-            } else {
-                self.report("Geotagged \(updatedPhotos.count) from GPX; \(failed) failed.", kind: .failure)
-            }
-        }
-    }
-
-    func applyVisionTitles(from results: [VisionResult]) async {
-        guard let client, canWrite else { return }
-        let updates = results.compactMap { result -> (photoID: String, photo: Photo, title: String)? in
-            guard let title = result.analysis?.suggestedTitle, !title.isEmpty else { return nil }
-            return (result.photo.id, result.photo, title)
-        }
-        guard !updates.isEmpty else { return }
-
-        let coordinator = mutationCoordinator
-        let index = libraryIndex
-
-        await run("Applying \(updates.count) title\(updates.count == 1 ? "" : "s")…") {
-            var succeeded = 0
-            var failed = 0
-            var pendingUIUpdates: [String: (String, String)] = [:]
-            var lastUIFlush = CFAbsoluteTimeGetCurrent()
-
-            _ = await runConcurrent(updates, maxConcurrent: 3) { item -> (String, (String, String)?, Bool) in
-                do {
-                    let applied: (String, String) = try await coordinator.serialized(for: item.photoID) {
-                        // Read the description live from Flickr;
-                        // NEVER default a missing description to "" on full-replace `setMeta`.
-                        let authoritative = try await self.resolvePhotoForMetaWrite(
-                            for: item.photoID,
-                            client: client,
-                            fallback: item.photo
-                        )
-                        try await client.setMeta(
-                            photoID: item.photoID,
-                            title: item.title,
-                            description: authoritative.description
-                        )
-                        try? await index.updatePhotoMeta(
-                            photoID: item.photoID,
-                            title: item.title,
-                            description: authoritative.description
-                        )
-                        return (item.title, authoritative.description)
-                    }
-                    return (item.photoID, applied, true)
-                } catch {
-                    return (item.photoID, nil, false)
-                }
-            } onResult: { outcome, done, total in
-                guard !Task.isCancelled else { return }
-                self.activity.setProgressThrottled(Double(done) / Double(total), force: done == total)
-                if outcome.2, let meta = outcome.1 {
-                    succeeded += 1
-                    pendingUIUpdates[outcome.0] = meta
-                    let now = CFAbsoluteTimeGetCurrent()
-                    if now - lastUIFlush >= Self.uiBatchFlushInterval || done == total {
-                        self.applyInMemoryBatch(pendingUIUpdates) { photo, pair in
-                            photo.title = pair.0
-                            photo.description = pair.1
-                        }
-                        pendingUIUpdates.removeAll(keepingCapacity: true)
-                        lastUIFlush = now
-                    }
-                } else {
-                    failed += 1
-                }
-            }
-
-            guard !Task.isCancelled else { return }
-            if !pendingUIUpdates.isEmpty {
-                self.applyInMemoryBatch(pendingUIUpdates) { photo, pair in
-                    photo.title = pair.0
-                    photo.description = pair.1
-                }
-            }
-
-            if failed == 0 {
-                self.report("Applied \(succeeded) suggested title\(succeeded == 1 ? "" : "s").", kind: .success)
-            } else {
-                self.report("Applied \(succeeded) titles; \(failed) failed.", kind: .failure)
-            }
-        }
-    }
-
-    func applyVisionDescriptions(from results: [VisionResult], overwriteExisting: Bool) async {
-        guard let client, canWrite else { return }
-        let updates = results.compactMap { result -> (photo: Photo, summary: String)? in
-            guard let summary = result.analysis?.summary, !summary.isEmpty else { return nil }
-            let live = inMemoryPhoto(for: result.photo.id) ?? result.photo
-            if !overwriteExisting && !live.description.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                return nil
-            }
-            return (live, summary)
-        }
-        guard !updates.isEmpty else {
-            report(overwriteExisting ? "No AI descriptions available to apply." : "All analyzed photos already have descriptions.")
-            return
-        }
-
-        let coordinator = mutationCoordinator
-        let index = libraryIndex
-
-        await run("Applying \(updates.count) description\(updates.count == 1 ? "" : "s")…") {
-            var updatedCount = 0
-            var failed = 0
-            var pendingUIUpdates: [String: (String, String)] = [:]
-            var lastUIFlush = CFAbsoluteTimeGetCurrent()
-
-            _ = await runConcurrent(updates, maxConcurrent: 3) { item -> (String, (String, String)?, Bool) in
-                do {
-                    let applied: (String, String)? = try await coordinator.serialized(for: item.photo.id) {
-                        let authoritative = try await self.resolvePhotoForMetaWrite(
-                            for: item.photo.id,
-                            client: client,
-                            fallback: item.photo
-                        )
-                        if !overwriteExisting && !authoritative.description.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                            return nil
-                        }
-                        try await client.setMeta(
-                            photoID: item.photo.id,
-                            title: authoritative.title,
-                            description: item.summary
-                        )
-                        try? await index.updatePhotoMeta(
-                            photoID: item.photo.id,
-                            title: authoritative.title,
-                            description: item.summary
-                        )
-                        return (authoritative.title, item.summary)
-                    }
-                    return (item.photo.id, applied, true)
-                } catch {
-                    return (item.photo.id, nil, false)
-                }
-            } onResult: { outcome, done, total in
-                guard !Task.isCancelled else { return }
-                self.activity.setProgressThrottled(Double(done) / Double(total), force: done == total)
-                if outcome.2 {
-                    if let meta = outcome.1 {
-                        updatedCount += 1
-                        pendingUIUpdates[outcome.0] = meta
-                        let now = CFAbsoluteTimeGetCurrent()
-                        if now - lastUIFlush >= Self.uiBatchFlushInterval || done == total {
-                            self.applyInMemoryBatch(pendingUIUpdates) { photo, pair in
-                                photo.title = pair.0
-                                photo.description = pair.1
-                            }
-                            pendingUIUpdates.removeAll(keepingCapacity: true)
-                            lastUIFlush = now
-                        }
-                    }
-                } else {
-                    failed += 1
-                }
-            }
-
-            guard !Task.isCancelled else { return }
-            if !pendingUIUpdates.isEmpty {
-                self.applyInMemoryBatch(pendingUIUpdates) { photo, pair in
-                    photo.title = pair.0
-                    photo.description = pair.1
-                }
-            }
-
-            if failed == 0 {
-                self.report("Applied \(updatedCount) AI description\(updatedCount == 1 ? "" : "s").", kind: .success)
-            } else {
-                self.report("Applied \(updatedCount) descriptions; \(failed) failed.", kind: .failure)
-            }
-        }
-    }
-
-    func mergeVisionTags(from results: [VisionResult]) async {
-        guard let client, canWrite else { return }
-        let updates = results.compactMap { result -> (photoID: String, photo: Photo, suggestedTags: [String])? in
-            guard let suggested = result.analysis?.suggestedTags, !suggested.isEmpty else { return nil }
-            return (result.photo.id, result.photo, suggested)
-        }
-        guard !updates.isEmpty else { return }
-
-        let coordinator = mutationCoordinator
-        let index = libraryIndex
-
-        await run("Merging tags for \(updates.count) photo\(updates.count == 1 ? "" : "s")…") {
-            var succeeded = 0
-            var failed = 0
-            var pendingUIUpdates: [String: [String]] = [:]
-            var lastUIFlush = CFAbsoluteTimeGetCurrent()
-
-            _ = await runConcurrent(updates, maxConcurrent: 3) { item -> (String, [String]?, Bool) in
-                do {
-                    let applied: [String]? = try await coordinator.serialized(for: item.photoID) {
-                        let authoritative = await self.resolveAuthoritativePhotoOffMain(
-                            for: item.photoID,
-                            client: client,
-                            fallback: item.photo
-                        )
-                        guard let merged = BulkMetadata.updatedTags(
-                            existing: authoritative.tags,
-                            adding: item.suggestedTags,
-                            removing: []
-                        ) else { return nil }
-                        try await client.addTags(photoID: item.photoID, tags: item.suggestedTags)
-                        try? await index.updatePhotoTags(photoID: item.photoID, tags: merged)
-                        return merged
-                    }
-                    return (item.photoID, applied, true)
-                } catch {
-                    return (item.photoID, nil, false)
-                }
-            } onResult: { outcome, done, total in
-                guard !Task.isCancelled else { return }
-                self.activity.setProgressThrottled(Double(done) / Double(total), force: done == total)
-                if outcome.2 {
-                    if let nextTags = outcome.1 {
-                        succeeded += 1
-                        pendingUIUpdates[outcome.0] = nextTags
-                        let now = CFAbsoluteTimeGetCurrent()
-                        if now - lastUIFlush >= Self.uiBatchFlushInterval || done == total {
-                            self.applyInMemoryBatch(pendingUIUpdates) { $0.tags = $1 }
-                            pendingUIUpdates.removeAll(keepingCapacity: true)
-                            lastUIFlush = now
-                        }
-                    }
-                } else {
-                    failed += 1
-                }
-            }
-
-            guard !Task.isCancelled else { return }
-            if !pendingUIUpdates.isEmpty {
-                self.applyInMemoryBatch(pendingUIUpdates) { $0.tags = $1 }
-            }
-            if succeeded > 0 {
-                await self.refreshLocalTagCounts()
-            }
-
-            if failed == 0 {
-                if succeeded == 0 {
-                    self.report("All suggested tags are already present.", kind: .info)
-                } else {
-                    self.report("Merged tags for \(succeeded) photo\(succeeded == 1 ? "" : "s").", kind: .success)
-                }
-            } else {
-                self.report("Merged tags for \(succeeded) photos; \(failed) failed.", kind: .failure)
-            }
-        }
-    }
-
-    /// Permanently deletes an explicit immutable snapshot of photos captured before confirmation,
-    /// purging all deleted IDs from every in-memory collection, SQLite, and the AI Vision queue.
-    func delete(photos targets: [Photo]) async {
-        guard let client, canDelete, !targets.isEmpty else { return }
-        let coordinator = mutationCoordinator
-        let index = libraryIndex
-
-        await run("Deleting \(targets.count) photo\(targets.count == 1 ? "" : "s")…") {
-            var deletedIDs: [String] = []
-            var failures: [String] = []
-
-            for (i, photo) in targets.enumerated() {
-                if Task.isCancelled { break }
-                self.activity.setProgressThrottled(Double(i) / Double(targets.count), force: i == 0)
-                do {
-                    try await coordinator.serialized(for: photo.id) {
-                        try await client.delete(photoID: photo.id)
-                    }
-                    deletedIDs.append(photo.id)
-                } catch is CancellationError {
-                    break
-                } catch {
-                    failures.append(photo.title.isEmpty ? photo.id : photo.title)
-                }
-            }
-
-            guard !Task.isCancelled else { return }
-            self.activity.setProgressThrottled(1.0, force: true)
-
-            if !deletedIDs.isEmpty {
-                let deletedSet = Set(deletedIDs)
-                self.purgeDeletedPhotosFromMemory(deletedSet)
-                try? await index.deletePhotos(deletedIDs)
-                await self.refreshIndexStats()
-                await self.refreshLocalTagCounts()
-            }
-
-            if failures.isEmpty {
-                self.report("Deleted \(deletedIDs.count) photo\(deletedIDs.count == 1 ? "" : "s").", kind: .success)
-            } else {
-                self.report("Deleted \(deletedIDs.count); failed on: \(failures.joined(separator: ", "))", kind: .failure)
-            }
-        }
-    }
-
-    func deleteSelected() async {
-        await delete(photos: selectedPhotos)
     }
 
     // MARK: - Drag & Drop Payload
@@ -4229,147 +2978,50 @@ final class AppModel {
 
     // MARK: - Albums
 
-    func createAlbum(title: String, description: String, from photoIDs: [String]) async {
-        guard let client, canWrite, let cover = photoIDs.first else { return }
-        await run("Creating album \u{201C}\(title)\u{201D}…") {
-            let album = try await client.createAlbum(
-                title: title,
-                description: description,
-                primaryPhotoID: cover
-            )
-            var addedIDs: [String] = [cover]
-            var failedCount = 0
-
-            let rest = Array(photoIDs.dropFirst())
-            for (i, photoID) in rest.enumerated() {
-                if Task.isCancelled { break }
-                self.activity.setProgressThrottled(
-                    Double(i + 1) / Double(max(1, photoIDs.count)),
-                    force: i == 0 || i + 1 == rest.count
-                )
-                do {
-                    try await client.addPhoto(photoID, toAlbum: album.id)
-                    addedIDs.append(photoID)
-                } catch let FlickrError.api(code, _) where code == 3 {
-                    addedIDs.append(photoID)
-                } catch is CancellationError {
-                    break
-                } catch {
-                    failedCount += 1
-                }
-            }
-
-            guard !Task.isCancelled else { return }
-            await self.loadAlbums()
-            try? await self.libraryIndex.replaceAlbumMembership(albumID: album.id, photoIDs: addedIDs)
-            if self.source == .notInAlbum {
-                let filed = Set(addedIDs)
-                let beforeCount = self.photos.count
-                self.photos.removeAll { filed.contains($0.id) }
-                let removedCount = beforeCount - self.photos.count
-                self.selection.subtract(filed)
-                self.totalPhotos = max(0, self.totalPhotos - max(removedCount, filed.count))
-            }
-            if failedCount == 0 {
-                self.report(
-                    "Created \u{201C}\(title)\u{201D} with \(addedIDs.count) photo\(addedIDs.count == 1 ? "" : "s").",
-                    kind: .success
-                )
-            } else {
-                self.report(
-                    "Created \u{201C}\(title)\u{201D} with \(addedIDs.count) photo\(addedIDs.count == 1 ? "" : "s"); \(failedCount) failed to add.",
-                    kind: .failure
-                )
-            }
-        }
-    }
-
-    func addSelectedToAlbum(_ album: Album) async {
-        await addPhotoIDs(selectedPhotos.map(\.id), toAlbum: album)
-    }
-
-    func addPhotoIDs(_ photoIDs: [String], toAlbum album: Album) async {
-        guard let client, canWrite, !photoIDs.isEmpty else { return }
-        await run("Adding \(photoIDs.count) photo\(photoIDs.count == 1 ? "" : "s") to \(album.title)…") {
-            var added = 0
-            var alreadyThere = 0
-            for (i, photoID) in photoIDs.enumerated() {
-                if Task.isCancelled { break }
-                self.activity.setProgressThrottled(
-                    Double(i) / Double(photoIDs.count),
-                    force: i == 0 || i + 1 == photoIDs.count
-                )
-                do {
-                    try await client.addPhoto(photoID, toAlbum: album.id)
-                    try? await self.libraryIndex.addPhoto(photoID, toAlbum: album.id)
-                    added += 1
-                } catch let FlickrError.api(code, _) where code == 3 {
-                    try? await self.libraryIndex.addPhoto(photoID, toAlbum: album.id)
-                    alreadyThere += 1
-                }
-            }
-            guard !Task.isCancelled else { return }
-            self.activity.setProgressThrottled(1.0, force: true)
-            await self.loadAlbums()
-            var message = "Added \(added) to \(album.title)."
-            if alreadyThere > 0 { message += " \(alreadyThere) already there." }
-            self.report(message, kind: .success)
-        }
-    }
-
-    /// Reorders photos inside the currently viewed album, serialized and gated against active filters
-    /// or incomplete album loads so `flickr.photosets.reorderPhotos` can never truncate an album.
+    /// Reorders photos inside the currently viewed album, one move at a time.
     func reorderCurrentAlbum(moving photoIDs: [String], before targetPhotoID: String) async {
         guard let client,
               canWrite,
               !isReorderingAlbum,
               !filter.isActive,
-              (isLocalIndexReady || photos.count == totalPhotos),
               case let .album(albumID) = source else { return }
 
         isReorderingAlbum = true
         defer { isReorderingAlbum = false }
 
-        let visibleIDs = photos.map(\.id)
-        let indexedIDs = isLocalIndexReady
-            ? ((try? await libraryIndex.photoIDs(inAlbum: albumID)) ?? [])
-            : []
-
-        // Verify the user hasn't navigated away while awaiting SQLite.
-        guard self.source == .album(albumID) else { return }
-        if indexedIDs.isEmpty && photos.count < totalPhotos {
-            report("Wait for album indexing to finish before reordering.", kind: .info)
+        guard let shown = AlbumOrdering.reordered(allIDs: photos.map(\.id), moving: photoIDs, before: targetPhotoID) else {
             return
         }
-
-        // Ensure we send the complete album order to Flickr even if only the first page is loaded.
-        var fullIDs = visibleIDs
-        if !indexedIDs.isEmpty {
-            let visibleSet = Set(visibleIDs)
-            fullIDs.append(contentsOf: indexedIDs.filter { !visibleSet.contains($0) })
-        }
-
-        guard let newOrder = AlbumOrdering.reordered(
-            allIDs: fullIDs,
-            moving: photoIDs,
-            before: targetPhotoID
-        ) else { return }
-
-        // Optimistically reorder visible grid cells immediately.
-        let photoByID = Dictionary(uniqueKeysWithValues: photos.map { ($0.id, $0) })
+        // Show the new order immediately, then settle on what Flickr has.
         let previousPhotos = photos
-        photos = newOrder.compactMap { photoByID[$0] }
+        show(order: shown)
 
         do {
+            // Apply the move to the order that's on Flickr now. The one shown here can be older, and
+            // sending it would undo an arrangement made on flickr.com, or drop photos from the list.
+            let liveOrder = try await client.albumPhotoIDs(inAlbum: albumID)
+            guard let newOrder = AlbumOrdering.reordered(
+                allIDs: liveOrder,
+                moving: photoIDs,
+                before: targetPhotoID
+            ) else {
+                if source == .album(albumID) { photos = previousPhotos }
+                report("This album changed on Flickr. Refresh your library, then try again.", kind: .info)
+                return
+            }
             try await client.reorderPhotos(newOrder, inAlbum: albumID)
             try? await libraryIndex.replaceAlbumMembership(albumID: albumID, photoIDs: newOrder)
+            if source == .album(albumID) { show(order: newOrder) }
             report("Album order saved.", kind: .success)
         } catch {
-            if self.source == .album(albumID) {
-                photos = previousPhotos
-            }
+            if source == .album(albumID) { photos = previousPhotos }
             report(error)
         }
+    }
+
+    private func show(order: [String]) {
+        let photoByID = Dictionary(photos.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        photos = order.compactMap { photoByID[$0] }
     }
 
     /// Builds a `BackupExporter` plan for selected photos, a single album, or the entire library.
@@ -4466,10 +3118,19 @@ final class AppModel {
         }
     }
 
-    func renameAlbum(_ album: Album, title: String, description: String) async {
-        guard let client, canWrite else { return }
-        await run("Renaming album…") {
-            try await client.editAlbumMeta(albumID: album.id, title: title, description: description)
+    /// Pass only what changed. Flickr replaces both fields at once, so the other one is read from
+    /// Flickr first; the local copy may be out of date.
+    func renameAlbum(_ album: Album, title: String?, description: String?) async {
+        guard let client, canWrite, title != nil || description != nil else { return }
+        await run("Updating album…") {
+            guard let live = try await client.albums().first(where: { $0.id == album.id }) else {
+                throw FlickrError.api(code: 1, message: "Album not found")
+            }
+            try await client.editAlbumMeta(
+                albumID: album.id,
+                title: title ?? live.title,
+                description: description ?? live.description
+            )
             guard !Task.isCancelled else { return }
             await self.loadAlbums()
             self.report("Album updated.", kind: .success)

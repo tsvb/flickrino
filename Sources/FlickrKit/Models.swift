@@ -412,6 +412,12 @@ public enum PhotoVisibility: String, CaseIterable, Sendable, Hashable {
         }
     }
 
+    /// Whether switching to this from `other` lets anyone see the photo who couldn't before.
+    public func reachesMorePeople(than other: PhotoVisibility) -> Bool {
+        guard other != .publicAll else { return false }
+        return isPublic || (isFriend && !other.isFriend) || (isFamily && !other.isFamily)
+    }
+
     public var isPublic: Bool { self == .publicAll }
     public var isFriend: Bool { self == .friends || self == .friendsAndFamily }
     public var isFamily: Bool { self == .family || self == .friendsAndFamily }
@@ -444,6 +450,10 @@ public enum FlickrLicense: String, CaseIterable, Codable, Hashable, Sendable, Id
     case usGovWork = "8"
     case cc0 = "9"
     case publicDomainMark = "10"
+
+    /// Whether this lets other people reuse the photo, which can't be taken back from those who
+    /// already have a copy.
+    public var permitsReuse: Bool { self != .allRightsReserved }
 
     public var id: String { rawValue }
 
@@ -551,7 +561,7 @@ public enum BulkMetadata {
 
     /// Flickr's normalized form of a tag: lowercase letters and digits only ("New York" → "newyork").
     /// Machine tags (`ns:key=value`) keep their punctuation.
-    static func normalizedTag(_ tag: String) -> String {
+    public static func normalizedTag(_ tag: String) -> String {
         let lower = tag.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         if lower.contains(":"), lower.contains("=") { return lower }
         let letters = lower.unicodeScalars.filter(CharacterSet.alphanumerics.contains)

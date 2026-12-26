@@ -13,6 +13,8 @@ struct ConnectView: View {
     @State private var isWorking = false
     @State private var failure: String?
     @State private var authTask: Task<Void, Never>?
+    /// A sign-in to a different account, held until the user agrees to replace the current one.
+    @State private var accountSwitch: (token: FlickrAccessToken, permission: FlickrPermission)?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
@@ -84,6 +86,7 @@ struct ConnectView: View {
                     cancelAndStop()
                     dismiss()
                 }
+                .keyboardShortcut(.cancelAction)
                 Button(pending == nil ? "Open Flickr" : "Start Over") {
                     authTask?.cancel()
                     authTask = Task { await begin() }
@@ -95,6 +98,19 @@ struct ConnectView: View {
         .padding(22)
         .frame(width: 500)
         .onDisappear { cancelAndStop() }
+        .confirmationDialog(
+            "Switch to \(accountSwitch.map { Self.name(of: $0.token) } ?? "another account")?",
+            isPresented: Binding(get: { accountSwitch != nil }, set: { if !$0 { accountSwitch = nil } }),
+            titleVisibility: .visible
+        ) {
+            Button("Switch Account", role: .destructive) {
+                guard let next = accountSwitch else { return }
+                adopt(next.token, permission: next.permission)
+            }
+            Button("Cancel", role: .cancel) { status = "" }
+        } message: {
+            Text("You\u{2019}re connected as \(model.token.map(Self.name(of:)) ?? "another account"). Switching removes that account\u{2019}s local index, AI analyses, and EXIF data from this Mac. Nothing on Flickr changes.")
+        }
     }
 
     private func cancelAndStop() {
@@ -104,18 +120,32 @@ struct ConnectView: View {
         pending = nil
     }
 
-    private func adoptAndRefresh(token: FlickrAccessToken) async {
+    private static func name(of token: FlickrAccessToken) -> String {
+        token.username.isEmpty ? token.userID : token.username
+    }
+
+    private func adoptAndRefresh(token: FlickrAccessToken) async throws {
         status = "Verifying granted permissions…"
         let verifyClient = FlickrClient(app: model.app, token: token, permission: permission)
         let effectivePermission = (try? await verifyClient.checkTokenPermission()) ?? permission
-        model.adopt(token: token, permission: effectivePermission)
+        // Canceling while the permissions were being checked must not connect after all.
+        try Task.checkCancellation()
+        pending?.server?.stop()
+        pending = nil
+        if let current = model.token, current.userID != token.userID {
+            accountSwitch = (token, effectivePermission)
+        } else {
+            adopt(token, permission: effectivePermission)
+        }
+    }
+
+    private func adopt(_ token: FlickrAccessToken, permission: FlickrPermission) {
+        model.adopt(token: token, permission: permission)
         let appModel = model
         // Detach library refresh from sheet lifecycle so dismissing ConnectView does not cancel it.
         Task { @MainActor in
             await appModel.refreshAll()
         }
-        pending?.server?.stop()
-        pending = nil
         dismiss()
     }
 
@@ -138,7 +168,7 @@ struct ConnectView: View {
             if useLoopback {
                 status = "Waiting for you to approve in the browser…"
                 let token = try await AuthService.completeViaLoopback(app: model.app, pending: started)
-                await adoptAndRefresh(token: token)
+                try await adoptAndRefresh(token: token)
             } else {
                 status = "Approve in the browser, then paste the code Flickr shows you."
             }
@@ -163,7 +193,7 @@ struct ConnectView: View {
 
         do {
             let token = try await AuthService.complete(app: model.app, pending: pending, verifier: verifier)
-            await adoptAndRefresh(token: token)
+            try await adoptAndRefresh(token: token)
         } catch is CancellationError {
             status = ""
         } catch {

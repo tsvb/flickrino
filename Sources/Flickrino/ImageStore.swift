@@ -17,7 +17,7 @@ enum PrefetchScope: Hashable, Sendable {
 ///
 /// Key properties:
 /// - **Hardened ephemeral media session** (`HardenedSession.media`, TLS 1.2+, Flickr-only URL & redirect validation,
-///   35 MB bounded responses, ImageIO magic-byte verification prior to disk caching).
+///   size-bounded responses, ImageIO magic-byte verification prior to disk caching).
 /// - **Private disk cache hygiene** (`0o700` directory, `0o600` atomic writes, fixed `.cache` extension,
 ///   non-symlink regular-file checks, off-actor async LRU pruning only on actual writes).
 /// - **Decompression-bomb guard** (rejects images exceeding 20,000 px per side or 100 MP before decoding).
@@ -199,7 +199,7 @@ private actor ImagePipeline {
         let isNativeResolution: Bool
     }
 
-    private struct RawFetchResult: Sendable {
+    struct RawFetchResult: Sendable {
         let data: Data
         let wroteToDisk: Bool
     }
@@ -221,7 +221,11 @@ private actor ImagePipeline {
         var waiters: [UUID: CheckedContinuation<DecodedImage?, Never>]
     }
 
-    private static let maxResponseBytes = 35 * 1024 * 1024 // 35 MB response cap
+    /// Large enough for the originals of high-resolution cameras.
+    private static let maxResponseBytes = 120 * 1024 * 1024
+    /// Bigger files are shown but not kept, so a few originals can't push out the thumbnails.
+    private static let maxCachedFileBytes = 20 * 1024 * 1024
+    private static let bytesBetweenPrunes = 50 * 1024 * 1024
     private static let maxSourceSide = 20_000
     private static let maxSourcePixels: Int64 = 100_000_000 // 100 MP decompression-bomb cap
     private static let mtimeTouchIntervalSeconds: TimeInterval = 86_400 // 1 day
@@ -232,7 +236,7 @@ private actor ImagePipeline {
 
     private var inFlightRaw: [URL: RawFetchEntry] = [:]
     private var inFlightDecode: [DecodeKey: DecodeFetchEntry] = [:]
-    private var writesSinceLastPrune = 0
+    private var bytesSinceLastPrune = 0
     private var isPruning = false
 
     init(diskDirectory: URL) {
@@ -349,7 +353,7 @@ private actor ImagePipeline {
 
     private func completeRaw(url: URL, token: UUID, result: Result<RawFetchResult, Error>) {
         if case let .success(loaded) = result, loaded.wroteToDisk {
-            noteDiskWrite()
+            noteDiskWrite(bytes: loaded.data.count)
         }
         guard let entry = inFlightRaw[url], entry.token == token else { return }
         inFlightRaw[url] = nil
@@ -397,7 +401,7 @@ private actor ImagePipeline {
             }
         }
 
-        writesSinceLastPrune = 0
+        bytesSinceLastPrune = 0
         try? FileManager.default.removeItem(at: diskDirectory)
         try? SecureFileIO.ensurePrivateDirectory(diskDirectory)
     }
@@ -422,10 +426,10 @@ private actor ImagePipeline {
         schedulePruneIfNeeded()
     }
 
-    private func noteDiskWrite() {
-        writesSinceLastPrune += 1
-        if writesSinceLastPrune >= 200 {
-            writesSinceLastPrune = 0
+    private func noteDiskWrite(bytes: Int) {
+        bytesSinceLastPrune += bytes
+        if bytesSinceLastPrune >= Self.bytesBetweenPrunes {
+            bytesSinceLastPrune = 0
             schedulePruneIfNeeded()
         }
     }
@@ -474,7 +478,7 @@ private actor ImagePipeline {
 
         try Task.checkCancellation()
 
-        // 2. Network path: bounded fetch via hardened media session (35 MB ceiling).
+        // 2. Network path: bounded fetch via hardened media session.
         var request = URLRequest(url: url)
         request.cachePolicy = .reloadIgnoringLocalCacheData
         let (data, response) = try await HardenedSession.boundedData(
@@ -514,6 +518,9 @@ private actor ImagePipeline {
         try Task.checkCancellation()
 
         var wroteToDisk = false
+        guard data.count <= maxCachedFileBytes else {
+            return RawFetchResult(data: data, wroteToDisk: false)
+        }
         do {
             try SecureFileIO.writePrivateData(data, to: diskURL)
             wroteToDisk = true

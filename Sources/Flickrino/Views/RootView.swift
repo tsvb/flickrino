@@ -82,15 +82,31 @@ struct RootView: View {
         } message: {
             Text("This cannot be undone. The photos are removed from Flickr entirely, including from every album.")
         }
+        .onChange(of: sheet?.id) { _, id in
+            model.isSheetOpen = id != nil
+        }
         .task {
             await model.loadCredentials()
             if model.isConnected { await model.refreshAll() }
         }
         .onReceive(NotificationCenter.default.publisher(for: .showUpload)) { _ in
-            if model.isConnected && model.canWrite { sheet = .upload }
+            // Replacing an open sheet would cancel what it's doing, such as a backup.
+            if model.isConnected, model.canWrite, sheet == nil { sheet = .upload }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .showExport)) { _ in
+            if model.isConnected, sheet == nil { sheet = .download(nil) }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .showNewAlbum)) { _ in
+            if model.canWrite, model.hasSelection, sheet == nil { sheet = .newAlbum }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .showAddToAlbum)) { _ in
+            if model.canWrite, model.hasSelection, sheet == nil { sheet = .addToAlbum }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .deleteSelection)) { _ in
+            if sheet == nil { requestDeleteSelection() }
         }
         .onReceive(NotificationCenter.default.publisher(for: .showAnalyze)) { _ in
-            if model.isConnected {
+            if model.isConnected, sheet == nil {
                 model.enqueueSelectionInAIQueue(autoStart: false)
             }
         }
@@ -379,15 +395,17 @@ private struct RootBannerOverlay: View {
             HStack(spacing: 10) {
                 Image(systemName: icon(for: banner.kind))
                     .foregroundStyle(tint(for: banner.kind))
+                    .accessibilityHidden(true)
                 Text(banner.message)
                     .textSelection(.enabled)
-                    .lineLimit(3)
+                    .lineLimit(5)
                 Spacer(minLength: 12)
                 Button {
-                    model.banner = nil
+                    model.dismissBanner()
                 } label: {
                     Image(systemName: "xmark.circle.fill")
                 }
+                .accessibilityLabel("Dismiss")
                 .buttonStyle(.plain)
                 .foregroundStyle(.secondary)
             }
@@ -399,10 +417,11 @@ private struct RootBannerOverlay: View {
             .padding(.bottom, 18)
             .transition(.move(edge: .bottom).combined(with: .opacity))
             .task(id: banner.id) {
+                AccessibilityNotification.Announcement(banner.message).post()
                 // Failures stay put until dismissed; the rest fade on their own.
                 guard banner.kind != .failure else { return }
                 try? await Task.sleep(for: .seconds(4))
-                if model.banner?.id == banner.id { model.banner = nil }
+                if model.banner?.id == banner.id { model.dismissBanner() }
             }
         }
     }
@@ -437,6 +456,11 @@ private struct RootBusyOverlay: View {
                     ProgressView()
                 }
                 Text(message).font(.callout)
+                if activity.canStop {
+                    Button(activity.isStopping ? "Stopping…" : "Stop") { activity.stopRuns() }
+                        .disabled(activity.isStopping)
+                        .help("Finish the photos already in progress and leave the rest as they are")
+                }
             }
             .padding(24)
             .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12))

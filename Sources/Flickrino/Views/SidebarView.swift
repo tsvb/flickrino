@@ -472,11 +472,15 @@ struct RenameAlbumSheet: View {
             HStack {
                 Spacer()
                 Button("Cancel") { dismiss() }
+                    .keyboardShortcut(.cancelAction)
                 Button("Save") {
-                    Task { await model.renameAlbum(album, title: title, description: description) }
+                    let newTitle = title == album.title ? nil : title
+                    let newDescription = description == album.description ? nil : description
+                    Task { await model.renameAlbum(album, title: newTitle, description: newDescription) }
                     dismiss()
                 }
                 .buttonStyle(.borderedProminent)
+                .keyboardShortcut(.defaultAction)
                 .disabled(title.trimmingCharacters(in: .whitespaces).isEmpty)
             }
         }
@@ -514,12 +518,14 @@ struct NewAlbumSheet: View {
             HStack {
                 Spacer()
                 Button("Cancel") { dismiss() }
+                    .keyboardShortcut(.cancelAction)
                 Button("Create") {
                     let ids = model.selectedPhotos.map(\.id)
                     Task { await model.createAlbum(title: title, description: description, from: ids) }
                     dismiss()
                 }
                 .buttonStyle(.borderedProminent)
+                .keyboardShortcut(.defaultAction)
                 .disabled(title.trimmingCharacters(in: .whitespaces).isEmpty || model.selection.isEmpty)
             }
         }
@@ -560,6 +566,7 @@ struct AddToAlbumSheet: View {
             HStack {
                 Spacer()
                 Button("Cancel") { dismiss() }
+                    .keyboardShortcut(.cancelAction)
                 Button("Add") {
                     if let id = chosen, let album = model.albums.first(where: { $0.id == id }) {
                         Task { await model.addSelectedToAlbum(album) }
@@ -567,6 +574,7 @@ struct AddToAlbumSheet: View {
                     dismiss()
                 }
                 .buttonStyle(.borderedProminent)
+                .keyboardShortcut(.defaultAction)
                 .disabled(chosen == nil)
             }
         }
@@ -646,6 +654,7 @@ struct SmartViewEditorSheet: View {
             HStack {
                 Spacer()
                 Button("Cancel") { dismiss() }
+                    .keyboardShortcut(.cancelAction)
                 Button(existing == nil ? "Save Smart View" : "Update") {
                     if var updated = existing {
                         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -659,6 +668,7 @@ struct SmartViewEditorSheet: View {
                     dismiss()
                 }
                 .buttonStyle(.borderedProminent)
+                .keyboardShortcut(.defaultAction)
                 .disabled(!workingFilter.isActive && name.trimmingCharacters(in: .whitespaces).isEmpty)
             }
         }

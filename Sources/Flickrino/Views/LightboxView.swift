@@ -277,6 +277,12 @@ struct LightboxView: View {
                     }
                     .transition(.opacity)
                 }
+            } else {
+                VStack(spacing: 14) {
+                    Text("This photo isn\u{2019}t in the current view anymore.")
+                        .foregroundStyle(.white)
+                    Button("Close") { model.closeLightbox() }
+                }
             }
         }
         .focusable()
@@ -592,6 +598,7 @@ struct LightboxView: View {
                         .background(.black.opacity(0.35), in: RoundedRectangle(cornerRadius: 10))
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel("Previous photo")
                 .help("Previous photo (←)")
             }
             Spacer()
@@ -606,6 +613,7 @@ struct LightboxView: View {
                         .background(.black.opacity(0.35), in: RoundedRectangle(cornerRadius: 10))
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel("Next photo")
                 .help("Next photo (→)")
             }
         }
@@ -691,6 +699,7 @@ struct LightboxView: View {
                 }
                 .buttonStyle(.plain)
                 .foregroundStyle(.white.opacity(0.85))
+                .accessibilityLabel("Open on Flickr")
                 .help("Open on Flickr")
             }
 
@@ -701,6 +710,7 @@ struct LightboxView: View {
             }
             .buttonStyle(.plain)
             .foregroundStyle(.white.opacity(0.85))
+            .accessibilityLabel("Toggle overlay")
             .help("Toggle overlay (I)")
 
             Button {
@@ -711,6 +721,7 @@ struct LightboxView: View {
             }
             .buttonStyle(.plain)
             .foregroundStyle(.white.opacity(0.85))
+            .accessibilityLabel("Close")
             .help("Close (Esc)")
         }
         .padding(.horizontal, 16)
@@ -884,7 +895,7 @@ private struct LightboxZoomControls: View {
 
     var body: some View {
         HStack(spacing: 6) {
-            Button { zoom.zoomBy(1 / 1.5) } label: { Image(systemName: "minus.magnifyingglass") }
+            Button { zoom.zoomBy(1 / 1.5) } label: { Image(systemName: "minus.magnifyingglass").accessibilityLabel("Zoom out") }
                 .disabled(zoom.scale <= 1.01)
                 .help("Zoom out (-)")
             Button(zoom.scale <= 1.01 ? "Fit" : "\(Int(zoom.scale * 100))%") { zoom.reset() }
@@ -894,7 +905,7 @@ private struct LightboxZoomControls: View {
                 .font(.caption.monospacedDigit())
                 .foregroundStyle(zoom.scale >= 2.3 ? Color.accentColor : .white.opacity(0.85))
                 .help("Toggle 2.5× sharpness check (1)")
-            Button { zoom.zoomBy(1.5) } label: { Image(systemName: "plus.magnifyingglass") }
+            Button { zoom.zoomBy(1.5) } label: { Image(systemName: "plus.magnifyingglass").accessibilityLabel("Zoom in") }
                 .disabled(zoom.scale >= 5.9)
                 .help("Zoom in (+)")
         }

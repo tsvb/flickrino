@@ -16,9 +16,17 @@ final class ActivityProgressStore {
     var busyMessage: String?
     var progress: Double?
     private(set) var activeRunCount: Int = 0
+    /// Whether anything running can be stopped partway, and whether that was asked for already.
+    private(set) var canStop = false
+    /// Set by the upload and backup sheets while they work, as a sentence to show before quitting.
+    var transfer: String?
+    private(set) var isStopping = false
 
     @ObservationIgnored
-    private var activeRuns: [(id: UUID, label: String)] = []
+    private var activeRuns: [(id: UUID, label: String, stop: StopSignal?)] = []
+    /// Keeps the Mac from going to sleep halfway through a long edit.
+    @ObservationIgnored
+    private var sleepAssertion: (any NSObjectProtocol)?
     @ObservationIgnored
     private var lastProgressUpdate: CFAbsoluteTime = 0
 
@@ -44,10 +52,10 @@ final class ActivityProgressStore {
 
     /// Registers an active `AppModel.run(_:_:)` block so overlapping runs do not
     /// prematurely clear `busyMessage` or `progress` while another run is still active.
-    func beginRun(label: String) -> UUID {
+    func beginRun(label: String, stop: StopSignal? = nil) -> UUID {
         let id = UUID()
-        activeRuns.append((id: id, label: label))
-        activeRunCount = activeRuns.count
+        activeRuns.append((id: id, label: label, stop: stop))
+        activeRunsChanged()
         busyMessage = label
         if activeRunCount == 1 {
             lastProgressUpdate = 0
@@ -61,13 +69,35 @@ final class ActivityProgressStore {
         if let idx = activeRuns.lastIndex(where: { $0.id == id }) {
             activeRuns.remove(at: idx)
         }
-        activeRunCount = activeRuns.count
+        activeRunsChanged()
         if let top = activeRuns.last {
             busyMessage = top.label
         } else {
             busyMessage = nil
             progress = nil
             lastProgressUpdate = 0
+        }
+    }
+
+    /// Asks stoppable work to finish the photos it has started and leave the rest.
+    func stopRuns() {
+        for run in activeRuns { run.stop?.stop() }
+        activeRunsChanged()
+    }
+
+    private func activeRunsChanged() {
+        activeRunCount = activeRuns.count
+        let signals = activeRuns.compactMap(\.stop)
+        canStop = !signals.isEmpty
+        isStopping = !signals.isEmpty && signals.allSatisfy(\.isStopped)
+        if signals.isEmpty, let assertion = sleepAssertion {
+            ProcessInfo.processInfo.endActivity(assertion)
+            sleepAssertion = nil
+        } else if !signals.isEmpty, sleepAssertion == nil {
+            sleepAssertion = ProcessInfo.processInfo.beginActivity(
+                options: .userInitiated,
+                reason: "Editing photos on Flickr"
+            )
         }
     }
 
