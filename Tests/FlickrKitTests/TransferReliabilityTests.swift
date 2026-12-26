@@ -34,7 +34,10 @@ private final class TransferMockProtocol: URLProtocol, @unchecked Sendable {
             return
         }
         do {
-            let (finalURL, status, headers, data) = try handler(url)
+            var (finalURL, status, headers, data) = try handler(url)
+            // An empty value stands for a server that doesn't say how much it will send.
+            if headers["Content-Length"] == nil { headers["Content-Length"] = String(data.count) }
+            if headers["Content-Length"] == "" { headers["Content-Length"] = nil }
             let response = HTTPURLResponse(url: finalURL, statusCode: status, httpVersion: nil, headerFields: headers)!
             client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
             client?.urlProtocol(self, didLoad: data)
@@ -143,7 +146,7 @@ struct TransferReliabilityTests {
             ) { _ in }
             #expect(summary.failures.isEmpty)
             let names = try FileManager.default.contentsOfDirectory(atPath: folder.path)
-            #expect(names.count == 2)
+            #expect(names.filter { !$0.hasPrefix(".") }.count == 2)
 
             let results = await Downloader(client: client).download(photos: [photo], size: .original, into: folder) { _, _, _ in }
             #expect(results.first?.error == nil)
@@ -228,6 +231,127 @@ struct TransferReliabilityTests {
             }
             let names = try FileManager.default.contentsOfDirectory(atPath: folder.path)
             #expect(names.isEmpty)
+        }
+    }
+
+    // MARK: - Uploads
+
+    @Test("Only a clear answer from Flickr settles an upload; anything else may have arrived")
+    func uploadOutcomes() async throws {
+        let answers: [String: (Int, String)] = [
+            "rejected": (200, #"<rsp stat="fail"><err code="5" msg="Filetype was not recognized"/></rsp>"#),
+            "limit": (200, #"<rsp stat="fail"><err code="6" msg="User exceeded upload limit"/></rsp>"#),
+            "refused": (401, "no"), "busy": (502, "bad gateway"), "garbled": (200, "<html>"), "empty": (200, #"<rsp stat="ok"/>"#),
+        ]
+        try await withFolder { folder in
+            let file = folder.appendingPathComponent("a.jpg")
+            try Data("x".utf8).write(to: file)
+            for (name, answer) in answers {
+                var client = TransferMockProtocol.makeClient { ($0, answer.0, [:], Data(answer.1.utf8)) }
+                client.permission = .write
+                let error = await #expect(throws: (any Error).self) { try await client.upload(fileURL: file, options: UploadOptions()) }
+                switch error {
+                case UploadError.unconfirmed?: #expect(["busy", "garbled", "empty"].contains(name), "\(name)")
+                case TransferProblem.uploadLimitReached?: #expect(name == "limit")
+                default: #expect(["rejected", "refused"].contains(name), "\(name)")
+                }
+            }
+        }
+    }
+
+    @Test("An upload that broke off arrived only if all of it was sent")
+    func interruptedUploads() {
+        func arrived(_ error: any Error, _ sent: Int64, _ expected: Int64) -> Bool {
+            FlickrClient.mayHaveArrived(after: error, sent: sent, expected: expected)
+        }
+        #expect(arrived(URLError(.cancelled), 100, 100))
+        #expect(arrived(URLError(.timedOut), 100, 100))
+        #expect(!arrived(URLError(.cancelled), 99, 100))
+        #expect(!arrived(URLError(.networkConnectionLost), 99, 100))
+        // The system doesn't always say how much it sent.
+        #expect(arrived(URLError(.networkConnectionLost), 0, 0))
+        #expect(!arrived(URLError(.notConnectedToInternet), 0, 0))
+        #expect(!arrived(URLError(.cancelled), 0, 0))
+    }
+
+    @Test("A file that changes while it is being read is not uploaded")
+    func fileChangesDuringUpload() async throws {
+        try await withFolder { folder in
+            let file = folder.appendingPathComponent("a.jpg")
+            try Data(count: 600_000).write(to: file)
+            func write(_ onChunk: @escaping () -> Void) throws {
+                let body = folder.appendingPathComponent(UUID().uuidString)
+                try FlickrClient.writeMultipartBody(to: body, boundary: "b", fields: [:], fileURL: file) { onChunk(); return false }
+                #expect(try Data(contentsOf: body).count > 600_000)
+            }
+            try write {}
+            #expect(throws: UploadError.self) {
+                try write {
+                    let handle = try? FileHandle(forWritingTo: file)
+                    _ = try? handle?.seekToEnd()
+                    try? handle?.write(contentsOf: Data([1]))
+                    try? handle?.close()
+                }
+            }
+        }
+    }
+
+    @Test("An unconfirmed upload is matched only by a photo that agrees on everything known about it")
+    func findsUnconfirmedUploads() async throws {
+        let now = Date()
+        func entry(_ id: String, title: String = "Lake", media: String = "photo", width: Int = 300, height: Int = 200, age: TimeInterval = 0) -> String {
+            #"{"id":"\#(id)","title":"\#(title)","media":"\#(media)","o_width":\#(width),"o_height":\#(height),"dateupload":"\#(Int(now.timeIntervalSince1970 - age))"}"#
+        }
+        let list = Mutex((entries: [String](), total: 0))
+        let client = TransferMockProtocol.makeClient { url in
+            let (entries, total) = list.withLock { ($0.entries, $0.total) }
+            let body = #"{"stat":"ok","photos":{"page":1,"pages":1,"total":\#(total),"photo":[\#(entries.joined(separator: ","))]}}"#
+            return (url, 200, [:], Data(body.utf8))
+        }
+        try await withFolder { folder in
+            let file = folder.appendingPathComponent("Lake.jpg")
+            try jpeg(width: 200, height: 300).write(to: file)
+            func find(_ entries: String..., total: Int? = nil, excluding: Set<String> = []) async throws -> String? {
+                list.withLock { $0 = (entries, total ?? entries.count) }
+                return try await client.findUpload(
+                    of: file, title: " Lake ", isVideo: false, startedAt: now, endedAt: now, excluding: excluding
+                )
+            }
+            #expect(try await find(
+                entry("1", title: "Hill"), entry("2", media: "video"), entry("3", width: 640), entry("4", age: 3_600), entry("5")
+            ) == "5")
+            #expect(try await find(entry("5"), excluding: ["5"]) == nil)
+            #expect(try await find() == nil)
+            // A list with gaps can't show that the photo is missing.
+            await #expect(throws: FlickrError.self) { try await find(entry("1", title: "Hill"), total: 3) }
+        }
+    }
+
+    @Test("A scan says what it left out and why")
+    func scanCountsSkippedFiles() async throws {
+        try await withFolder { folder in
+            func write(_ path: String, bytes: Int = 10) throws {
+                let url = folder.appendingPathComponent(path)
+                try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try Data(count: bytes).write(to: url)
+            }
+            for name in ["a.jpg", "b.jpg", ".hidden.txt", "notes.txt", "Album.app/c.jpg", "x/y/deep.jpg", "locked/d.jpg"] { try write(name) }
+            try write("empty.jpg", bytes: 0)
+            try write("big.jpg", bytes: 1_000)
+            try FileManager.default.createSymbolicLink(
+                at: folder.appendingPathComponent("link.jpg"), withDestinationURL: folder.appendingPathComponent("a.jpg")
+            )
+            let locked = folder.appendingPathComponent("locked").path
+            try FileManager.default.setAttributes([.posixPermissions: 0], ofItemAtPath: locked)
+            defer { try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: locked) }
+
+            let scan = UploadScanner.scanCountingSkips(urls: [folder], maxDepth: 2, maxPhotoBytes: 500)
+            #expect(scan.files.map(\.url.lastPathComponent) == ["a.jpg", "b.jpg"])
+            #expect(scan.skipped == [.tooLarge: 1, .unsupported: 2, .empty: 1, .unreadable: 1, .link: 1, .tooDeep: 1])
+            #expect(UploadScan.summary(of: [.unsupported: 9, .tooLarge: 3]) == "12 skipped: 3 too large, 9 unsupported.")
+
+            let capped = UploadScanner.scanCountingSkips(urls: [folder], maxFiles: 1, maxPhotoBytes: 500)
+            #expect(capped.files.count == 1 && capped.skipped[.overLimit] == 2)
         }
     }
 

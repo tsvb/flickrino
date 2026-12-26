@@ -121,6 +121,8 @@ struct UploadSheet: View {
         var pendingCount = 0
         var totalBytes: Int64 = 0
         var flaggedDuplicateCount = 0
+        var unconfirmedCount = 0
+        var missedAlbumCount = 0
 
         var formattedSize: String {
             ByteCountFormatter.string(fromByteCount: totalBytes, countStyle: .file)
@@ -149,8 +151,10 @@ struct UploadSheet: View {
             switch item.state {
             case .done:
                 summary.completedCount += 1
-            case .waiting, .failed:
+                if item.missedAlbum != nil { summary.missedAlbumCount += 1 }
+            case .waiting, .failed, .unconfirmed:
                 summary.pendingCount += 1
+                if case .unconfirmed = item.state { summary.unconfirmedCount += 1 }
                 if item.hasPotentialDuplicate {
                     summary.flaggedDuplicateCount += 1
                 }
@@ -210,21 +214,28 @@ struct UploadSheet: View {
                     Spacer()
                 }
             } else if summary.flaggedDuplicateCount > 0 {
-                HStack(spacing: 8) {
-                    Image(systemName: "exclamationmark.triangle.fill")
-                        .foregroundStyle(.orange)
-                    Text("\(summary.flaggedDuplicateCount) staged file\(summary.flaggedDuplicateCount == 1 ? "" : "s") may already exist in your Flickr library.")
-                        .font(.caption.weight(.medium))
-                    Spacer()
-                    if !isUploading {
-                        Button("Skip Duplicates") { queue.removeDuplicates() }
-                        .controlSize(.mini)
-                    }
+                notice("\(summary.flaggedDuplicateCount) staged file\(summary.flaggedDuplicateCount == 1 ? "" : "s") may already exist in your Flickr library.") {
+                    Button("Skip Duplicates") { queue.removeDuplicates() }
                 }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 6)
-                .background(Color.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 8))
-                .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Color.orange.opacity(0.35), lineWidth: 1))
+            }
+
+            if let stopReason = queue.stopReason, !isUploading {
+                notice("The upload stopped early. \(stopReason)") { EmptyView() }
+            }
+
+            if summary.unconfirmedCount > 0, !isUploading {
+                notice("Flickr didn\u{2019}t confirm \(summary.unconfirmedCount) file\(summary.unconfirmedCount == 1 ? "" : "s"). Uploading again looks for \(summary.unconfirmedCount == 1 ? "it" : "them") there first, so nothing is sent twice.") {
+                    EmptyView()
+                }
+            }
+
+            if summary.missedAlbumCount > 0, !isUploading {
+                notice("\(summary.missedAlbumCount) uploaded photo\(summary.missedAlbumCount == 1 ? " isn\u{2019}t" : "s aren\u{2019}t") in the album yet.") {
+                    Button("Add to Album Again") {
+                        uploadTask = Task { await queue.retryMissedAlbums(model: model) }
+                    }
+                    .disabled(!model.canWrite)
+                }
             }
 
             if !items.isEmpty {
@@ -359,6 +370,23 @@ struct UploadSheet: View {
         }
     }
 
+    private func notice(_ text: String, @ViewBuilder action: () -> some View) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .foregroundStyle(.orange)
+            Text(text)
+                .font(.caption.weight(.medium))
+            Spacer()
+            if !isUploading {
+                action().controlSize(.mini)
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+        .background(Color.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 8))
+        .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Color.orange.opacity(0.35), lineWidth: 1))
+    }
+
     private var dropZone: some View {
         RoundedRectangle(cornerRadius: 10)
             .strokeBorder(style: StrokeStyle(lineWidth: 2, dash: [6]))
@@ -450,6 +478,19 @@ private struct UploadQueueRow: View {
         ByteCountFormatter.string(fromByteCount: item.fileSize, countStyle: .file)
     }
 
+    private var problem: (label: String, detail: String)? {
+        switch item.state {
+        case let .failed(message):
+            (message, message)
+        case .unconfirmed:
+            ("Not confirmed", "The connection ended before Flickr answered, so this file may or may not be there. Uploading again looks for it first.")
+        case .done:
+            item.missedAlbum.map { ("Not added to the album", $0.reason) }
+        case .waiting, .uploading:
+            nil
+        }
+    }
+
     var body: some View {
         HStack(alignment: .top, spacing: 10) {
             LocalFileThumbnail(url: item.url, isVideo: item.isVideo)
@@ -501,12 +542,12 @@ private struct UploadQueueRow: View {
                         }
                     }
                     Spacer(minLength: 4)
-                    if case let .failed(message) = item.state {
-                        Text(message)
+                    if let (label, detail) = problem {
+                        Text(label)
                             .font(.caption)
                             .foregroundStyle(.orange)
                             .lineLimit(1)
-                            .help(message)
+                            .help(detail)
                     }
                     if !isUploading {
                         Button(action: onRemove) {
@@ -549,6 +590,8 @@ private struct UploadQueueRow: View {
             Image(systemName: "checkmark.circle.fill").foregroundStyle(.green)
         case .failed:
             Image(systemName: "exclamationmark.circle.fill").foregroundStyle(.orange)
+        case .unconfirmed:
+            Image(systemName: "questionmark.circle.fill").foregroundStyle(.orange)
         }
     }
 }

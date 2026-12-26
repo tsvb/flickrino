@@ -17,6 +17,45 @@ public struct ScannedUploadFile: Hashable, Sendable {
     }
 }
 
+/// What a scan found, and what it left out.
+public struct UploadScan: Sendable {
+    public enum SkipReason: CaseIterable, Sendable {
+        case tooLarge
+        case unsupported
+        case empty
+        case unreadable
+        case link
+        case tooDeep
+        case overLimit
+
+        public var label: String {
+            switch self {
+            case .tooLarge: "too large"
+            case .unsupported: "unsupported"
+            case .empty: "empty"
+            case .unreadable: "unreadable"
+            case .link: "links"
+            case .tooDeep: "in folders nested too deep"
+            case .overLimit: "over the limit for one scan"
+            }
+        }
+    }
+
+    public var files: [ScannedUploadFile] = []
+    /// Counts of what was left out. A folder that couldn't be opened counts as one.
+    /// Hidden files and files already in the list are not mentioned.
+    public var skipped: [SkipReason: Int] = [:]
+
+    /// For example "12 skipped: 3 too large, 9 unsupported." Nil if nothing was.
+    public static func summary(of skipped: [SkipReason: Int]) -> String? {
+        let parts = SkipReason.allCases.compactMap { reason in
+            skipped[reason].map { "\($0.formatted()) \(reason.label)" }
+        }
+        guard !parts.isEmpty else { return nil }
+        return "\(skipped.values.reduce(0, +).formatted()) skipped: \(parts.joined(separator: ", "))."
+    }
+}
+
 /// Recursively discovers Flickr-compatible photos and videos from dropped files or folders.
 public enum UploadScanner {
     public static let supportedImageExtensions: Set<String> = [
@@ -81,9 +120,27 @@ public enum UploadScanner {
         maxPhotoBytes: Int64 = 200 * 1024 * 1024,
         maxVideoBytes: Int64 = 1_024 * 1024 * 1024
     ) -> [ScannedUploadFile] {
+        scanCountingSkips(
+            urls: urls, excluding: existingURLs, maxDepth: maxDepth, maxFiles: maxFiles,
+            maxPhotoBytes: maxPhotoBytes, maxVideoBytes: maxVideoBytes
+        ).files
+    }
+
+    /// The same as `scan`, along with how many files were left out and why.
+    public static func scanCountingSkips(
+        urls: [URL],
+        excluding existingURLs: Set<URL> = [],
+        maxDepth: Int = 16,
+        maxFiles: Int = 50_000,
+        maxPhotoBytes: Int64 = 200 * 1024 * 1024,
+        maxVideoBytes: Int64 = 1_024 * 1024 * 1024
+    ) -> UploadScan {
         let clampedMaxDepth = max(1, maxDepth)
         let clampedMaxFiles = max(0, maxFiles)
-        guard clampedMaxFiles > 0 else { return [] }
+        guard clampedMaxFiles > 0 else { return UploadScan() }
+
+        var skipped: [UploadScan.SkipReason: Int] = [:]
+        func skip(_ reason: UploadScan.SkipReason) { skipped[reason, default: 0] += 1 }
 
         let fm = FileManager.default
         let resourceKeys: Set<URLResourceKey> = [
@@ -128,13 +185,13 @@ public enum UploadScanner {
         var results: [ScannedUploadFile] = []
 
         for rawURL in urls {
-            if Task.isCancelled || results.count >= clampedMaxFiles { break }
-            guard rawURL.isFileURL else { continue }
+            if Task.isCancelled { break }
+            guard rawURL.isFileURL else { skip(.unsupported); continue }
 
             // Read resource values BEFORE calling `.standardizedFileURL` to preserve cached stat metadata
             // and inspect whether the leaf entry itself is a symlink.
-            guard let values = try? rawURL.resourceValues(forKeys: resourceKeys) else { continue }
-            guard values.isSymbolicLink != true else { continue }
+            guard let values = try? rawURL.resourceValues(forKeys: resourceKeys) else { skip(.unreadable); continue }
+            guard values.isSymbolicLink != true else { skip(.link); continue }
 
             let isDirectory = values.isDirectory ?? false
             let isPackage = values.isPackage ?? false
@@ -147,18 +204,24 @@ public enum UploadScanner {
                 guard let enumerator = fm.enumerator(
                     at: canonicalRoot,
                     includingPropertiesForKeys: enumKeys,
-                    options: [.skipsHiddenFiles, .skipsPackageDescendants]
-                ) else { continue }
+                    options: [.skipsHiddenFiles, .skipsPackageDescendants],
+                    errorHandler: { _, _ in
+                        skip(.unreadable)
+                        return true
+                    }
+                ) else { skip(.unreadable); continue }
 
                 var folderMatches: [ScannedUploadFile] = []
                 for case let childURL as URL in enumerator {
-                    if Task.isCancelled || (results.count + folderMatches.count) >= clampedMaxFiles {
-                        break
-                    }
+                    if Task.isCancelled { break }
                     // Read prefetched resource values BEFORE standardizing or resolving paths.
-                    guard let childVals = try? childURL.resourceValues(forKeys: resourceKeys) else { continue }
+                    guard let childVals = try? childURL.resourceValues(forKeys: resourceKeys) else {
+                        skip(.unreadable)
+                        continue
+                    }
 
                     if childVals.isSymbolicLink == true {
+                        skip(.link)
                         if childVals.isDirectory == true {
                             enumerator.skipDescendants()
                         }
@@ -166,26 +229,32 @@ public enum UploadScanner {
                     }
 
                     if childVals.isDirectory == true {
-                        if childVals.isPackage == true || enumerator.level >= clampedMaxDepth {
+                        if childVals.isPackage == true {
+                            skip(.unsupported)
+                            enumerator.skipDescendants()
+                        } else if enumerator.level >= clampedMaxDepth {
+                            skip(.tooDeep)
                             enumerator.skipDescendants()
                         }
                         continue
                     }
 
-                    guard enumerator.level <= clampedMaxDepth else { continue }
-                    guard childVals.isRegularFile == true else { continue }
+                    guard enumerator.level <= clampedMaxDepth else { skip(.tooDeep); continue }
+                    guard childVals.isRegularFile == true else { skip(.unsupported); continue }
 
                     let kind = classify(childURL)
-                    guard kind.supported else { continue }
+                    guard kind.supported else { skip(.unsupported); continue }
 
                     let fileSize = Int64(childVals.fileSize ?? 0)
                     let sizeLimit = kind.isVideo ? maxVideoBytes : maxPhotoBytes
-                    guard fileSize > 0, fileSize <= sizeLimit else { continue }
+                    guard fileSize > 0 else { skip(.empty); continue }
+                    guard fileSize <= sizeLimit else { skip(.tooLarge); continue }
 
                     let canonicalChild = childURL.resolvingSymlinksInPath().standardizedFileURL
-                    guard SecureFileIO.isContained(canonicalChild, inside: canonicalRoot) else { continue }
+                    guard SecureFileIO.isContained(canonicalChild, inside: canonicalRoot) else { skip(.link); continue }
 
                     let resID = childVals.fileResourceIdentifier as? NSObject
+                    guard (results.count + folderMatches.count) < clampedMaxFiles else { skip(.overLimit); continue }
                     guard recordUnique(canonicalPath: canonicalChild.path, resourceID: resID) else { continue }
 
                     let relDir = relativeFolderLabel(
@@ -205,17 +274,19 @@ public enum UploadScanner {
                 }
                 results.append(contentsOf: folderMatches)
             } else {
-                guard !isDirectory, values.isRegularFile == true else { continue }
+                guard !isDirectory, values.isRegularFile == true else { skip(.unsupported); continue }
 
                 let kind = classify(rawURL)
-                guard kind.supported else { continue }
+                guard kind.supported else { skip(.unsupported); continue }
 
                 let fileSize = Int64(values.fileSize ?? 0)
                 let sizeLimit = kind.isVideo ? maxVideoBytes : maxPhotoBytes
-                guard fileSize > 0, fileSize <= sizeLimit else { continue }
+                guard fileSize > 0 else { skip(.empty); continue }
+                guard fileSize <= sizeLimit else { skip(.tooLarge); continue }
 
                 let canonical = rawURL.resolvingSymlinksInPath().standardizedFileURL
                 let resID = values.fileResourceIdentifier as? NSObject
+                guard results.count < clampedMaxFiles else { skip(.overLimit); continue }
                 guard recordUnique(canonicalPath: canonical.path, resourceID: resID) else { continue }
 
                 results.append(ScannedUploadFile(
@@ -227,7 +298,7 @@ public enum UploadScanner {
             }
         }
 
-        return results
+        return UploadScan(files: results, skipped: skipped)
     }
 
     private static func relativeFolderLabel(for fileURL: URL, rootPath: String, rootName: String) -> String {

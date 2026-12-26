@@ -142,6 +142,7 @@ final class AppModel {
 
     let activity = ActivityProgressStore()
     let syncStatus = SyncStatusStore()
+    @ObservationIgnored let transfers = TransferActivity()
     let mutationCoordinator = PhotoMutationCoordinator()
 
     // MARK: Credentials
@@ -1126,6 +1127,7 @@ final class AppModel {
         // see `isConnected == false` and skip touching SQLite/stats during cleanup.
         token = nil
         permission = .read
+        transfers.stopAll()
 
         // Cancel every in-flight mutation, write-through SQLite task, sync, refresh, and background job.
         let previousTracked = Array(trackedMutationTasks.values)

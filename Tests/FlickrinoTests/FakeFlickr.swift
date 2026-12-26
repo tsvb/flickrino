@@ -26,6 +26,8 @@ final class FakeFlickr: Sendable {
         /// Changes when the file is replaced or rotated, and shows up in the photo's addresses.
         var secret = "x"
         var file = Data("original".utf8)
+        /// Set for uploads, which can then be listed by date.
+        var uploaded: Date?
     }
 
     struct RemoteAlbum {
@@ -95,7 +97,8 @@ final class FakeFlickr: Sendable {
                     description: form.fields["description"] ?? "",
                     tags: Self.split(form.fields["tags"] ?? ""),
                     isPublic: form.fields["is_public"] == "1",
-                    file: form.file
+                    file: form.file,
+                    uploaded: Date()
                 )
                 state.recent.append(id)
                 return .data(Data(#"<rsp stat="ok"><photoid>\#(id)</photoid></rsp>"#.utf8), type: "text/xml")
@@ -138,7 +141,9 @@ final class FakeFlickr: Sendable {
 
         switch parameters["method"] ?? "" {
         case "flickr.people.getPhotos":
-            let ids = state.photos.keys.sorted { $0.localizedStandardCompare($1) == .orderedAscending }
+            let earliest = parameters["min_upload_date"].flatMap(TimeInterval.init).map(Date.init(timeIntervalSince1970:))
+            let ids = state.photos.filter { photo in earliest.map { photo.value.uploaded ?? .distantPast >= $0 } ?? true }
+                .keys.sorted { $0.localizedStandardCompare($1) == .orderedAscending }
             return Self.json(["stat": "ok", "photos": Self.page(ids, parameters, state)])
         case "flickr.photos.recentlyUpdated":
             return Self.json(["stat": "ok", "photos": Self.page(state.recent, parameters, state)])
@@ -334,7 +339,8 @@ final class FakeFlickrProtocol: URLProtocol, @unchecked Sendable {
             client?.urlProtocol(self, didFailWithError: URLError(.networkConnectionLost))
             return
         }
-        let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": type])!
+        let headers = ["Content-Type": type, "Content-Length": String(data.count)]
+        let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: headers)!
         client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
         client?.urlProtocol(self, didLoad: data)
         client?.urlProtocolDidFinishLoading(self)

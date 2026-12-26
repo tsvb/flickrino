@@ -13,11 +13,12 @@ struct UploadQueueTests {
     private func stage(
         _ names: [String],
         in folder: URL,
+        settleTime: TimeInterval = 0,
         model: AppModel
     ) async throws -> UploadQueue {
         let urls = names.map { folder.appendingPathComponent($0) }
         for url in urls { try Data("bytes of \(url.lastPathComponent)".utf8).write(to: url) }
-        let queue = UploadQueue()
+        let queue = UploadQueue(settleTime: settleTime, reconnectPatience: .zero)
         queue.add(urls, model: model)
         try await finishStaging(queue)
         try #require(queue.items.count == names.count)
@@ -131,7 +132,171 @@ struct UploadQueueTests {
         }
     }
 
+    @Test("Adding to the album again repeats only that step, and a photo that is already in it counts as added")
+    func retriesAlbumOnly() async throws {
+        let server = FakeFlickr([:], albums: [.init(id: "a1", title: "Trip", photoIDs: [])])
+        let model = makeModel(server)
+        try await withTemporaryFolder { folder in
+            let queue = try await stage(["a.jpg", "b.jpg", "c.jpg"], in: folder, model: model)
+            server.state.withLock {
+                $0.failing = ["flickr.photosets.addPhoto:1001"]
+                $0.dropped = ["flickr.photosets.addPhoto:1002"]
+            }
+            await upload(queue, model: model, albumID: "a1")
+            #expect(queue.items.map { $0.missedAlbum?.id } == ["a1", "a1", nil])
+
+            server.state.withLock { $0.dropped = [] }
+            await queue.retryMissedAlbums(model: model)
+            #expect(queue.items.map { $0.missedAlbum?.id } == ["a1", nil, nil])
+            #expect(model.banner?.message == "1 photo still couldn\u{2019}t be added to the album.")
+
+            server.state.withLock { $0.failing = []; $0.dropped = []; $0.requests = [] }
+            await queue.retryMissedAlbums(model: model)
+            #expect(queue.items.allSatisfy { $0.missedAlbum == nil })
+            #expect(server.requestCount("flickr.photosets.addPhoto") == 1 && server.requestCount("upload") == 0)
+            #expect(Set(server.state.withLock { $0.albums[0].photoIDs }) == ["1001", "1002", "1003"])
+            #expect(model.banner?.message == "Added 1 photo to the album.")
+        }
+    }
+
+    // MARK: Lost Answers
+
+    private func isUnconfirmed(_ item: UploadItem) -> Bool {
+        if case .unconfirmed = item.state { return true } else { return false }
+    }
+
+    @Test("If only Flickr's answer was lost, the photo is found there and still joins the album")
+    func findsLostUpload() async throws {
+        let server = FakeFlickr([:], albums: [.init(id: "a1", title: "Trip", photoIDs: [])])
+        let model = makeModel(server)
+        try await withTemporaryFolder { folder in
+            let queue = try await stage(["a.jpg", "b.jpg", "c.jpg"], in: folder, model: model)
+            server.state.withLock { $0.dropped = ["upload:b"] }
+            await upload(queue, model: model, albumID: "a1")
+
+            #expect(queue.items.map(\.state) == ["1001", "1002", "1003"].map { .done(photoID: $0) })
+            #expect(Set(server.state.withLock { $0.albums[0].photoIDs }) == ["1001", "1002", "1003"])
+            #expect(server.requestCount("upload") == 3)
+            #expect(model.banner?.message == "Uploaded 3 files.")
+        }
+    }
+
+    @Test("A file Flickr didn't confirm is never sent again until Flickr says it isn't there", arguments: [true, false])
+    func unconfirmedUpload(arrived: Bool) async throws {
+        let server = FakeFlickr([:])
+        let model = makeModel(server)
+        try await withTemporaryFolder { folder in
+            let queue = try await stage(["a.jpg", "b.jpg"], in: folder, model: model)
+            server.state.withLock { $0.dropped = ["upload:a"]; $0.failing = ["flickr.people.getPhotos"] }
+            let canClose = await upload(queue, model: model, sendToAIQueue: true)
+            #expect(!canClose)
+            #expect(queue.items.map(isUnconfirmed) == [true, false])
+            #expect(model.banner?.message.hasPrefix("Uploaded 1, 1 not confirmed. Upload again to look for it") == true)
+            #expect(model.banner?.kind == .failure)
+
+            // Flickr can't be asked yet.
+            server.state.withLock { $0.dropped = [] }
+            await upload(queue, model: model)
+            #expect(isUnconfirmed(queue.items[0]))
+            #expect(server.requestCount("upload:a") == 1)
+
+            server.state.withLock {
+                $0.failing = []
+                if !arrived { $0.photos["1001"] = nil }
+            }
+            // Edits made since don't hide what was sent before.
+            queue.items[0].customTitle = "New Title"
+            await upload(queue, model: model)
+            #expect(queue.items[0].state == .done(photoID: arrived ? "1001" : "1003"))
+            #expect(server.requestCount("upload") == (arrived ? 2 : 3))
+            #expect(server.state.withLock { $0.photos.count } == 2)
+        }
+    }
+
+    @Test("Flickr gets time to finish with a file before it is sent again")
+    func waitsForFlickrToFinish() async throws {
+        let server = FakeFlickr([:])
+        let model = makeModel(server)
+        try await withTemporaryFolder { folder in
+            let queue = try await stage(["a.jpg"], in: folder, settleTime: 1.5, model: model)
+            server.state.withLock { $0.dropped = ["upload"] }
+            // Still being processed when the run ends.
+            server.state.withLock { $0.failing = ["flickr.people.getPhotos"] }
+            await upload(queue, model: model)
+            #expect(isUnconfirmed(queue.items[0]))
+
+            let photo = server.state.withLock { state in
+                state.failing = []; state.dropped = []; state.requests = []
+                return state.photos.removeValue(forKey: "1001")
+            }
+            let task = Task { await upload(queue, model: model) }
+            try await eventually("the first look finds nothing") { server.requestCount("flickr.people.getPhotos") == 1 }
+            server.state.withLock { $0.photos["1001"] = photo }
+            _ = await task.value
+            #expect(queue.items[0].state == .done(photoID: "1001"))
+            #expect(server.requestCount("upload") == 0)
+        }
+    }
+
+    @Test("When the connection is down, the upload stops after a few files and leaves the rest waiting")
+    func stopsWithoutConnection() async throws {
+        let server = FakeFlickr([:])
+        let model = makeModel(server)
+        try await withTemporaryFolder { folder in
+            let queue = try await stage(["a.jpg", "b.jpg", "c.jpg", "d.jpg", "e.jpg"], in: folder, model: model)
+            server.state.withLock { $0.dropped = ["upload", "flickr.test.login", "flickr.people.getPhotos"] }
+            await upload(queue, model: model)
+            #expect(server.requestCount("upload") == 3)
+            #expect(queue.items.map(isUnconfirmed) == [true, true, true, false, false])
+            #expect(queue.items[3].state == .waiting && queue.items[4].state == .waiting)
+            #expect(queue.stopReason != nil)
+            #expect(model.banner?.message.hasPrefix("Upload stopped. ") == true)
+
+            server.state.withLock { $0.dropped = [] }
+            await upload(queue, model: model)
+            #expect(queue.items.allSatisfy(isDone) && queue.stopReason == nil)
+            #expect(server.requestCount("upload") == 5)
+        }
+    }
+
     // MARK: Stopping
+
+    @Test("Stopping while the last photo joins its album still says the upload was stopped")
+    func stopDuringLastAlbumStep() async throws {
+        let server = FakeFlickr([:], albums: [.init(id: "a1", title: "Trip", photoIDs: [])])
+        let model = makeModel(server)
+        try await withTemporaryFolder { folder in
+            let queue = try await stage(["a.jpg"], in: folder, model: model)
+            let running = Mutex<Task<Bool, Never>?>(nil)
+            server.state.withLock {
+                $0.onRequest = { if $0 == "flickr.photosets.addPhoto:1001" { running.withLock { $0?.cancel() } } }
+            }
+            let task = Task { await upload(queue, model: model, albumID: "a1", sendToAIQueue: true) }
+            running.withLock { $0 = task }
+            #expect(await task.value == false)
+            #expect(model.visionQueue.items.isEmpty)
+            #expect(model.banner?.message.hasPrefix("Upload stopped.") == true)
+        }
+    }
+
+    @Test("Signing out stops an upload")
+    func signingOutStops() async throws {
+        let server = FakeFlickr([:])
+        let model = makeModel(server)
+        try await withTemporaryFolder { folder in
+            let queue = try await stage(["a.jpg", "b.jpg", "c.jpg"], in: folder, model: model)
+            server.state.withLock { $0.held = ["upload:b"] }
+            // Not in a task the sheet could cancel.
+            let task = Task { await upload(queue, model: model) }
+            try await eventually("b is uploading") { server.requests.contains("upload:b") }
+            model.token = nil
+            model.transfers.stopAll()
+            _ = await task.value
+            #expect(!queue.isUploading)
+            #expect(!server.requests.contains("upload:c"))
+            #expect(queue.items[2].state == .waiting)
+        }
+    }
 
     @Test("Stopping leaves the interrupted file and the rest waiting, not failed")
     func stopLeavesFilesWaiting() async throws {
@@ -245,7 +410,7 @@ struct UploadQueueTests {
             queue.add([trip], model: model)
             try await finishStaging(queue)
             #expect(queue.items.count == 2)
-            #expect(queue.scanNote == "No new supported photos or videos found.")
+            #expect(queue.scanNote == "No new supported photos or videos found. 1 skipped: 1 unsupported.")
         }
     }
 
