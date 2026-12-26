@@ -106,6 +106,54 @@ struct LibrarySyncTests {
         #expect(relaunched.photos.count == 6)
     }
 
+    @Test("An album that can't be read is mentioned, and the rest of the library still updates")
+    func unreadableAlbum() async throws {
+        let server = FakeFlickr(library(1...3), albums: [.init(id: "a1", title: "Trip", photoIDs: ["1"])])
+        let model = try await makeSyncedModel(server)
+        server.state.withLock {
+            $0.photos["9"] = .init(title: "New")
+            $0.recent = ["9"]
+            $0.albums[0].photoIDs = ["1", "9"]
+            $0.failing = ["flickr.photosets.getPhotos:a1"]
+        }
+
+        model.startIndexSync()
+        try await finishSync(model)
+        #expect(shownIDs(model) == ["1", "2", "3", "9"])
+        #expect(model.banner?.kind == .failure)
+        #expect(model.banner?.message.contains("1 album couldn't be read") == true)
+    }
+
+    @Test("A sync that knows of photos it could not fetch stops the library from counting as complete")
+    func knownGap() async throws {
+        let server = FakeFlickr(library(1...3))
+        let model = try await makeSyncedModel(server)
+        server.state.withLock {
+            $0.photos["4"] = .init(title: "Never listed as recent")
+            $0.pageSize = 2
+            $0.failing = ["flickr.people.getPhotos:2"]
+        }
+
+        model.startIndexSync()
+        try await finishSync(model)
+        #expect(model.banner?.kind == .failure)
+        #expect(model.isLocalIndexReady && !model.isLocalIndexComplete)
+    }
+
+    @Test("A damaged index is rebuilt from Flickr, and the user is told")
+    func damagedIndex() async throws {
+        try await withTemporaryFolder { folder in
+            let url = folder.appendingPathComponent("library.sqlite")
+            try Data(repeating: 0x5A, count: 8_192).write(to: url)
+            let model = makeModel(FakeFlickr(library(1...3)), index: LibraryIndex(fileURL: url))
+
+            await model.refreshAll()
+            try await finishSync(model)
+            #expect(shownIDs(model) == ["1", "2", "3"])
+            #expect(model.banner?.message.contains("was damaged") == true)
+        }
+    }
+
     @Test("When nothing could be indexed, the grid still loads straight from Flickr")
     func fallsBackToLiveLoading() async throws {
         let server = FakeFlickr(library(1...3))

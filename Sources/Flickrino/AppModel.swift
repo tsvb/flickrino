@@ -1408,12 +1408,21 @@ final class AppModel {
                         "The library index on this Mac was damaged, so it was rebuilt from Flickr. AI results saved only on this Mac could not be carried over. The damaged file was kept as \(damagedCopy.lastPathComponent).",
                         kind: .failure
                     )
+                } else if stats.staleAlbumCount > 0 {
+                    let count = stats.staleAlbumCount
+                    self.report(
+                        "Photos are up to date, but \(count.formatted()) album\(count == 1 ? "" : "s") couldn't be read from Flickr and may be out of date. Refresh to try again.",
+                        kind: .failure
+                    )
                 } else if forceFull {
                     self.report("Indexed \(stats.photoCount.formatted()) photo\(stats.photoCount == 1 ? "" : "s") and \(stats.albumCount) album\(stats.albumCount == 1 ? "" : "s").", kind: .success)
                 }
             } catch is CancellationError {
                 return
             } catch {
+                guard self.syncStatus.syncGeneration == generation else { return }
+                // The failed sync may have found that the index no longer covers the whole library.
+                await self.refreshIndexStats()
                 guard self.syncStatus.syncGeneration == generation else { return }
                 self.report(error)
                 // If full sync failed before indexing anything, fall back to live Flickr loading.

@@ -1604,18 +1604,6 @@ public actor LibraryIndex {
         return result
     }
 
-    /// Returns stored album item counts so incremental sync only re-fetches albums whose counts changed.
-    public func indexedAlbumCounts() throws -> [String: Int] {
-        let db = try connection()
-        let stmt = try prepare(db, "SELECT album_id, COUNT(*) FROM album_photos GROUP BY album_id;")
-        defer { sqlite3_finalize(stmt) }
-        var counts: [String: Int] = [:]
-        while try stepOptionalRow(db, stmt) {
-            counts[columnText(stmt, 0)] = Int(sqlite3_column_int64(stmt, 1))
-        }
-        return counts
-    }
-
     /// Returns ordered photo IDs for a single album (for complete album reordering).
     public func photoIDs(inAlbum albumID: String) throws -> [String] {
         let db = try connection()
