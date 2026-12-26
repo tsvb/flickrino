@@ -11,13 +11,15 @@ public extension FlickrClient {
     /// The signed-in user's own photos, including private ones.
     func myPhotos(page: Int = 1, perPage: Int = 100) async throws -> PhotoPage {
         let token = try requireToken()
-        let json = try await call("flickr.people.getPhotos", [
+        let (json, serverDate) = try await callWithDate("flickr.people.getPhotos", [
             "user_id": token.userID,
             "extras": Self.photoExtras,
             "per_page": String(perPage),
             "page": String(page),
         ])
-        return Self.page(from: json["photos"])
+        var result = try Self.page(from: json["photos"])
+        result.serverDate = serverDate
+        return result
     }
 
     func photos(
@@ -33,7 +35,7 @@ public extension FlickrClient {
         params["page"] = String(page)
 
         let json = try await call("flickr.photosets.getPhotos", params)
-        return Self.page(from: json["photoset"])
+        return try Self.page(from: json["photoset"])
     }
 
     /// The full-power path: `photos.search` is the only method that accepts sort,
@@ -47,7 +49,7 @@ public extension FlickrClient {
         params["page"] = String(page)
 
         let json = try await call("flickr.photos.search", params)
-        return Self.page(from: json["photos"])
+        return try Self.page(from: json["photos"])
     }
 
     /// Photos that belong to no album — the usual reason people go looking.
@@ -62,7 +64,7 @@ public extension FlickrClient {
         params["page"] = String(page)
 
         let json = try await call("flickr.photos.getNotInSet", params)
-        return Self.page(from: json["photos"])
+        return try Self.page(from: json["photos"])
     }
 
     /// Every tag the account has used, for autocomplete and filtering.
@@ -73,7 +75,12 @@ public extension FlickrClient {
     }
 
     func info(for photoID: String) async throws -> JSONValue {
-        try await call("flickr.photos.getInfo", ["photo_id": photoID])["photo"]
+        let photo = try await call("flickr.photos.getInfo", ["photo_id": photoID])["photo"]
+        // Callers write back what they read here, or take it as proof that the photo still exists.
+        guard photo["id"].string == photoID else {
+            throw FlickrError.malformedResponse("Flickr didn't return the photo that was asked for")
+        }
+        return photo
     }
 
     /// Fetches a single photo's metadata via `flickr.photos.getInfo` and constructs a `Photo`.
@@ -310,13 +317,16 @@ public extension FlickrClient {
         try await call("flickr.photos.delete", ["photo_id": photoID], httpMethod: "POST")
     }
 
-    static func page(from container: JSONValue) -> PhotoPage {
-        let list = container["photo"].array.map(Photo.init(json:))
+    /// Throws when the reply has no list, which must not be mistaken for a list with nothing in it.
+    static func page(from container: JSONValue) throws -> PhotoPage {
+        guard case let .array(entries) = container["photo"], let total = container["total"].int else {
+            throw FlickrError.malformedResponse("photo list is missing")
+        }
         return PhotoPage(
-            photos: list,
+            photos: entries.map(Photo.init(json:)),
             page: container["page"].int ?? 1,
             pages: container["pages"].int ?? 1,
-            total: container["total"].int ?? list.count
+            total: total
         )
     }
 }

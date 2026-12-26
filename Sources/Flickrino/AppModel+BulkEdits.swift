@@ -686,7 +686,8 @@ extension AppModel {
                 }
                 guard let resolved, !resolved.isEmpty else { return }
                 let updates = Dictionary(uniqueKeysWithValues: tally.changed.map { ($0, resolved) })
-                try? await self.libraryIndex.updatePlaces(updates)
+                let target = GeoCoordinate(latitude: latitude, longitude: longitude)
+                try? await self.libraryIndex.updatePlaces(updates, lookedUpAt: updates.mapValues { _ in target })
                 if let selected = self.singleSelectedPhoto?.id, updates[selected] != nil {
                     self.selectedPhotoPlace = resolved
                 }

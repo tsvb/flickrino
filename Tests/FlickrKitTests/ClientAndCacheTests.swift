@@ -132,6 +132,77 @@ struct ClientAndCacheTests {
         #expect(attempts.withLock { $0 } == 2)
     }
 
+    @Test("A change is sent again only when Flickr turned it away for being too busy")
+    func postRetryPolicy() async throws {
+        for (status, expected) in [(429, 2), (502, 1), (503, 1)] {
+            let attempts = Mutex(0)
+            let session = MockURLProtocol.makeSession { request in
+                let isFirst = attempts.withLock { $0 += 1; return $0 == 1 }
+                let response = HTTPURLResponse(
+                    url: request.url!, statusCode: isFirst ? status : 200, httpVersion: nil,
+                    headerFields: ["Retry-After": "0.01"]
+                )!
+                return (response, Data(#"{"stat":"ok"}"#.utf8))
+            }
+            let client = FlickrClient(app: creds, token: token, permission: .write, session: session)
+            if status == 429 {
+                try await client.setTags(photoID: "1", tags: ["a"])
+            } else {
+                await #expect(throws: FlickrError.self) { try await client.setTags(photoID: "1", tags: ["a"]) }
+            }
+            #expect(attempts.withLock { $0 } == expected, "HTTP \(status)")
+        }
+    }
+
+    @Test("Reads wait out Flickr's own 'service unavailable' reply; changes are not repeated")
+    func serviceUnavailableRetry() async throws {
+        let attempts = Mutex(0)
+        let session = MockURLProtocol.makeSession { request in
+            let isFirst = attempts.withLock { $0 += 1; return $0 == 1 }
+            let response = HTTPURLResponse(
+                url: request.url!, statusCode: 200, httpVersion: nil, headerFields: ["Retry-After": "0.01"]
+            )!
+            let body = isFirst
+                ? #"{"stat":"fail","code":105,"message":"Service currently unavailable"}"#
+                : #"{"stat":"ok","photo":{"id":"1"}}"#
+            return (response, Data(body.utf8))
+        }
+        let client = FlickrClient(app: creds, token: token, permission: .write, session: session)
+        #expect(try await client.photo(for: "1").id == "1")
+        #expect(attempts.withLock { $0 } == 2)
+
+        attempts.withLock { $0 = 0 }
+        await #expect(throws: FlickrError.self) { try await client.setTags(photoID: "1", tags: []) }
+        #expect(attempts.withLock { $0 } == 1)
+    }
+
+    @Test("Details of a photo are refused unless they are for the photo that was asked for", arguments: [
+        #"{"stat":"ok"}"#, #"{"stat":"ok","photo":{}}"#, #"{"stat":"ok","photo":{"id":"2"}}"#,
+    ])
+    func infoForWrongPhoto(body: String) async throws {
+        let session = MockURLProtocol.makeSession { request in
+            (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data(body.utf8))
+        }
+        let client = FlickrClient(app: creds, token: token, permission: .read, session: session)
+        await #expect(throws: FlickrError.self) { try await client.info(for: "1") }
+        await #expect(throws: FlickrError.self) { try await client.photo(for: "1") }
+    }
+
+    @Test("Outages read as plain language, not as the web page Flickr sent")
+    func outageMessage() {
+        let expected = "Flickr is having trouble (HTTP 502). Try again shortly."
+        #expect(FlickrError.http(status: 502, body: "<html><body>Bad Gateway").localizedDescription == expected)
+        #expect(FlickrError.http(status: 502, body: "").localizedDescription == expected)
+        #expect(FlickrError.http(status: 403, body: "\n<!DOCTYPE html>").localizedDescription.contains("(HTTP 403)"))
+        #expect(FlickrError.http(status: 429, body: "slow down").localizedDescription == "HTTP 429: slow down")
+    }
+
+    @Test("A photo whose visibility Flickr left out is not called public")
+    func missingVisibility() {
+        #expect(!Photo(infoJSON: JSONValue(["id": "1"])).isPublic)
+        #expect(Photo(infoJSON: JSONValue(["id": "1", "visibility": ["ispublic": 1]] as [String: Any])).isPublic)
+    }
+
     @Test("albums() paginates across multiple pages")
     func albumsPagination() async throws {
         let session = MockURLProtocol.makeSession { request in

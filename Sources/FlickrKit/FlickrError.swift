@@ -18,6 +18,11 @@ public enum FlickrError: LocalizedError {
         case let .api(code, message):
             return "Flickr error \(code): \(Self.sanitizedExcerpt(message))"
         case let .http(status, body):
+            // Proxies and outages answer with a web page, which tells the reader nothing.
+            let isWebPage = body.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("<")
+            if status >= 500 || isWebPage {
+                return "Flickr is having trouble (HTTP \(status)). Try again shortly."
+            }
             return "HTTP \(status): \(Self.sanitizedExcerpt(body))"
         case let .malformedResponse(detail):
             return "Unexpected response from Flickr: \(Self.sanitizedExcerpt(detail))"

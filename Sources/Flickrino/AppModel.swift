@@ -1403,12 +1403,26 @@ final class AppModel {
                 if stats.lastSyncHadChanges || !wasIndexReady {
                     await self.hydrateFromLocalIndex(preservingPosition: wasIndexReady)
                 }
-                if forceFull {
+                if let damagedCopy = try? await self.libraryIndex.takeDamagedCopyURL() {
+                    self.report(
+                        "The library index on this Mac was damaged, so it was rebuilt from Flickr. AI results saved only on this Mac could not be carried over. The damaged file was kept as \(damagedCopy.lastPathComponent).",
+                        kind: .failure
+                    )
+                } else if stats.staleAlbumCount > 0 {
+                    let count = stats.staleAlbumCount
+                    self.report(
+                        "Photos are up to date, but \(count.formatted()) album\(count == 1 ? "" : "s") couldn't be read from Flickr and may be out of date. Refresh to try again.",
+                        kind: .failure
+                    )
+                } else if forceFull {
                     self.report("Indexed \(stats.photoCount.formatted()) photo\(stats.photoCount == 1 ? "" : "s") and \(stats.albumCount) album\(stats.albumCount == 1 ? "" : "s").", kind: .success)
                 }
             } catch is CancellationError {
                 return
             } catch {
+                guard self.syncStatus.syncGeneration == generation else { return }
+                // The failed sync may have found that the index no longer covers the whole library.
+                await self.refreshIndexStats()
                 guard self.syncStatus.syncGeneration == generation else { return }
                 self.report(error)
                 // If full sync failed before indexing anything, fall back to live Flickr loading.
@@ -1700,7 +1714,10 @@ final class AppModel {
         singlePlaceTask = Task {
             if let info = await placeGeocoder.reverseGeocode(latitude: lat, longitude: lon) {
                 guard !Task.isCancelled else { return }
-                try? await libraryIndex.updatePlaces([photoID: info])
+                try? await libraryIndex.updatePlaces(
+                    [photoID: info],
+                    lookedUpAt: [photoID: GeoCoordinate(latitude: lat, longitude: lon)]
+                )
                 if singleSelectedPhoto?.id == photoID {
                     selectedPhotoPlace = info
                 }
@@ -1735,8 +1752,10 @@ final class AppModel {
 
             // Group photos into ~1 km cells so 500 photos from 10 cities take only 10 lookups.
             var cells: [String: (lat: Double, lon: Double, photoIDs: [String])] = [:]
+            var coordinates: [String: GeoCoordinate] = [:]
             for photo in pending {
                 guard let lat = photo.latitude, let lon = photo.longitude else { continue }
+                coordinates[photo.id] = GeoCoordinate(latitude: lat, longitude: lon)
                 let key = PlaceGeocoder.cellKey(latitude: lat, longitude: lon)
                 if var existing = cells[key] {
                     existing.photoIDs.append(photo.id)
@@ -1764,7 +1783,7 @@ final class AppModel {
                     var updates: [String: PlaceInfo] = [:]
                     updates.reserveCapacity(cell.photoIDs.count)
                     for id in cell.photoIDs { updates[id] = info }
-                    try? await self.libraryIndex.updatePlaces(updates)
+                    try? await self.libraryIndex.updatePlaces(updates, lookedUpAt: coordinates)
                     resolvedPhotos += cell.photoIDs.count
                     resolvedCellsSinceRefresh += 1
                     if resolvedCellsSinceRefresh >= 5 {

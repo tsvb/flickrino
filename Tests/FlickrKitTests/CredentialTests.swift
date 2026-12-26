@@ -117,4 +117,14 @@ struct CredentialTests {
         #expect(okResult.loadError == nil)
         #expect(errResult.loadError == errSecUserCanceled)
     }
+
+    @Test("Spaces and line breaks pasted along with the API key are dropped, also when it is edited in place")
+    func trimsPastedKeys() {
+        var app = FlickrAppCredentials(key: " key\n", secret: "\tsecret ")
+        #expect(app == FlickrAppCredentials(key: "key", secret: "secret"))
+        app.key = "other\n"
+        app.secret = " \n"
+        #expect(app.key == "other")
+        #expect(!app.isFilled)
+    }
 }
