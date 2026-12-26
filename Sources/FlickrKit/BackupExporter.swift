@@ -586,6 +586,21 @@ public actor BackupExporter {
         return Double(max(savedWidth, savedHeight)) < 0.9 * Double(max(width, height))
     }
 
+    /// Whether a picture has exactly the dimensions of one of Flickr's resized copies of `photo`.
+    private nonisolated static func hasFlickrDimensions(_ file: URL, of photo: Photo) -> Bool {
+        guard let width = photo.originalWidth, let height = photo.originalHeight, width > 0, height > 0,
+              let source = CGImageSourceCreateWithURL(file as CFURL, [kCGImageSourceShouldCache: false] as CFDictionary),
+              let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+              let savedWidth = props[kCGImagePropertyPixelWidth] as? Int,
+              let savedHeight = props[kCGImagePropertyPixelHeight] as? Int
+        else { return false }
+        let long = max(savedWidth, savedHeight), short = min(savedWidth, savedHeight)
+        if long == short, [75, 150].contains(long) { return true }
+        guard [100, 240, 320, 400, 500, 640, 800, 1024, 1600, 2048].contains(long) else { return false }
+        let expected = Double(long) * Double(min(width, height)) / Double(max(width, height))
+        return abs(Double(short) - expected) <= 1.5
+    }
+
     private nonisolated static func isSymlink(_ url: URL) -> Bool {
         guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
               let type = attrs[.type] as? FileAttributeType
@@ -649,7 +664,7 @@ public actor BackupExporter {
                     let files = try folders.map { folder -> URL in
                         if let copy = good.first(where: { $0.folder == folder.name }) { return copy.url }
                         let copy = folder.dir.appendingPathComponent(best.url.lastPathComponent)
-                        try setAsideIfEdited(copy, id: safeID, recorded: recorded, replacementBytes: best.bytes, inside: root)
+                        try setAsideIfEdited(copy, of: photo, recorded: recorded, replacementBytes: best.bytes, in: run)
                         try copyFile(best.url, to: copy, bytes: best.bytes, inside: root)
                         return copy
                     }
@@ -685,7 +700,7 @@ public actor BackupExporter {
 
             let bytes = Int64(try temp.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0)
             for file in files {
-                try setAsideIfEdited(file, id: safeID, recorded: recorded, replacementBytes: bytes, inside: root)
+                try setAsideIfEdited(file, of: photo, recorded: recorded, replacementBytes: bytes, in: run)
             }
             try place(at: files[0], bytes: bytes, inside: root) { try FileManager.default.moveItem(at: temp, to: $0) }
             let entry = BackupRecord.Entry(
@@ -746,28 +761,40 @@ public actor BackupExporter {
 
     /// Renames a file that its owner edited in the backup folder, before a newer or larger version from
     /// Flickr takes its place. The new name still ends in the photo's ID.
+    ///
+    /// A file from 1.0.0, which kept no record, may have been edited too. It is kept as "(earlier)",
+    /// unless it's plainly one of Flickr's own copies or the user asked to download everything again.
     private nonisolated static func setAsideIfEdited(
         _ file: URL,
-        id: String,
+        of photo: Photo,
         recorded: BackupRecord.Entry?,
         replacementBytes: Int64,
-        inside root: URL
+        in run: Run
     ) throws {
-        guard let recorded, SecureFileIO.isRegularNonSymlinkFile(file),
+        guard SecureFileIO.isRegularNonSymlinkFile(file),
               let size = try? FileManager.default.attributesOfItem(atPath: file.path)[.size] as? Int64,
-              size != recorded.bytes, size != replacementBytes,
+              size != replacementBytes,
               [.whole, .unverifiable].contains(MediaFile.condition(of: file)) else { return }
+        let word: String
+        if let recorded, recorded.size != nil {
+            guard size != recorded.bytes else { return }
+            word = "edited"
+        } else {
+            guard run.options.skipExisting, !hasFlickrDimensions(file, of: photo) else { return }
+            word = "earlier"
+        }
+        let id = SecureFileIO.sanitizedIdentifier(photo.id, fallback: "photo")
         let stem = file.deletingPathExtension().lastPathComponent
         let title = stem == id ? "" : stem.hasSuffix("_\(id)") ? String(stem.dropLast(id.count + 1)) : stem
         let folder = file.deletingLastPathComponent()
         var count = 1
         var kept: URL
         repeat {
-            let label = count == 1 ? "(edited)" : "(edited \(count))"
+            let label = count == 1 ? "(\(word))" : "(\(word) \(count))"
             kept = folder.appendingPathComponent("\(title.isEmpty ? "" : title + " ")\(label)_\(id).\(file.pathExtension)")
             count += 1
         } while FileManager.default.fileExists(atPath: kept.path)
-        try validateDestination(kept, inside: root)
+        try validateDestination(kept, inside: run.rootDirectory)
         do {
             try FileManager.default.moveItem(at: file, to: kept)
         } catch {

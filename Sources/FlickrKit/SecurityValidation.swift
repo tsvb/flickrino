@@ -515,7 +515,13 @@ public enum SecureFileIO {
     public static func isContained(_ target: URL, inside root: URL) -> Bool {
         guard target.isFileURL, root.isFileURL else { return false }
         let canonicalRoot = root.resolvingSymlinksInPath().standardizedFileURL.path
-        let canonicalTarget = target.resolvingSymlinksInPath().standardizedFileURL.path
+        var resolved = target.resolvingSymlinksInPath().standardizedFileURL
+        if !FileManager.default.fileExists(atPath: resolved.path) {
+            // Only paths that exist are resolved in full, so `/private/var` would not match `/var`.
+            resolved = resolved.deletingLastPathComponent().resolvingSymlinksInPath().standardizedFileURL
+                .appendingPathComponent(resolved.lastPathComponent)
+        }
+        let canonicalTarget = resolved.path
         let prefix = canonicalRoot.hasSuffix("/") ? canonicalRoot : canonicalRoot + "/"
         return canonicalTarget.hasPrefix(prefix) || canonicalTarget == canonicalRoot
     }

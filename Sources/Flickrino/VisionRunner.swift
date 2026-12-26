@@ -42,7 +42,7 @@ enum VisionRunner {
 
         // Large (1024px) is already under vision model resize thresholds, so this is the
         // fastest fetch that still preserves fine detail.
-        guard let url = photo.url(size: .large) ?? photo.url(size: .medium) else {
+        guard photo.url(size: .large) ?? photo.url(size: .medium) != nil else {
             return VisionResult(photo: photo, error: "No downloadable size for this photo.", model: modelID)
         }
 
@@ -50,14 +50,7 @@ enum VisionRunner {
 
         do {
             try Task.checkCancellation()
-            let raw: Data
-            do {
-                raw = try await ImageStore.shared.data(for: url)
-            } catch VisionError.imageUnreadable {
-                // A photo that was just uploaded may be too small to have this size.
-                guard let smaller = photo.url(size: .medium), smaller != url else { throw VisionError.imageUnreadable }
-                raw = try await ImageStore.shared.data(for: smaller)
-            }
+            let raw = try await imageData(for: photo) { try await ImageStore.shared.data(for: $0) }
             try Task.checkCancellation()
 
             let outcome: (VisionAnalysis, Int, Int)
@@ -138,6 +131,21 @@ enum VisionRunner {
             let safeMessage = HardenedSession.redactSensitiveText(error.localizedDescription)
             return VisionResult(photo: photo, error: safeMessage, model: modelID, stopsRun: stopsRun(error))
         }
+    }
+
+    /// The best picture up to large. Flickr doesn't say which sizes a photo has right after an upload, and
+    /// a small one lacks the larger sizes, so the next is tried when one can't be read.
+    static func imageData(for photo: Photo, fetch: @Sendable (URL) async throws -> Data) async throws -> Data {
+        var tried: Set<URL> = []
+        for size in [PhotoSize.large, .medium, .small, .original] {
+            guard let url = photo.url(size: size), tried.insert(url).inserted else { continue }
+            do {
+                return try await fetch(url)
+            } catch VisionError.imageUnreadable {
+                continue
+            }
+        }
+        throw VisionError.imageUnreadable
     }
 
     /// Whether the next photo would fail the same way: a bad key, no credit, or nothing to connect to.

@@ -104,7 +104,8 @@ selection, one album, or the whole library, sorted into album folders. Running i
 again checks Flickr for changes and fetches only what's missing, incomplete, or
 replaced since. It can also write a JSON file next to each photo with its title,
 tags, albums, EXIF, and AI results. If you edited a photo in the backup folder,
-your copy is kept beside a newer one from Flickr. A hidden `.flickrino-backup.json` in the
+your copy is kept beside a newer one from Flickr, with "(edited)" in its name, or
+"(earlier)" if version 1.0.0 saved it. A hidden `.flickrino-backup.json` in the
 backup folder remembers which version of each photo was saved.
 
 **Places** — your geotagged photos on a map. Geotag by dragging photos onto the

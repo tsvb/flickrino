@@ -358,6 +358,44 @@ struct TransferReliabilityTests {
         }
     }
 
+    @Test("A photo edited in a backup from 1.0.0, which kept no record, isn't lost either")
+    func keepsEditedFileFrom1_0() async throws {
+        let original = try jpeg(width: 900, height: 600), replaced = try jpeg(width: 901, height: 600)
+        let crop = try jpeg(width: 500, height: 500), retouched = try jpeg(width: 890, height: 600)
+        let flickrCopy = try jpeg(width: 640, height: 427)
+        let headers = jpegHeaders
+        let client = TransferMockProtocol.makeClient { url in
+            (url, 200, headers, url.lastPathComponent.contains("_b_") ? replaced : original)
+        }
+        func check(_ existing: Data, secrets: [String], skipExisting: Bool = true, expected: [String: Data]) async throws {
+            try await withFolder { folder in
+                try existing.write(to: folder.appendingPathComponent("Lake_1.jpg"))
+                for secret in secrets {
+                    var photo = photo("1", secret: secret)
+                    photo.originalWidth = 900
+                    photo.originalHeight = 600
+                    var options = options()
+                    options.skipExisting = skipExisting
+                    let summary = await BackupExporter(client: client).export(
+                        plan: [BackupPlanItem(photo: photo, folders: [""], albumNames: [])], into: folder, options: options
+                    ) { _ in }
+                    #expect(summary.failures.isEmpty)
+                }
+                let names = try FileManager.default.contentsOfDirectory(atPath: folder.path).filter { !$0.hasPrefix(".") }
+                #expect(Set(names) == Set(expected.keys))
+                for (name, data) in expected { #expect(try Data(contentsOf: folder.appendingPathComponent(name)) == data) }
+            }
+        }
+        // Small enough to look like a resized copy, but cropped.
+        try await check(crop, secrets: ["a"], expected: ["Lake_1.jpg": original, "Lake (earlier)_1.jpg": crop])
+        // Taken for the original at first, then replaced on Flickr.
+        try await check(retouched, secrets: ["a"], expected: ["Lake_1.jpg": retouched])
+        try await check(retouched, secrets: ["a", "b"], expected: ["Lake_1.jpg": replaced, "Lake (earlier)_1.jpg": retouched])
+        // Flickr's own smaller copy, and a request to download everything again, leave nothing behind.
+        try await check(flickrCopy, secrets: ["a"], expected: ["Lake_1.jpg": original])
+        try await check(retouched, secrets: ["a"], skipExisting: false, expected: ["Lake_1.jpg": original])
+    }
+
     @Test("Dates known only roughly are shown and backed up that way, and don't make a shoot")
     func approximateDates() async throws {
         let taken = Photo.parseDateTaken("1998-05-01 00:00:00")
