@@ -1462,9 +1462,13 @@ final class AppModel {
     /// Damage found outside a sync leaves an empty index. Tries once per launch, in case the disk itself
     /// is the problem.
     private func refillDamagedIndex() async {
-        guard isConnected, !isSyncingIndex, !didRefillDamagedIndex else { return }
-        didRefillDamagedIndex = true
+        guard isConnected, !didRefillDamagedIndex else { return }
+        let account = accountGeneration
+        // A running sync fills the new index itself, unless the damage was found as it ended.
+        while isSyncingIndex { try? await Task.sleep(for: .milliseconds(100)) }
         await refreshIndexStats()
+        guard account == accountGeneration, !didRefillDamagedIndex, !isSyncingIndex, !isLocalIndexComplete else { return }
+        didRefillDamagedIndex = true
         startIndexSync()
     }
 
@@ -1626,10 +1630,13 @@ final class AppModel {
 
     /// Fetches newly uploaded Flickr photos by ID, indexes them into SQLite, enqueues them
     /// in the AI Vision queue with a per-item auto-apply override (never mutating global queue toggles).
+    /// - Parameter settings: the AI settings the upload sheet showed. Nothing else gets to see the photos
+    ///   without asking, though Settings may have changed or another run may be in progress since.
     func enqueueUploadedPhotosInAIQueue(
         photoIDs: [String],
         autoTagAndDescribe: Bool,
-        autoStart: Bool
+        autoStart: Bool,
+        agreedTo settings: VisionSettings
     ) async {
         guard let client, !photoIDs.isEmpty else { return }
         let account = accountGeneration
@@ -1659,18 +1666,28 @@ final class AppModel {
         // Starting would also run whatever else is waiting, possibly on a paid provider.
         let queue = visionQueue
         let hasOtherWork = queue.isRunning || queue.queuedCount > 0
-        // Asking for AI in the upload sheet is the go-ahead for these photos.
-        queue.enqueue(
-            fetched, existingResults: visionResults, autoApplyOverride: override, joinsRun: autoStart && canRunVision
-        )
+        // Asking for AI in the upload sheet is the go-ahead for these photos, with the service named there.
+        let joinsRun = autoStart && queue.isRunning && queue.runSettings?.usesSameModel(as: settings) == true
+        queue.enqueue(fetched, existingResults: visionResults, autoApplyOverride: override, joinsRun: joinsRun)
+        let isHeld = fetched.contains { queue.heldPhotoIDs.contains($0.id) }
         source = .aiQueue
         releaseWorkspaceMemory(except: .aiQueue)
         if fetched.count < photoIDs.count {
             let missing = photoIDs.count - fetched.count
             report("\(missing) uploaded photo\(missing == 1 ? "" : "s") couldn't be added to the AI queue yet. Add \(missing == 1 ? "it" : "them") from your library later.", kind: .info)
         }
-        if autoStart && canRunVision {
-            if !hasOtherWork {
+        if isHeld, let destination = queue.runSettings?.destinationLabel {
+            queue.setActionStatus(
+                "Your uploads are waiting, because this run sends photos to \(destination). Add them to it, or start again when it finishes.",
+                isError: false
+            )
+        } else if autoStart && canRunVision {
+            if !hasOtherWork, !visionSettings.usesSameModel(as: settings) {
+                queue.setActionStatus(
+                    "Added your uploads. Your AI settings changed since you uploaded them, so start the queue when you're ready.",
+                    isError: false
+                )
+            } else if !hasOtherWork {
                 queue.start(using: self)
             } else if !queue.isRunning || queue.isPaused {
                 queue.setActionStatus(
@@ -2119,6 +2136,7 @@ final class AppModel {
         if activity.activeRunCount > 0 { parts.append("Changes are still being made on Flickr.") }
         if let transfers = transfers.unfinished { parts.append(transfers) }
         if visionQueue.isRunning { parts.append("The AI queue is still running.") }
+        if visionQueue.isBulkApplying { parts.append("AI results are still being saved to Flickr.") }
         let drafts = photoDrafts.count + (hasOpenEdits ? 1 : 0)
         if drafts > 0 {
             parts.append("Edits you typed on \(drafts) photo\(drafts == 1 ? "" : "s") aren\u{2019}t saved.")
@@ -2539,6 +2557,7 @@ final class AppModel {
     /// A failed re-analysis never replaces an earlier successful one.
     func recordVisionResult(_ result: VisionResult) {
         if result.analysis == nil, visionResults[result.photo.id]?.analysis != nil { return }
+        guard !deletedPhotoIDs.contains(result.photo.id) else { return }
         visionResults[result.photo.id] = result
         guard result.analysis != nil else { return }
 
@@ -3151,7 +3170,10 @@ final class AppModel {
         // The index is still being built, so ask Flickr directly.
         guard let client else { throw FlickrError.notAuthenticated }
         if let album, !fullLibrary {
-            let photos = try await Self.allPages { try await client.photos(inAlbum: album.id, page: $0, perPage: 500) }
+            let photos = try await client.completeList(id: \.id) {
+                let page = try await client.photos(inAlbum: album.id, page: $0, perPage: 500)
+                return (page.photos, page.pages, page.total)
+            }
             return Self.albumBackupPlan(
                 album,
                 among: organizeIntoAlbumFolders ? try await client.albums() : [],
@@ -3160,7 +3182,10 @@ final class AppModel {
                 organize: organizeIntoAlbumFolders
             )
         }
-        let photos = try await Self.allPages { try await client.myPhotos(page: $0, perPage: 500) }
+        let photos = try await client.completeList(id: \.id) {
+            let page = try await client.myPhotos(page: $0, perPage: 500)
+            return (page.photos, page.pages, page.total)
+        }
         guard organizeIntoAlbumFolders else {
             return BackupExporter.buildPlan(
                 photos: photos, organizeIntoAlbumFolders: false, membershipsAreComplete: false
@@ -3199,21 +3224,6 @@ final class AppModel {
             onlyAlbumID: album.id,
             membershipsAreComplete: memberships != nil
         )
-    }
-
-    private static func allPages(_ fetch: (Int) async throws -> PhotoPage) async throws -> [Photo] {
-        var photos: [Photo] = []
-        var page = 1
-        while true {
-            try Task.checkCancellation()
-            let result = try await fetch(page)
-            photos.append(contentsOf: result.photos)
-            guard page < result.pages else { return photos }
-            guard !result.photos.isEmpty else {
-                throw FlickrError.malformedResponse("Flickr returned an incomplete photo list")
-            }
-            page += 1
-        }
     }
 
     func removeSelectedFromCurrentAlbum() async {

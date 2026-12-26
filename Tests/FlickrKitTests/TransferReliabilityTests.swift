@@ -323,6 +323,64 @@ struct TransferReliabilityTests {
         }
     }
 
+    @Test("A newer or larger version from Flickr doesn't replace a file its owner edited")
+    func keepsEditedFile() async throws {
+        let small = try jpeg(width: 300, height: 200), edited = try jpeg(width: 90, height: 60)
+        let original = try jpeg(width: 900, height: 600), replaced = try jpeg(width: 901, height: 600)
+        let headers = jpegHeaders
+        let client = TransferMockProtocol.makeClient { url in
+            let name = url.lastPathComponent
+            return (url, 200, headers, name.contains("_b_") ? replaced : name.hasSuffix("_o.jpg") ? original : small)
+        }
+        try await withFolder { folder in
+            func file(_ name: String) -> Data? {
+                FileManager.default.contents(atPath: folder.appendingPathComponent(name).path)
+            }
+            func backUp(_ size: PhotoSize, secret: String = "a") async -> BackupSummary {
+                await BackupExporter(client: client).export(
+                    plan: [BackupPlanItem(photo: photo("1", secret: secret), folders: ["", "Trip"], albumNames: [])],
+                    into: folder, options: options(size)
+                ) { _ in }
+            }
+            #expect(await backUp(.large).downloaded == 1)
+            try edited.write(to: folder.appendingPathComponent("Trip/Lake_1.jpg"))
+            #expect(await backUp(.original).downloaded == 1)
+            #expect(file("Lake_1.jpg") == original && file("Trip/Lake_1.jpg") == original)
+            #expect(file("Trip/Lake (edited)_1.jpg") == edited && file("Lake (edited)_1.jpg") == nil)
+            #expect(await backUp(.original).skipped == 1)
+
+            let again = try jpeg(width: 120, height: 60)
+            try again.write(to: folder.appendingPathComponent("Trip/Lake_1.jpg"))
+            #expect(await backUp(.original, secret: "b").downloaded == 1)
+            #expect(file("Lake_1.jpg") == replaced && file("Trip/Lake_1.jpg") == replaced)
+            #expect(file("Trip/Lake (edited)_1.jpg") == edited && file("Trip/Lake (edited 2)_1.jpg") == again)
+            #expect(await backUp(.original, secret: "b").skipped == 1)
+        }
+    }
+
+    @Test("Dates known only roughly are shown and backed up that way, and don't make a shoot")
+    func approximateDates() async throws {
+        let taken = Photo.parseDateTaken("1998-05-01 00:00:00")
+        func scan(_ id: String, _ granularity: Int) -> Photo { Photo(id: id, dateTaken: taken, dateTakenGranularity: granularity) }
+        for (granularity, shown, precision) in [(4, "May 1998", "month"), (6, "1998", "year"), (8, "about 1998", "approximate")] {
+            #expect(scan("1", granularity).formattedDateTaken == shown)
+            #expect(scan("1", granularity).dateTakenPrecision?.rawValue == precision)
+        }
+        #expect(scan("1", 0).dateTakenPrecision == nil && scan("1", 0).formattedDateTaken?.contains("1, 1998") == true)
+        #expect(ShootClusterer.group(photos: (1...5).map { scan("\($0)", 6) }).isEmpty)
+
+        let client = echoClient(.init([]))
+        try await withFolder { folder in
+            var month = photo("1", secret: "a")
+            month.dateTaken = taken
+            month.dateTakenGranularity = 4
+            _ = await BackupExporter(client: client).export(
+                plan: [BackupPlanItem(photo: month, folders: [""], albumNames: [])], into: folder, options: options(sidecars: true)
+            ) { _ in }
+            #expect(contents(folder, "Lake_1.jpg.json")?.contains(#""dateTakenPrecision" : "month""#) == true)
+        }
+    }
+
     @Test("Only photos and videos count as backed up, not files other apps leave beside them")
     func companionFiles() async throws {
         let requests = Mutex<[String]>.Box([])

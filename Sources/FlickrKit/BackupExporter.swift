@@ -649,6 +649,7 @@ public actor BackupExporter {
                     let files = try folders.map { folder -> URL in
                         if let copy = good.first(where: { $0.folder == folder.name }) { return copy.url }
                         let copy = folder.dir.appendingPathComponent(best.url.lastPathComponent)
+                        try setAsideIfEdited(copy, id: safeID, recorded: recorded, replacementBytes: best.bytes, inside: root)
                         try copyFile(best.url, to: copy, bytes: best.bytes, inside: root)
                         return copy
                     }
@@ -683,6 +684,9 @@ public actor BackupExporter {
                     .map { destination(in: $0.folder, $0.url.deletingLastPathComponent()) }
 
             let bytes = Int64(try temp.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0)
+            for file in files {
+                try setAsideIfEdited(file, id: safeID, recorded: recorded, replacementBytes: bytes, inside: root)
+            }
             try place(at: files[0], bytes: bytes, inside: root) { try FileManager.default.moveItem(at: temp, to: $0) }
             let entry = BackupRecord.Entry(
                 photo: photo, bytes: bytes, size: size, reducedCopy: download.isReduced ? download.url.path : nil
@@ -738,6 +742,37 @@ public actor BackupExporter {
         let cause: any Error
 
         var errorDescription: String? { "\(message): \(cause.localizedDescription)" }
+    }
+
+    /// Renames a file that its owner edited in the backup folder, before a newer or larger version from
+    /// Flickr takes its place. The new name still ends in the photo's ID.
+    private nonisolated static func setAsideIfEdited(
+        _ file: URL,
+        id: String,
+        recorded: BackupRecord.Entry?,
+        replacementBytes: Int64,
+        inside root: URL
+    ) throws {
+        guard let recorded, SecureFileIO.isRegularNonSymlinkFile(file),
+              let size = try? FileManager.default.attributesOfItem(atPath: file.path)[.size] as? Int64,
+              size != recorded.bytes, size != replacementBytes,
+              [.whole, .unverifiable].contains(MediaFile.condition(of: file)) else { return }
+        let stem = file.deletingPathExtension().lastPathComponent
+        let title = stem == id ? "" : stem.hasSuffix("_\(id)") ? String(stem.dropLast(id.count + 1)) : stem
+        let folder = file.deletingLastPathComponent()
+        var count = 1
+        var kept: URL
+        repeat {
+            let label = count == 1 ? "(edited)" : "(edited \(count))"
+            kept = folder.appendingPathComponent("\(title.isEmpty ? "" : title + " ")\(label)_\(id).\(file.pathExtension)")
+            count += 1
+        } while FileManager.default.fileExists(atPath: kept.path)
+        try validateDestination(kept, inside: root)
+        do {
+            try FileManager.default.moveItem(at: file, to: kept)
+        } catch {
+            throw SaveError(message: "Couldn\u{2019}t keep your edited copy", cause: error)
+        }
     }
 
     private nonisolated static func copyFile(_ file: URL, to destination: URL, bytes: Int64, inside root: URL) throws {
@@ -936,6 +971,8 @@ public actor BackupExporter {
         /// The camera's clock, written the way Flickr does: `2024-05-01 10:20:30`.
         /// Version 1.0.0 wrote it in the Mac's language and without seconds.
         let dateTaken: String?
+        /// `month`, `year`, or `approximate` if the rest of `dateTaken` is only filled in.
+        let dateTakenPrecision: String?
         let dateUploaded: String?
         let views: Int
         let faves: Int
@@ -959,6 +996,7 @@ public actor BackupExporter {
             visibility = photo.visibility.label
             media = photo.media
             dateTaken = photo.dateTaken.map(Photo.formatDateTaken)
+            dateTakenPrecision = photo.dateTaken == nil ? nil : photo.dateTakenPrecision?.rawValue
             dateUploaded = photo.dateUploaded?.ISO8601Format()
             views = photo.views
             faves = photo.faves

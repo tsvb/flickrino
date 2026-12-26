@@ -177,6 +177,48 @@ struct BackupRunTests {
         }
     }
 
+    @Test("If an album can't be read, a backup that needs it asks before leaving photos out")
+    func unreadAlbum() async throws {
+        let server = makeServer()
+        let model = try await makeSyncedModel(server)
+        server.state.withLock {
+            $0.photos["9"] = .init(title: "P9", file: Data("file 9".utf8))
+            $0.albums[0].photoIDs.append("9")
+            $0.recent = ["9"]
+            $0.failing = ["flickr.photosets.getPhotos:a1"]
+        }
+        let albums = server.state.withLock { $0.albums.map { Album(id: $0.id, title: $0.title) } }
+        try await withTemporaryFolder { folder in
+            for scope in [BackupRun.Scope.fullLibrary, .album(albums[0])] {
+                let run = BackupRun()
+                await start(run, scope, into: folder, model: model)
+                #expect(run.staleLibrary?.unreadAlbums == 1)
+                #expect(files(in: folder).isEmpty)
+            }
+            // The other album isn't affected.
+            await start(BackupRun(), .album(albums[1]), into: folder, model: model)
+            #expect(files(in: folder).contains("Best/P2_2.jpg"))
+
+            server.state.withLock { $0.failing = [] }
+            await start(BackupRun(), .fullLibrary, into: folder, model: model)
+            #expect(files(in: folder).contains("Trip/P9_9.jpg"))
+        }
+    }
+
+    @Test("A photo deleted while the library is being listed doesn't make the backup miss another one")
+    func listShiftsWhileReading() async throws {
+        let server = makeServer()
+        let model = makeModel(server)
+        server.state.withLock {
+            $0.pageSize = 2
+            $0.shiftsOnce = "1"
+        }
+        try await withTemporaryFolder { folder in
+            await start(BackupRun(), .fullLibrary, into: folder, model: model)
+            #expect(files(in: folder) == libraryFiles.subtracting(["Trip/P1_1.jpg"]).union(["backup-manifest.json"]))
+        }
+    }
+
     @Test("Without a connection, the backup stops with one message instead of a list of failures")
     func stopsWithoutConnection() async throws {
         let server = makeServer()

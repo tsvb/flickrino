@@ -139,6 +139,17 @@ public struct VisionSettings: Sendable, Codable, Equatable {
         }
     }
 
+    /// Whether both send photos to the same service and model.
+    public func usesSameModel(as other: VisionSettings) -> Bool {
+        guard provider == other.provider else { return false }
+        return switch provider {
+        case .appleOnDevice, .applePrivateCloud: true
+        case .claude: model == other.model
+        case .gemini: geminiModel == other.geminiModel && geminiAuthMode == other.geminiAuthMode
+        case .localServer: localServerURL == other.localServerURL && localServerModel == other.localServerModel
+        }
+    }
+
     private static func serverIdentity(_ raw: String) -> String {
         guard case let .validRemoteHTTPS(url) = URLValidator.validateLocalServerURL(raw, allowRemoteHTTPS: true),
               let host = url.host?.lowercased() else { return "" }

@@ -38,34 +38,56 @@ public extension FlickrClient {
     /// Lightweight membership fetch: returns every photo ID in an album in order,
     /// without requesting heavy `extras` fields. Throws rather than returning part of an album.
     func albumPhotoIDs(inAlbum albumID: String) async throws -> [String] {
-        var ids: [String] = []
-        var page = 1
-        var totalPages = 1
-
-        repeat {
-            try Task.checkCancellation()
-            let json = try await call("flickr.photosets.getPhotos", [
+        try await completeList(id: { $0 }) { page in
+            let container = try await call("flickr.photosets.getPhotos", [
                 "photoset_id": albumID,
                 "per_page": "500",
                 "page": String(page),
-            ])
-            let container = json["photoset"]
+            ])["photoset"]
             guard case let .array(entries) = container["photo"] else {
                 throw FlickrError.malformedResponse("album photo list is missing")
             }
-            let pageIDs = entries.compactMap { $0["id"].string }
-            ids.append(contentsOf: pageIDs)
-            if pageIDs.isEmpty {
-                guard ids.count >= container["total"].int ?? 0 else {
-                    throw FlickrError.malformedResponse("album photo list is incomplete")
-                }
-                break
-            }
-            totalPages = min(container["pages"].int ?? 1, LibrarySyncer.maxRemotePages)
-            page += 1
-        } while page <= totalPages
+            return (entries.compactMap { $0["id"].string }, container["pages"].int ?? 1, container["total"].int ?? 0)
+        }
+    }
 
-        return ids
+    /// Reads every page of a list, or throws: if a photo is deleted meanwhile, the pages after it move up
+    /// and one that is still there is never listed. The count tells, and reading again finds it.
+    func completeList<Item>(
+        id: (Item) -> String,
+        isolation: isolated (any Actor)? = #isolation,
+        page fetch: (Int) async throws -> (items: [Item], pages: Int, total: Int)
+    ) async throws -> [Item] {
+        var previous: (ids: Set<String>, total: Int)?
+        for _ in 0..<3 {
+            var items: [Item] = []
+            var ids: Set<String> = []
+            var total = 0
+            var page = 1
+            var lastPage = 1
+            repeat {
+                try Task.checkCancellation()
+                let result = try await fetch(page)
+                if page == 1 { total = result.total }
+                for item in result.items where ids.insert(id(item)).inserted { items.append(item) }
+                if result.items.isEmpty {
+                    guard ids.count >= total else {
+                        throw FlickrError.malformedResponse("Flickr returned an incomplete photo list")
+                    }
+                    break
+                }
+                lastPage = min(result.pages, LibrarySyncer.maxRemotePages)
+                page += 1
+            } while page <= lastPage
+
+            if ids.count >= total { return items }
+            // Flickr's count can stay slightly off for good. Finding the same photos twice settles it.
+            if let previous, previous.ids == ids, previous.total == total, total - ids.count <= max(5, total / 1_000) {
+                return items
+            }
+            previous = (ids, total)
+        }
+        throw FlickrError.malformedResponse("Flickr returned an incomplete photo list")
     }
 }
 

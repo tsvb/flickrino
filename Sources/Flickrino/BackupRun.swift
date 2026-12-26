@@ -12,9 +12,12 @@ final class BackupRun {
         case fullLibrary
     }
 
-    /// A library backup that is waiting for an answer, because Flickr couldn't be checked for new photos.
+    /// A backup that is waiting for an answer, because Flickr couldn't be checked for new photos, or
+    /// because some of the albums it needs couldn't be read.
     struct StaleLibrary: Equatable {
         var lastSync: Date?
+        /// Zero if the check itself failed.
+        var unreadAlbums = 0
     }
 
     private struct LastRun {
@@ -103,6 +106,16 @@ final class BackupRun {
                     libraryAsOf = model.indexStats.lastIncrementalSync ?? model.indexStats.lastFullSync
                     guard isCurrent || acceptStaleLibrary else {
                         staleLibrary = StaleLibrary(lastSync: libraryAsOf)
+                        return
+                    }
+                    var unread = try await model.libraryIndex.staleAlbumIDs()
+                    if case let .album(album) = scope {
+                        unread.formIntersection([album?.id ?? ""])
+                    } else if !organizeByAlbum, !writeSidecars {
+                        unread = [] // Albums play no part in this backup.
+                    }
+                    guard unread.isEmpty || acceptStaleLibrary else {
+                        staleLibrary = StaleLibrary(lastSync: libraryAsOf, unreadAlbums: unread.count)
                         return
                     }
                 }

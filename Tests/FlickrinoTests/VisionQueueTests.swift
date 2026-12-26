@@ -224,13 +224,107 @@ struct VisionQueueTests {
         }
     }
 
+    @Test("Uploads join a run only if it uses the AI model their sheet named", arguments: [true, false])
+    func uploadsKeepProvider(sameModel: Bool) async throws {
+        let (model, server, analyzer) = try await makeModel(1)
+        let queue = model.visionQueue
+        model.visionSettings.provider = .claude
+        defer { model.visionSettings.provider = .appleOnDevice }
+        model.anthropicKey = "test"
+        server.state.withLock { $0.photos["9"] = .init(title: "Uploaded") }
+        let (answers, answer) = AsyncStream.makeStream(of: Void.self)
+        let analysis = analysis
+        queue.analyzePhoto = { photo, context in
+            analyzer.calls.withLock { $0.append((photo.id, context.settings.provider)) }
+            if photo.id == "1" { await Task { for await _ in answers { break } }.value }
+            return VisionResult(photo: photo, analysis: analysis, model: "test-model")
+        }
+        queue.enqueue(model.photos, existingResults: [:])
+        queue.start(using: model)
+        try await eventually("the run is busy") { analyzer.photoIDs == ["1"] }
+
+        if !sameModel { model.visionSettings.provider = .appleOnDevice }
+        await model.enqueueUploadedPhotosInAIQueue(
+            photoIDs: ["9"], autoTagAndDescribe: false, autoStart: true, agreedTo: model.visionSettings
+        )
+        #expect(queue.heldPhotoIDs == (sameModel ? [] : ["9"]))
+        if !sameModel { #expect(queue.lastActionMessage?.contains("sends photos to Anthropic") == true) }
+        answer.finish()
+        try await finish(queue)
+        #expect(Set(analyzer.photoIDs) == (sameModel ? ["1", "9"] : ["1"]))
+    }
+
+    @Test("Uploads wait if the AI settings changed after their sheet named a model")
+    func uploadsWaitAfterChange() async throws {
+        let (model, server, analyzer) = try await makeModel(1)
+        server.state.withLock { $0.photos["9"] = .init(title: "Uploaded") }
+        var agreed = model.visionSettings
+        agreed.provider = .localServer
+        await model.enqueueUploadedPhotosInAIQueue(
+            photoIDs: ["9"], autoTagAndDescribe: false, autoStart: true, agreedTo: agreed
+        )
+        #expect(!model.visionQueue.isRunning && model.visionQueue.queuedCount == 1)
+        #expect(analyzer.photoIDs.isEmpty)
+    }
+
+    @Test("Saving one field doesn't hide that another one still isn't on Flickr")
+    func keepsOtherFailure() async throws {
+        let (model, server, _) = try await makeModel(1)
+        let queue = model.visionQueue
+        queue.autoApply.applyTitle = true
+        server.state.withLock { $0.failing = ["flickr.photos.setMeta"] }
+        queue.enqueue(model.photos, existingResults: [:])
+        queue.start(using: model)
+        try await finish(queue)
+        #expect(queue.saveFailedCount == 1)
+
+        server.state.withLock { $0.failing = [] }
+        // The second time, there is nothing left to change.
+        for _ in 1...2 {
+            await queue.applySingle(photoID: "1", mergeTags: true, model: model)
+            #expect(server["1"]?.tags == ["sea"])
+            #expect(queue.saveFailedCount == 1)
+        }
+
+        await queue.retryFailedSaves(model: model)
+        #expect(server["1"]?.title == "Beach")
+        #expect(queue.saveFailedCount == 0 && queue.items.first?.unsavedFields == nil)
+    }
+
+    @Test("Quitting while AI results are being saved asks first")
+    func bulkApplyIsUnfinishedWork() async throws {
+        let (model, server, _) = try await makeModel(1)
+        let queue = model.visionQueue
+        queue.enqueue(model.photos, existingResults: [:])
+        queue.start(using: model)
+        try await finish(queue)
+        #expect(model.unfinishedWork == nil)
+
+        server.state.withLock { $0.held = ["flickr.photos.setMeta"] }
+        let task = Task { await queue.applyBulkToReady(applyTitle: true, model: model) }
+        try await eventually("the title is being saved") { server.requests.contains { $0.hasPrefix("flickr.photos.setMeta") } }
+        #expect(model.unfinishedWork == "AI results are still being saved to Flickr.")
+        task.cancel()
+        await task.value
+        #expect(model.unfinishedWork == nil)
+    }
+
+    @Test("An answer about a photo that was deleted meanwhile doesn't bring it back")
+    func deletedPhotoStaysDeleted() async throws {
+        let (model, _, _) = try await makeModel(2)
+        let photo = try #require(model.photos.first { $0.id == "1" })
+        try await model.libraryIndex.deletePhotos(["1"])
+        try await model.libraryIndex.saveVisionResults([VisionResult(photo: photo, analysis: analysis, model: "m")])
+        #expect(try await model.libraryIndex.stats().photoCount == 1)
+    }
+
     @Test("Uploads sent to the queue don't start other photos that were waiting")
     func uploadsDontStartOthers() async throws {
         let (model, server, analyzer) = try await makeModel(1)
         model.visionQueue.enqueue(model.photos, existingResults: [:])
         server.state.withLock { $0.photos["9"] = .init(title: "Uploaded") }
 
-        await model.enqueueUploadedPhotosInAIQueue(photoIDs: ["9"], autoTagAndDescribe: false, autoStart: true)
+        await model.enqueueUploadedPhotosInAIQueue(photoIDs: ["9"], autoTagAndDescribe: false, autoStart: true, agreedTo: model.visionSettings)
 
         #expect(!model.visionQueue.isRunning)
         #expect(analyzer.photoIDs.isEmpty)

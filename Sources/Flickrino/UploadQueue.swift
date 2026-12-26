@@ -249,10 +249,11 @@ final class UploadQueue {
         isUploading = true
         stopReason = nil
         defer { isUploading = false }
+        let aiSettings = model.visionSettings
         return await model.transfers.run("Uploading photos") {
             await self.run(
                 client: client, options: options, albumID: albumID,
-                sendToAIQueue: sendToAIQueue, autoApplyAI: autoApplyAI, startAI: startAI, model: model
+                sendToAIQueue: sendToAIQueue, autoApplyAI: autoApplyAI, startAI: startAI, aiSettings: aiSettings, model: model
             )
         }
     }
@@ -264,6 +265,7 @@ final class UploadQueue {
         sendToAIQueue: Bool,
         autoApplyAI: Bool,
         startAI: Bool,
+        aiSettings: VisionSettings,
         model: AppModel
     ) async -> Bool {
         var uploadedIDs: [String] = []
@@ -399,7 +401,8 @@ final class UploadQueue {
             await model.enqueueUploadedPhotosInAIQueue(
                 photoIDs: uploadedIDs,
                 autoTagAndDescribe: autoApplyAI,
-                autoStart: startAI
+                autoStart: startAI,
+                agreedTo: aiSettings
             )
             if model.isLocalIndexReady {
                 model.startIndexSync(forceFull: false)

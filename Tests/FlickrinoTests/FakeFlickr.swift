@@ -45,6 +45,8 @@ final class FakeFlickr: Sendable {
         var recent: [String] = []
         /// Caps every page, to make small libraries span several.
         var pageSize = 500
+        /// A photo that is deleted elsewhere right after the first page of the library is read.
+        var shiftsOnce: String?
         var failing: Set<String> = []
         /// Photos whose image requests are redirected to Flickr's "unavailable" picture.
         var unavailable: Set<String> = []
@@ -149,7 +151,12 @@ final class FakeFlickr: Sendable {
             let earliest = parameters["min_upload_date"].flatMap(TimeInterval.init).map(Date.init(timeIntervalSince1970:))
             let ids = state.photos.filter { photo in earliest.map { photo.value.uploaded ?? .distantPast >= $0 } ?? true }
                 .keys.sorted { $0.localizedStandardCompare($1) == .orderedAscending }
-            return Self.json(["stat": "ok", "photos": Self.page(ids, parameters, state)])
+            let page = Self.page(ids, parameters, state)
+            if let shifted = state.shiftsOnce {
+                state.photos[shifted] = nil
+                state.shiftsOnce = nil
+            }
+            return Self.json(["stat": "ok", "photos": page])
         case "flickr.photos.recentlyUpdated":
             let ids = state.recent.filter { state.photos[$0] != nil }
             return Self.json(["stat": "ok", "photos": Self.page(ids, parameters, state)])

@@ -357,10 +357,31 @@ public struct Photo: Identifiable, Hashable, Sendable {
         )
     }
 
-    /// Formats `dateTaken` without shifting the camera's wall-clock time by the local UTC offset.
+    /// How exact `dateTaken` is, if it isn't: Flickr fills in the rest with January, the 1st, or midnight.
+    enum DatePrecision: String {
+        case month, year, approximate
+    }
+
+    var dateTakenPrecision: DatePrecision? {
+        switch dateTakenGranularity {
+        case ...0: nil
+        case ...4: .month
+        case ...6: .year
+        default: .approximate
+        }
+    }
+
+    /// Formats `dateTaken` without shifting the camera's wall-clock time by the local UTC offset, and
+    /// without showing more than is known.
     public var formattedDateTaken: String? {
         guard let dateTaken else { return nil }
-        return dateTaken.formatted(Self.gmtAbbreviatedFormatStyle)
+        let style = Date.FormatStyle(timeZone: .gmt)
+        return switch dateTakenPrecision {
+        case nil: dateTaken.formatted(Self.gmtAbbreviatedFormatStyle)
+        case .month: dateTaken.formatted(style.month(.abbreviated).year())
+        case .year: dateTaken.formatted(style.year())
+        case .approximate: "about \(dateTaken.formatted(style.year()))"
+        }
     }
 
     /// Falls back to constructing a static URL when `extras` didn't include the size.

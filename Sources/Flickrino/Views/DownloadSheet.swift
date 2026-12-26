@@ -221,7 +221,9 @@ struct DownloadSheet: View {
             Text("Incremental skip is turned off and the chosen folder already contains files. Matching photo files and metadata sidecars will be replaced.")
         }
         .confirmationDialog(
-            "Flickr couldn\u{2019}t be checked for new photos",
+            (run.staleLibrary?.unreadAlbums ?? 0) > 0
+                ? "Some albums couldn\u{2019}t be read from Flickr"
+                : "Flickr couldn\u{2019}t be checked for new photos",
             isPresented: Binding(get: { run.staleLibrary != nil }, set: { if !$0 { run.staleLibrary = nil } }),
             titleVisibility: .visible,
             presenting: run.staleLibrary
@@ -232,7 +234,12 @@ struct DownloadSheet: View {
             Button("Cancel", role: .cancel) {}
         } message: { stale in
             let date = stale.lastSync?.formatted(date: .long, time: .shortened) ?? "an earlier check"
-            Text("You can back up your library as it was on \(date). Anything added or changed since then would be missing from the backup.")
+            let count = stale.unreadAlbums
+            if count > 0 {
+                Text("\(count.formatted()) album\(count == 1 ? "" : "s") changed on Flickr, but the changes couldn\u{2019}t be read. Photos added to \(count == 1 ? "it" : "them") recently would be missing from the album\u{2019}s folder. Trying again in a few minutes may help.")
+            } else {
+                Text("You can back up your library as it was on \(date). Anything added or changed since then would be missing from the backup.")
+            }
         }
         .onAppear {
             configureDefaults()

@@ -58,6 +58,31 @@ struct VisionQueueItem: Identifiable, Sendable {
 struct VisionFieldSelection: Equatable, Sendable {
     var options: VisionAutoApplyOptions
     var overwriteDescription = false
+
+    var isEmpty: Bool { !options.isAnyEnabled }
+
+    func adding(_ other: VisionFieldSelection) -> VisionFieldSelection {
+        VisionFieldSelection(
+            options: VisionAutoApplyOptions(
+                applyTitle: options.applyTitle || other.options.applyTitle,
+                fillEmptyDescription: options.fillEmptyDescription || other.options.fillEmptyDescription,
+                mergeTags: options.mergeTags || other.options.mergeTags
+            ),
+            overwriteDescription: overwriteDescription || other.overwriteDescription
+        )
+    }
+
+    func removing(_ other: VisionFieldSelection) -> VisionFieldSelection {
+        let keepsDescription = options.fillEmptyDescription && !other.options.fillEmptyDescription
+        return VisionFieldSelection(
+            options: VisionAutoApplyOptions(
+                applyTitle: options.applyTitle && !other.options.applyTitle,
+                fillEmptyDescription: keepsDescription,
+                mergeTags: options.mergeTags && !other.options.mergeTags
+            ),
+            overwriteDescription: keepsDescription && overwriteDescription
+        )
+    }
 }
 
 /// Optional hands-free actions applied to Flickr automatically as each photo finishes analysis.
@@ -90,7 +115,7 @@ final class VisionQueue {
     var lastActionIsError = false
     var bulkApplyProgress: Double?
     var bulkApplyLabel: String?
-    private(set) var isBulkApplying = false
+    private(set) var isBulkApplying = false { didSet { updateSleepAssertion() } }
 
     /// O(1) incrementally maintained counters eliminating linear filter scans during SwiftUI renders.
     private(set) var queuedCount = 0
@@ -880,9 +905,9 @@ final class VisionQueue {
 
     /// A long run shouldn't stall because the Mac went to sleep, but a paused one can wait for its owner.
     private func updateSleepAssertion() {
-        let isWorking = isRunning && !isPaused
+        let isWorking = (isRunning && !isPaused) || isBulkApplying
         if isWorking, sleepAssertion == nil {
-            sleepAssertion = ProcessInfo.processInfo.beginActivity(options: .userInitiated, reason: "Analyzing photos")
+            sleepAssertion = ProcessInfo.processInfo.beginActivity(options: .userInitiated, reason: "Working through the AI queue")
         } else if !isWorking, let assertion = sleepAssertion {
             ProcessInfo.processInfo.endActivity(assertion)
             sleepAssertion = nil
@@ -1116,11 +1141,14 @@ final class VisionQueue {
                 guard let self, let model else { return .cancelled }
                 try Task.checkCancellation()
 
-                let fallbackInfo: (photo: Photo, previousStatus: VisionQueueItem.Status)? = await MainActor.run {
+                let fallbackInfo: (
+                    photo: Photo, previousStatus: VisionQueueItem.Status, unsaved: VisionFieldSelection
+                )? = await MainActor.run {
                     guard let idx = self.indexByID[photoID], self.items.indices.contains(idx) else {
                         return nil
                     }
-                    return (self.items[idx].photo, self.items[idx].status)
+                    let none = VisionFieldSelection(options: VisionAutoApplyOptions())
+                    return (self.items[idx].photo, self.items[idx].status, self.items[idx].unsavedFields ?? none)
                 }
                 guard let fallbackInfo else { return .skipped }
 
@@ -1166,10 +1194,20 @@ final class VisionQueue {
                     nextTags = nil
                 }
 
+                // What this write settles. Leaving a description alone doesn't settle an earlier request
+                // to replace it.
+                var settled = requested
+                if fallbackInfo.unsaved.overwriteDescription, nextDesc != analysis.summary {
+                    settled.options.fillEmptyDescription = false
+                }
+
                 let willChangeMeta = willChangeTitle || willChangeDesc
                 let willChangeTags = nextTags != nil
                 guard willChangeMeta || willChangeTags else {
-                    guard case .saveFailed = fallbackInfo.previousStatus else { return .skipped }
+                    let remaining = fallbackInfo.unsaved.removing(settled)
+                    guard case .saveFailed = fallbackInfo.previousStatus, remaining != fallbackInfo.unsaved else {
+                        return .skipped
+                    }
                     // The earlier save did reach Flickr, and only its reply was lost.
                     await MainActor.run {
                         model.applyPhotoUpdateFromQueue(livePhoto, changedMeta: true, changedTags: false)
@@ -1181,9 +1219,12 @@ final class VisionQueue {
                         if options.fillEmptyDescription, livePhoto.description == analysis.summary {
                             self.items[idx].appliedDescription = true
                         }
-                        self.items[idx].unsavedFields = nil
+                        self.items[idx].unsavedFields = remaining.isEmpty ? nil : remaining
                         let summary = self.appliedSummary(for: self.items[idx])
-                        self.setStatus(summary.isEmpty ? .ready : .applied(summary), forIndex: idx)
+                        self.setStatus(
+                            !remaining.isEmpty ? fallbackInfo.previousStatus : summary.isEmpty ? .ready : .applied(summary),
+                            forIndex: idx
+                        )
                     }
                     return .updated
                 }
@@ -1268,17 +1309,21 @@ final class VisionQueue {
                         if didUpdateMeta && willChangeDesc { self.items[idx].appliedDescription = true }
                         if didUpdateTags { self.items[idx].appliedTags = true }
 
+                        var failed = requested
+                        if metaError == nil {
+                            failed.options.applyTitle = false
+                            failed.options.fillEmptyDescription = false
+                            failed.overwriteDescription = false
+                        }
+                        if tagsError == nil { failed.options.mergeTags = false }
+                        // An earlier failure counts until that same field is saved.
+                        let remaining = fallbackInfo.unsaved.removing(settled).adding(failed)
+                        self.items[idx].unsavedFields = remaining.isEmpty ? nil : remaining
                         if let partialErrorDescription {
-                            var remaining = requested
-                            if metaError == nil {
-                                remaining.options.applyTitle = false
-                                remaining.options.fillEmptyDescription = false
-                            }
-                            if tagsError == nil { remaining.options.mergeTags = false }
-                            self.items[idx].unsavedFields = remaining
                             self.setStatus(.saveFailed(partialErrorDescription), forIndex: idx)
+                        } else if !remaining.isEmpty {
+                            self.setStatus(fallbackInfo.previousStatus, forIndex: idx)
                         } else {
-                            self.items[idx].unsavedFields = nil
                             self.setStatus(.applied(self.appliedSummary(for: self.items[idx])), forIndex: idx)
                         }
                     }
@@ -1316,7 +1361,7 @@ final class VisionQueue {
 
     private func markSaveFailed(_ photoID: String, message: String, fields: VisionFieldSelection) {
         guard let idx = indexByID[photoID], items.indices.contains(idx) else { return }
-        items[idx].unsavedFields = fields
+        items[idx].unsavedFields = items[idx].unsavedFields?.adding(fields) ?? fields
         setStatus(.saveFailed("Save failed: \(message)"), forIndex: idx)
     }
 }

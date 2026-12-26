@@ -2007,6 +2007,8 @@ public actor LibraryIndex {
                     // An analysis that outlived a change of accounts must not bring its photo along.
                     let owner = result.photo.ownerID
                     if let accountID, !owner.isEmpty, owner != accountID { continue }
+                    // Nor bring back a photo that was deleted while it was being analyzed.
+                    if deletionTimes[result.photo.id] != nil { continue }
                     // Dated in the distant past so that sync treats Flickr's copy as the newer one.
                     try writePhotos(db, [result.photo], updatedAt: Date(timeIntervalSince1970: 0), requestedAt: nil)
                     sqlite3_reset(stmt)
@@ -2016,6 +2018,16 @@ public actor LibraryIndex {
                 sqlite3_reset(insFTS); bindText(insFTS, 1, result.photo.id); try stepDone(db, insFTS)
             }
         }
+    }
+
+    /// Albums whose photos couldn't be read from Flickr since they changed.
+    public func staleAlbumIDs() throws -> Set<String> {
+        let db = try connection()
+        let stmt = try prepare(db, "SELECT id FROM albums WHERE members_stale = 1;")
+        defer { sqlite3_finalize(stmt) }
+        var ids: Set<String> = []
+        while try stepOptionalRow(db, stmt) { ids.insert(columnText(stmt, 0)) }
+        return ids
     }
 
     /// Loads all persisted AI Vision analyses from the local database.

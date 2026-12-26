@@ -58,7 +58,8 @@ public enum ShootClusterer {
         options: Options = Options()
     ) -> [PhotoShoot] {
         let dated = photos
-            .filter { $0.dateTaken != nil }
+            // "Sometime in 1998" says nothing about which photos were taken together.
+            .filter { $0.dateTaken != nil && $0.dateTakenPrecision == nil }
             .sorted { lhs, rhs in
                 let lt = lhs.dateTaken!
                 let rt = rhs.dateTaken!
