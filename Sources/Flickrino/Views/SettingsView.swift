@@ -135,7 +135,8 @@ struct SettingsView: View {
                         Button("Sign Out", role: .destructive) { model.signOut() }
                         Button("Cancel", role: .cancel) {}
                     } message: {
-                        Text("This removes the local index, AI analyses, EXIF data, and saved Smart Views from this Mac. Nothing on Flickr changes.")
+                        Text((model.unfinishedWork.map { "\($0) Signing out ends that.\n\n" } ?? "")
+                            + "This removes the local index, AI analyses, EXIF data, and saved Smart Views from this Mac. Nothing on Flickr changes. To withdraw this app\u{2019}s access as well, remove it in your account settings on flickr.com.")
                     }
                     if !model.canDelete {
                         Text("Reconnect and choose \u{201C}Read, write, and delete\u{201D} to enable photo deletion.")

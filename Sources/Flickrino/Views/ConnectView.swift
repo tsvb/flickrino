@@ -109,7 +109,7 @@ struct ConnectView: View {
             }
             Button("Cancel", role: .cancel) { status = "" }
         } message: {
-            Text("You\u{2019}re connected as \(model.token.map(Self.name(of:)) ?? "another account"). Switching removes that account\u{2019}s local index, AI analyses, and EXIF data from this Mac. Nothing on Flickr changes.")
+            Text((model.unfinishedWork.map { "\($0) Switching ends that.\n\n" } ?? "") + "You\u{2019}re connected as \(model.token.map(Self.name(of:)) ?? "another account"). Switching removes that account\u{2019}s local index, AI analyses, and EXIF data from this Mac. Nothing on Flickr changes.")
         }
     }
 

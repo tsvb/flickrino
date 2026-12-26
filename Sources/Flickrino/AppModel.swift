@@ -52,6 +52,7 @@ enum SmartView: String, CaseIterable, Hashable, Identifiable {
         case .mostViewed:
             if merged.sort == nil { merged.sort = .interestingnessDesc }
         case .videos:
+            if merged.media == .photos { merged.matchesNothing = true }
             merged.media = .videos
         case .aiAnalyzed:
             appendToken("is:analyzed")
@@ -145,6 +146,7 @@ final class AppModel {
     let mutationCoordinator = PhotoMutationCoordinator()
     /// Photos a bulk edit is working through, so the same edit can't run on them twice at once.
     @ObservationIgnored var photosBeingEdited: Set<String> = []
+    @ObservationIgnored let unconfirmedEdits = UnconfirmedEdits()
     @ObservationIgnored private var photosEditedSinceLoad = false
     /// Goes up when an account's data is torn down, so work that was waiting can tell and stop.
     @ObservationIgnored private(set) var accountGeneration = 0
@@ -216,9 +218,13 @@ final class AppModel {
     var selection: Set<String> = [] {
         didSet {
             cachedSelectedPhotos = nil
+            if !leftoverSelection.isEmpty, selection != leftoverSelection { leftoverSelection = [] }
             if hasSelection == selection.isEmpty { hasSelection = !selection.isEmpty }
         }
     }
+    /// The selection, while it is what a bulk edit couldn't finish. The inspector then keeps the batch
+    /// editor and what was typed there, even for a single photo.
+    var leftoverSelection: Set<String> = []
     /// For views that only care whether anything is selected, such as the toolbar, so they do not
     /// update each time the selection moves.
     private(set) var hasSelection = false
@@ -2076,11 +2082,13 @@ final class AppModel {
             tags: draft.tags,
             originalTags: draft.originalTags
         )
-        if saved, let stashed = photoDrafts[draft.photoID],
-           stashed.title == draft.title,
-           stashed.description == draft.description,
-           stashed.tags == draft.tags {
-            photoDrafts.removeValue(forKey: draft.photoID)
+        if saved, let stashed = photoDrafts[draft.photoID] {
+            if stashed.title == draft.title, stashed.description == draft.description, stashed.tags == draft.tags {
+                photoDrafts.removeValue(forKey: draft.photoID)
+            } else if stashed.tags != nil, let savedTags = draft.tags {
+                // Typing went on during the save. What's left to send starts from what was just saved.
+                photoDrafts[draft.photoID]?.originalTags = savedTags
+            }
         }
         return saved
     }
@@ -2903,13 +2911,14 @@ final class AppModel {
                     return (resolvedMeta, tags)
                 }
                 // Send only what changed; see `updateTags` for why the full list is unsafe.
-                let before = Set(original.map(BulkMetadata.normalizedTag))
-                let after = Set(tags.map(BulkMetadata.normalizedTag))
+                // Compared as typed, so "newyork" can be corrected to "New York".
                 try await client.updateTags(
                     photoID: photoID,
-                    adding: tags.filter { !before.contains(BulkMetadata.normalizedTag($0)) },
-                    removing: original.filter { !after.contains(BulkMetadata.normalizedTag($0)) }
+                    adding: tags.filter { !original.contains($0) },
+                    removing: original.filter { !tags.contains($0) }
                 )
+                let before = Set(original.map(BulkMetadata.normalizedTag))
+                let after = Set(tags.map(BulkMetadata.normalizedTag))
                 let addedMeanwhile = (known?.tags ?? []).filter {
                     let key = BulkMetadata.normalizedTag($0)
                     return !before.contains(key) && !after.contains(key)

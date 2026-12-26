@@ -541,20 +541,7 @@ public enum BulkMetadata {
         adding: [String],
         removing: [String]
     ) -> [String]? {
-        let removeKeys = Set(removing.map(normalizedTag)).subtracting([""])
-        var result = existing.filter { !removeKeys.contains(normalizedTag($0)) }
-        var present = Set(result.map(normalizedTag))
-
-        for raw in adding {
-            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-            let key = normalizedTag(trimmed)
-            guard !trimmed.isEmpty, !removeKeys.contains(key), present.insert(key).inserted else {
-                continue
-            }
-            result.append(trimmed)
-        }
-
-        return result == existing ? nil : result
+        updatedRawTags(existing: existing, adding: adding, removing: removing)
     }
 
     /// Flickr's normalized form of a tag: lowercase letters and digits only ("New York" → "newyork").
@@ -569,7 +556,8 @@ public enum BulkMetadata {
 
     /// Computes the raw tag list to send after a removal, matching on Flickr's normalized form because
     /// list endpoints (and so the local index) only ever report that. Untouched tags keep the
-    /// spelling the owner typed. Returns `nil` when nothing changes.
+    /// spelling the owner typed. Removals come first, so a tag can be respelled by removing "newyork"
+    /// and adding "New York". Returns `nil` when nothing changes.
     static func updatedRawTags(existing: [String], adding: [String], removing: [String]) -> [String]? {
         let removeKeys = Set(removing.map(normalizedTag)).subtracting([""])
         var result = existing.filter { !removeKeys.contains(normalizedTag($0)) }

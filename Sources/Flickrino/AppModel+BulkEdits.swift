@@ -11,6 +11,44 @@ final class StopSignal: Sendable {
     func stop() { requested.store(true, ordering: .relaxed) }
 }
 
+/// Remembers relative edits (a date shift, appended text) whose reply got lost, so that repeating one
+/// that did reach Flickr doesn't apply it twice.
+final class UnconfirmedEdits: Sendable {
+    private let targets = Mutex<[String: String]>([:])
+
+    /// Sends an edit that should turn a photo's value into `target`. When the connection fails, asks
+    /// Flickr whether the edit arrived before calling it a failure.
+    func send(
+        _ key: String,
+        target: String,
+        request: @Sendable () async throws -> Void,
+        readBack: @Sendable () async throws -> String?
+    ) async throws {
+        targets.withLock { $0[key] = target }
+        do {
+            try await request()
+        } catch let FlickrError.api(code, message) {
+            // Flickr answered, so nothing is in doubt.
+            forget(key)
+            throw FlickrError.api(code: code, message: message)
+        } catch {
+            guard (try? await readBack()) == target else { throw error }
+        }
+        forget(key)
+    }
+
+    /// Whether the last attempt at this edit turns out to have reached Flickr.
+    func arrived(_ key: String, live: String?) -> Bool {
+        targets.withLock { targets in
+            guard let live, targets[key] == live else { return false }
+            targets[key] = nil
+            return true
+        }
+    }
+
+    private func forget(_ key: String) { targets.withLock { $0[key] = nil } }
+}
+
 /// What a bulk edit did, photo by photo.
 struct BulkEditTally {
     var changed: [String] = []
@@ -62,13 +100,15 @@ extension AppModel {
     /// reported honestly. `edit` returns `nil` when a photo needed no change.
     ///
     /// Photos that weren't changed stay selected afterward. Repeating a relative edit (a date shift,
-    /// appended text) then covers only those, instead of applying twice to the rest.
+    /// appended text) then covers only those, instead of applying twice to the rest. For the same
+    /// reason, an `exclusive` edit is refused while another one is changing any of its photos.
     @discardableResult
     func runBulkEdit<Item: Sendable, Value: Sendable>(
         _ items: [Item],
         id: @escaping @Sendable (Item) -> String,
         label: String,
         maxConcurrent: Int = 3,
+        exclusive: Bool = true,
         remainder: String = "changed",
         edit: @escaping @Sendable (Item, FlickrClient) async throws -> Value?,
         apply: @escaping @MainActor ([String: Value]) -> Void = { _ in },
@@ -77,12 +117,14 @@ extension AppModel {
     ) async -> BulkEditTally? {
         guard let client, !items.isEmpty else { return nil }
         let ids = Set(items.map(id))
-        guard photosBeingEdited.isDisjoint(with: ids) else {
-            report("Some of these photos are still being changed. Try again when that finishes.", kind: .info)
-            return nil
+        if exclusive {
+            guard photosBeingEdited.isDisjoint(with: ids) else {
+                report("Some of these photos are still being changed. Try again when that finishes.", kind: .info)
+                return nil
+            }
+            photosBeingEdited.formUnion(ids)
         }
-        photosBeingEdited.formUnion(ids)
-        defer { photosBeingEdited.subtract(ids) }
+        defer { if exclusive { photosBeingEdited.subtract(ids) } }
 
         let coordinator = mutationCoordinator
         let stop = StopSignal()
@@ -140,7 +182,12 @@ extension AppModel {
 
             let left = Set(tally.failed + tally.untried)
             let keepsSelection = tally.doneCount > 0 && !left.isEmpty && self.selection.isSuperset(of: ids)
-            if keepsSelection { self.selection = left }
+            if keepsSelection {
+                self.leftoverSelection = left
+                self.selection = left
+            } else if tally.isComplete {
+                self.leftoverSelection = []
+            }
             self.report(
                 Self.report(for: tally, summary: summary(tally), remainder: remainder, leftSelected: keepsSelection),
                 kind: tally.failed.isEmpty ? (tally.untried.isEmpty ? .success : .info) : .failure
@@ -419,23 +466,39 @@ extension AppModel {
 
     /// Replaces title and description together, as `flickr.photos.setMeta` requires. `newMeta` gets
     /// the values that are on Flickr right now, and returns `nil` when a photo needs no change.
+    /// `appending` names the text of an edit that must not be applied twice.
     @discardableResult
     private func runMetaEdit(
         on targets: [Photo],
         label: String,
+        appending: String? = nil,
         newMeta: @escaping @Sendable (Photo) -> (title: String, description: String)?,
         summary: @escaping @MainActor (BulkEditTally) -> String
     ) async -> Bool {
         guard canWrite else { return false }
         let index = libraryIndex
+        let unconfirmed = unconfirmedEdits
         let tally = await runBulkEdit(
             targets,
             id: { $0.id },
             label: label,
             edit: { photo, client -> (title: String, description: String)? in
                 let live = try await self.resolvePhotoForMetaWrite(for: photo.id, client: client, fallback: photo)
+                let key = appending.map { "append|\(photo.id)|\($0)" }
+                if let key, unconfirmed.arrived(key, live: live.description) {
+                    try? await index.updatePhotoMeta(photoID: photo.id, title: live.title, description: live.description)
+                    return (live.title, live.description)
+                }
                 guard let next = newMeta(live) else { return nil }
-                try await client.setMeta(photoID: photo.id, title: next.title, description: next.description)
+                if let key {
+                    try await unconfirmed.send(key, target: next.description) {
+                        try await client.setMeta(photoID: photo.id, title: next.title, description: next.description)
+                    } readBack: {
+                        try await client.photo(for: photo.id).description
+                    }
+                } else {
+                    try await client.setMeta(photoID: photo.id, title: next.title, description: next.description)
+                }
                 try? await index.updatePhotoMeta(photoID: photo.id, title: next.title, description: next.description)
                 return next
             },
@@ -468,6 +531,7 @@ extension AppModel {
         return await runMetaEdit(
             on: needed,
             label: "Updating descriptions on \(Self.counted(needed.count))…",
+            appending: mode == .append ? text : nil,
             newMeta: { live in
                 BulkMetadata.updatedDescription(existing: live.description, mode: mode, text: text)
                     .map { (live.title, $0) }
@@ -549,23 +613,37 @@ extension AppModel {
     }
 
     /// Shifts the capture date that is on Flickr now, not the local copy, which may be out of date.
-    func bulkShiftCaptureDate(_ shift: BulkMetadata.DateShift, for targets: [Photo]) async {
-        guard canWrite else { return }
+    /// - Returns: whether every photo is done, so the caller can clear the offset.
+    @discardableResult
+    func bulkShiftCaptureDate(_ shift: BulkMetadata.DateShift, for targets: [Photo]) async -> Bool {
+        guard canWrite else { return false }
         guard !shift.isZero else {
             report("Enter a non-zero offset to shift capture dates.")
-            return
+            return false
         }
         let index = libraryIndex
-        await runBulkEdit(
+        let unconfirmed = unconfirmedEdits
+        let tally = await runBulkEdit(
             targets,
             id: { $0.id },
             label: "Shifting capture dates (\(shift.summary)) on \(Self.counted(targets.count))…",
             edit: { photo, client -> Date? in
+                @Sendable func text(_ date: Date?) -> String? { date.map { String(Int($0.timeIntervalSince1970.rounded())) } }
                 let live = try await client.photo(for: photo.id)
-                guard let newDate = BulkMetadata.dateShiftPlan(for: [live], shift: shift).first?.newDate else {
+                let key = "shift|\(photo.id)|\(shift.summary)"
+                if let date = live.dateTaken, unconfirmed.arrived(key, live: text(date)) {
+                    try? await index.updatePhotoDates(photoID: photo.id, dateTaken: date)
+                    return date
+                }
+                guard let newDate = BulkMetadata.dateShiftPlan(for: [live], shift: shift).first?.newDate,
+                      let target = text(newDate) else {
                     return nil
                 }
-                try await client.setDates(photoID: photo.id, dateTaken: newDate, dateTakenGranularity: 0)
+                try await unconfirmed.send(key, target: target) {
+                    try await client.setDates(photoID: photo.id, dateTaken: newDate, dateTakenGranularity: 0)
+                } readBack: {
+                    text(try await client.photo(for: photo.id).dateTaken)
+                }
                 try? await index.updatePhotoDates(photoID: photo.id, dateTaken: newDate)
                 return newDate
             },
@@ -576,6 +654,7 @@ extension AppModel {
                     : "Shifted \(Self.counted(tally.changed.count)) by \(shift.summary)\(Self.unchangedNote(tally, "without a capture date"))"
             }
         )
+        return tally?.isComplete == true
     }
 
     // MARK: Locations
@@ -878,12 +957,14 @@ extension AppModel {
     ) async {
         guard canWrite else { return }
         let index = libraryIndex
-        // One at a time: Flickr keeps the order in which photos are added.
+        // One at a time: Flickr keeps the order in which photos are added. Not exclusive: adding twice
+        // changes nothing, and a refusal here would leave a new album with only its cover.
         await runBulkEdit(
             photoIDs,
             id: { $0 },
             label: "Adding \(Self.counted(photoIDs.count)) to \(album.title)…",
             maxConcurrent: 1,
+            exclusive: false,
             remainder: "added",
             edit: { photoID, client -> Bool? in
                 var isNew = true

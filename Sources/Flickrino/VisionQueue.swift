@@ -80,22 +80,8 @@ struct VisionAutoApplyOptions: Equatable, Sendable {
 @Observable
 final class VisionQueue {
     var items: [VisionQueueItem] = []
-    var isRunning = false {
-        didSet {
-            guard isRunning != oldValue else { return }
-            if isRunning {
-                // A long run shouldn't stall because the Mac went to sleep.
-                sleepAssertion = ProcessInfo.processInfo.beginActivity(
-                    options: .userInitiated,
-                    reason: "Analyzing photos"
-                )
-            } else if let assertion = sleepAssertion {
-                ProcessInfo.processInfo.endActivity(assertion)
-                sleepAssertion = nil
-            }
-        }
-    }
-    var isPaused = false
+    var isRunning = false { didSet { updateSleepAssertion() } }
+    var isPaused = false { didSet { updateSleepAssertion() } }
     var autoApply = VisionAutoApplyOptions()
     var skipAlreadyAnalyzed = true
 
@@ -819,6 +805,17 @@ final class VisionQueue {
             setStatus(.ready, forIndex: idx)
             consecutiveRateLimitErrors = 0
             lastFailure = ("", 0)
+        }
+    }
+
+    /// A long run shouldn't stall because the Mac went to sleep, but a paused one can wait for its owner.
+    private func updateSleepAssertion() {
+        let isWorking = isRunning && !isPaused
+        if isWorking, sleepAssertion == nil {
+            sleepAssertion = ProcessInfo.processInfo.beginActivity(options: .userInitiated, reason: "Analyzing photos")
+        } else if !isWorking, let assertion = sleepAssertion {
+            ProcessInfo.processInfo.endActivity(assertion)
+            sleepAssertion = nil
         }
     }
 

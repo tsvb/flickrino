@@ -76,6 +76,66 @@ struct BulkEditTests {
         #expect(model.photos.first { $0.id == "3" }?.dateTaken == (try date("2024-06-01T09:00:00")))
     }
 
+    @Test("A date shift or appended text that reached Flickr isn't repeated when the reply was lost")
+    func lostReplies() async throws {
+        let (model, server) = try await makeModel(["1": .init(description: "Old"), "2": .init(description: "Old")]) {
+            $0.dropped = ["flickr.photos.setDates:2", "flickr.photos.setMeta:2"]
+        }
+        let hour = BulkMetadata.DateShift(hours: 1)
+
+        #expect(await model.bulkShiftCaptureDate(hour, for: model.photos))
+        #expect(await model.bulkEditDescription(mode: .append, text: "New", for: model.photos))
+
+        for id in ["1", "2"] {
+            #expect(server[id]?.dateTaken == "2024-05-01 11:00:00")
+            #expect(server[id]?.description == "Old\nNew")
+        }
+        #expect(model.photos.allSatisfy { $0.description == "Old\nNew" })
+        #expect(model.banner?.kind == .success)
+    }
+
+    @Test("An edit whose fate is unknown is recognized the next time, if it did arrive")
+    func unconfirmedEdits() async throws {
+        let edits = UnconfirmedEdits()
+        let offline = URLError(.networkConnectionLost)
+        await #expect(throws: URLError.self) {
+            try await edits.send("a", target: "new", request: { throw offline }, readBack: { throw offline })
+        }
+        #expect(!edits.arrived("a", live: "old"))
+        #expect(edits.arrived("a", live: "new"))
+        #expect(!edits.arrived("a", live: "new"))
+
+        // Flickr's refusal settles it.
+        await #expect(throws: FlickrError.self) {
+            try await edits.send(
+                "b", target: "new", request: { throw FlickrError.api(code: 1, message: "Photo not found") },
+                readBack: { "new" }
+            )
+        }
+        #expect(!edits.arrived("b", live: "new"))
+    }
+
+    @Test("The batch editor stays until a partly failed edit is done, or something else is selected")
+    func batchEditorStays() async throws {
+        let (model, server) = try await makeModel(["1": .init(), "2": .init()]) {
+            $0.failing = ["flickr.photos.setMeta:2"]
+        }
+        model.selection = ["1", "2"]
+
+        #expect(await model.bulkEditDescription(mode: .append, text: "New", for: model.selectedPhotos) == false)
+        #expect(model.leftoverSelection == ["2"] && model.selection == ["2"])
+        #expect(await model.bulkEditDescription(mode: .append, text: "New", for: model.selectedPhotos) == false)
+        #expect(model.leftoverSelection == ["2"])
+
+        server.state.withLock { $0.failing = [] }
+        #expect(await model.bulkEditDescription(mode: .append, text: "New", for: model.selectedPhotos))
+        #expect(model.leftoverSelection.isEmpty)
+
+        model.leftoverSelection = ["2"]
+        model.selection = ["1"]
+        #expect(model.leftoverSelection.isEmpty)
+    }
+
     @Test("Stopping a delete keeps every photo that wasn't reached")
     func stopDeleting() async throws {
         let ids = (1...6).map(String.init)
@@ -152,6 +212,33 @@ struct BulkEditTests {
 
         #expect(Set(server["1"]?.tags ?? []) == ["Sunset", "trip", "dusk"])
         #expect(Set(model.photos.first?.tags ?? []) == ["sunset", "dusk", "trip"])
+    }
+
+    @Test("Correcting a tag's spelling reaches Flickr", arguments: [false, true])
+    func respellTag(inBatch: Bool) async throws {
+        let (model, server) = try await makeModel(["1": .init(tags: ["newyork", "beach"])])
+        if inBatch {
+            await model.bulkEditTags(adding: ["New York"], removing: ["newyork"], for: model.photos)
+        } else {
+            await model.saveMetadataAndTags(
+                photoID: "1", title: nil, description: nil, tags: ["New York", "beach"], originalTags: ["newyork", "beach"]
+            )
+        }
+        #expect(Set(server["1"]?.tags ?? []) == ["New York", "beach"])
+        #expect(Set(model.photos.first?.tags ?? []) == ["New York", "beach"])
+    }
+
+    @Test("Tags typed during a save are compared with what that save sent")
+    func draftFollowsSave() async throws {
+        let (model, server) = try await makeModel(["1": .init(tags: ["a"])])
+        let first = UnsavedPhotoDraft(photoID: "1", displayTitle: "", tags: ["a", "b"], originalTags: ["a"])
+        model.photoDrafts["1"] = UnsavedPhotoDraft(photoID: "1", displayTitle: "", tags: ["a"], originalTags: ["a"])
+
+        #expect(await model.save(first))
+        #expect(server["1"]?.tags == ["a", "b"])
+        let second = try #require(model.photoDrafts["1"])
+        #expect(await model.save(second))
+        #expect(server["1"]?.tags == ["a"])
     }
 
     @Test("A draft survives a failed save, and is forgotten once it's on Flickr")

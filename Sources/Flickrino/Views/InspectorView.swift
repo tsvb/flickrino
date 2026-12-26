@@ -23,9 +23,9 @@ struct InspectorView: View {
             }
 
             Group {
-                if let photo = model.singleSelectedPhoto {
+                if model.leftoverSelection.isEmpty, let photo = model.singleSelectedPhoto {
                     PhotoDetailView(photo: photo)
-                } else if model.selection.count > 1 {
+                } else if model.selection.count > 1 || !model.leftoverSelection.isEmpty {
                     MultiSelectionView(count: model.selectedPhotos.count)
                 } else {
                     ContentUnavailableView(
@@ -173,7 +173,10 @@ private struct MultiSelectionView: View {
         let selectedSnapshot = model.selectedPhotos
 
         Form {
-            Section("\(count) photos selected") {
+            Section("\(count) photo\(count == 1 ? "" : "s") selected") {
+                if count == 1 {
+                    Button("Show Photo Details") { model.leftoverSelection = [] }
+                }
                 LabeledContent("Total views", value: summary.totalViews.formatted())
                 LabeledContent("Tagged", value: "\(summary.taggedCount) of \(count)")
                 LabeledContent("Visibility", value: summary.visibilitySummary)
@@ -385,7 +388,9 @@ private struct BatchVisibilityLicenseSection: View {
             }
         }
         .onChange(of: model.selection) {
-            // A choice made for other photos must not carry over to these.
+            // A choice made for other photos must not carry over to these, unless these are the ones an
+            // edit left undone: applying it again has to mean the same thing.
+            guard model.leftoverSelection.isEmpty else { return }
             hasInitializedDefaults = false
             resetChoices()
         }
@@ -731,9 +736,18 @@ private struct BatchDateShiftSection: View {
                 let shiftToApply = shift
                 let targets = model.selectedPhotos
                 Task {
-                    await model.bulkShiftCaptureDate(shiftToApply, for: targets)
-                    // `summary` is the pre-shift value in this closure; `onChange` updates the reference.
-                    clearShiftOffset()
+                    if await model.bulkShiftCaptureDate(shiftToApply, for: targets) {
+                        // `summary` is the pre-shift value in this closure; `onChange` updates the reference.
+                        clearShiftOffset()
+                    } else {
+                        // Spelled out, because the reference photo may be one that was already shifted.
+                        dateShiftMode = .offset
+                        shiftDirection = shiftToApply.direction
+                        shiftDays = shiftToApply.days
+                        shiftHours = shiftToApply.hours
+                        shiftMinutes = shiftToApply.minutes
+                        shiftSeconds = shiftToApply.seconds
+                    }
                 }
             }
             Button("Cancel", role: .cancel) {}
@@ -1103,9 +1117,14 @@ private struct PhotoMetadataEditorView: View {
                 Button("Save") {
                     guard let draft = makeDraft() else { return }
                     Task {
-                        guard await model.save(draft), makeDraft() == draft else { return }
-                        // Everything typed is on Flickr now.
-                        syncFields(from: model.inMemoryPhoto(for: draft.photoID) ?? photo)
+                        guard await model.save(draft), loadedPhoto?.id == draft.photoID else { return }
+                        if makeDraft() == draft {
+                            // Everything typed is on Flickr now.
+                            syncFields(from: model.inMemoryPhoto(for: draft.photoID) ?? photo)
+                        } else if let savedTags = draft.tags {
+                            // The next save has to start from what this one sent.
+                            originalTags = savedTags
+                        }
                     }
                 }
                 .buttonStyle(.borderedProminent)
@@ -1174,6 +1193,7 @@ private struct PhotoMetadataEditorView: View {
                 tagText = newValue.joined(separator: ", ")
             } else {
                 isTagsDirty = (FlickrTags.parse(tagText) != newValue)
+                if !isTagsDirty { originalTags = newValue }
             }
         }
     }
