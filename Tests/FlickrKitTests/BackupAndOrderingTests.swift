@@ -26,7 +26,10 @@ private final class BackupMockURLProtocol: URLProtocol, @unchecked Sendable {
             return
         }
         do {
-            let (resp, data) = try handler(request)
+            var (resp, data) = try handler(request)
+            var headers = resp.allHeaderFields as? [String: String] ?? [:]
+            headers["Content-Length"] = String(data.count)
+            resp = HTTPURLResponse(url: resp.url!, statusCode: resp.statusCode, httpVersion: nil, headerFields: headers)!
             client?.urlProtocol(self, didReceive: resp, cacheStoragePolicy: .notAllowed)
             client?.urlProtocol(self, didLoad: data)
             client?.urlProtocolDidFinishLoading(self)

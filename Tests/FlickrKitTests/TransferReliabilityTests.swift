@@ -234,6 +234,60 @@ struct TransferReliabilityTests {
         }
     }
 
+    // MARK: - Incomplete Downloads
+
+    @Test("Empty and cut-off downloads are refused, even if the server never said how long they would be")
+    func incompleteDownloads() async throws {
+        let whole = try jpeg(width: 300, height: 200)
+        let client = TransferMockProtocol.makeClient { url in
+            let unknownLength = ["Content-Type": "image/jpeg", "Content-Length": ""]
+            return switch url.lastPathComponent.prefix(1) {
+            case "1": (url, 200, unknownLength, whole)
+            case "2": (url, 200, unknownLength, whole.dropLast(100))
+            case "3": (url, 200, unknownLength, Data("Service unavailable".utf8))
+            default: (url, 200, unknownLength, Data())
+            }
+        }
+        try await withFolder { folder in
+            #expect(await backUp(photo("1"), client: client, into: folder).downloaded == 1)
+            for id in ["2", "3", "4"] {
+                #expect(await backUp(photo(id), client: client, into: folder).failures.count == 1)
+            }
+            let names = try FileManager.default.contentsOfDirectory(atPath: folder.path).filter { !$0.hasPrefix(".") }
+            #expect(names == ["Lake_1.jpg"])
+        }
+    }
+
+    @Test("Whole files are told apart from cut-off ones by their structure")
+    func mediaFileCondition() async throws {
+        func box(_ name: String, _ size: Int) -> Data {
+            Data([UInt8(size >> 24), UInt8(size >> 16 & 0xFF), UInt8(size >> 8 & 0xFF), UInt8(size & 0xFF)]) + Data(name.utf8) + Data(count: size - 8)
+        }
+        let source = try #require(CGImageSourceCreateWithData(try jpeg(width: 400, height: 300) as CFData, nil))
+        var samples = ["mov": box("ftyp", 20) + box("mdat", 5_000) + box("moov", 300)]
+        for type in [UTType.jpeg, .png, .gif, .tiff, .heic, .bmp] {
+            let data = NSMutableData()
+            guard let destination = CGImageDestinationCreateWithData(data, type.identifier as CFString, 1, nil) else { continue }
+            CGImageDestinationAddImageFromSource(destination, source, 0, nil)
+            guard CGImageDestinationFinalize(destination) else { continue }
+            samples[type.identifier] = data as Data
+        }
+        #expect(samples.count >= 6)
+        try await withFolder { folder in
+            let file = folder.appendingPathComponent("file")
+            for (name, data) in samples {
+                try data.write(to: file)
+                #expect(MediaFile.condition(of: file) == .whole, "\(name)")
+                try data.prefix(data.count * 9 / 10).write(to: file)
+                #expect(MediaFile.condition(of: file) == .truncated, "\(name)")
+            }
+            try Data("<html>".utf8).write(to: file)
+            #expect(MediaFile.condition(of: file) == .unrecognized)
+        }
+        #expect(Downloader.isUnavailablePlaceholder(URL(string: "https://s.yimg.com/pw/images/en-us/photo_unavailable_l.png")!))
+        #expect(!Downloader.isUnavailablePlaceholder(URL(string: "https://live.staticflickr.com/1/2_3_o.jpg")!))
+    }
+
     // MARK: - Uploads
 
     @Test("Only a clear answer from Flickr settles an upload; anything else may have arrived")
