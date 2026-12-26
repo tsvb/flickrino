@@ -137,13 +137,9 @@ public struct PlaceCount: Identifiable, Hashable, Sendable {
     }
 
     public var searchToken: String {
-        let raw = (!city.isEmpty ? city : country)
-            .replacingOccurrences(of: "\"", with: "")
-            .replacingOccurrences(of: "\0", with: "")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        let key = !city.isEmpty ? "city" : "country"
-        let escaped = raw.contains(where: \.isWhitespace) ? "\"\(raw)\"" : raw
-        return "\(key):\(escaped)"
+        [ParsedSearchQuery.exactToken("city", city), ParsedSearchQuery.exactToken("country", country)]
+            .compactMap(\.self)
+            .joined(separator: " ")
     }
 
     public init(city: String, country: String, count: Int, sampleCoordinate: GeoCoordinate) {
@@ -2702,7 +2698,9 @@ public actor LibraryIndex {
             for (names, prefix) in [(including, ""), (excluding, "NOT ")] {
                 for name in names {
                     clauses.append("\(prefix)(\(sql))")
-                    let pattern = SQLBinding.text("%\(Self.escapeLike(Self.foldCase(name)))%")
+                    let isExact = name.count > 1 && name.hasPrefix("=")
+                    let escaped = Self.escapeLike(Self.foldCase(isExact ? String(name.dropFirst()) : name))
+                    let pattern = SQLBinding.text(isExact ? escaped : "%\(escaped)%")
                     bindings.append(contentsOf: repeatElement(pattern, count: placeholderCount))
                 }
             }

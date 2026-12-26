@@ -93,6 +93,10 @@ struct DuplicatesView: View {
         .onAppear {
             recomputeGroupSummaries()
         }
+        .onChange(of: model.lastLibrarySource) { _, source in
+            // The album or Smart View being checked was deleted.
+            if source == .photostream, scopeChoice == .lastView { scopeChoice = .library }
+        }
         .onChange(of: model.duplicateGroups) {
             recomputeGroupSummaries()
         }

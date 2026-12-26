@@ -511,7 +511,7 @@ public enum GPXMatcher {
 
     public struct CameraOffsetSuggestion: Equatable, Sendable {
         public let offsetSeconds: TimeInterval
-        /// Another offset matches just as many photos, so someone has to check this one.
+        /// Another offset is about as likely, so someone has to check this one.
         public let isAmbiguous: Bool
     }
 
@@ -520,7 +520,7 @@ public enum GPXMatcher {
         [-9.5, -3.5, -2.5, 3.5, 4.5, 5.5, 5.75, 6.5, 8.75, 9.5, 10.5, 12.75, 13.75].map { $0 * 3600 }
 
     /// Scans the world's UTC offsets for the one that matches the most photos against `track`.
-    /// `preferredOffsetSeconds` wins when it matches as many as the best. It defaults to this Mac's
+    /// `preferredOffsetSeconds` wins when it matches as many as the best whole hour. It defaults to this Mac's
     /// offset on the day of the track, which can differ from today's because of daylight saving time.
     public static func suggestCameraUTCOffset(
         for photos: [Photo],
@@ -573,15 +573,28 @@ public enum GPXMatcher {
             results.append((offset, count, totalDelta))
         }
 
-        guard let bestCount = results.map(\.count).max(), bestCount > 0 else { return nil }
-        let best = results.filter { $0.count == bestCount }
-        // Distances to the nearest track point are mostly noise, so they only decide without the preferred
-        // offset, and whole hours, which most of the world uses, go first.
-        let wholeHours = best.filter { !partHourOffsets.contains($0.offset) }
-        guard let choice = best.first(where: { $0.offset == preferredOffsetSeconds })
-            ?? (wholeHours.isEmpty ? best : wholeHours).min(by: { $0.totalDelta < $1.totalDelta })
-        else { return nil }
-        return CameraOffsetSuggestion(offsetSeconds: choice.offset, isAmbiguous: best.count > 1)
+        func best(of results: [(offset: TimeInterval, count: Int, totalDelta: TimeInterval)])
+            -> (offset: TimeInterval, count: Int, totalDelta: TimeInterval)? {
+            guard let bestCount = results.map(\.count).max(), bestCount > 0 else { return nil }
+            let best = results.filter { $0.count == bestCount }
+            // Distances to the nearest track point are mostly noise, so they only decide without the preferred offset.
+            return best.first { $0.offset == preferredOffsetSeconds } ?? best.min { $0.totalDelta < $1.totalDelta }
+        }
+
+        // A part-hour offset is so close to its neighbors that a photo or two taken before or after the
+        // track can make it win. It has to fit far more photos than any other, and is never certain.
+        let isUnusual = { (offset: TimeInterval) in partHourOffsets.contains(offset) && offset != preferredOffsetSeconds }
+        let usual = best(of: results.filter { !isUnusual($0.offset) })
+        if let unusual = best(of: results.filter { isUnusual($0.offset) }), unusual.count * 4 > (usual?.count ?? 0) * 5 {
+            return CameraOffsetSuggestion(offsetSeconds: unusual.offset, isAmbiguous: true)
+        }
+        guard let usual else { return nil }
+        let isAmbiguous = results.contains {
+            guard $0.offset != usual.offset else { return false }
+            // The preferred offset is likely even when a few photos don't fit it.
+            return $0.count >= usual.count || ($0.offset == preferredOffsetSeconds && $0.count * 10 >= usual.count * 9)
+        }
+        return CameraOffsetSuggestion(offsetSeconds: usual.offset, isAmbiguous: isAmbiguous)
     }
 
     /// This Mac's UTC offset, in seconds, on the day `track` was recorded.

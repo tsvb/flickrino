@@ -58,8 +58,8 @@ struct AnalyticsView: View {
 
     private var canShowInGrid: Bool { model.isLocalIndexReady && gridSource != nil }
 
-    private func showInGrid(_ token: String) {
-        guard let gridSource else { return }
+    private func showInGrid(_ token: String?) {
+        guard let gridSource, let token else { return }
         model.focusSearchToken(token, in: gridSource)
     }
 
@@ -77,12 +77,12 @@ struct AnalyticsView: View {
                     topPhotosSection(analysis)
                     if !analysis.cameras.isEmpty {
                         barSection("Cameras", analysis.cameras) { label in
-                            showInGrid("camera:\(quoted(label))")
+                            showInGrid(ParsedSearchQuery.exactToken("camera", label))
                         }
                     }
                     if !analysis.lenses.isEmpty {
                         barSection("Lenses", analysis.lenses) { label in
-                            showInGrid("lens:\(quoted(label))")
+                            showInGrid(ParsedSearchQuery.exactToken("lens", label))
                         }
                     }
                     if !analysis.focalLengths.isEmpty {
@@ -130,6 +130,10 @@ struct AnalyticsView: View {
             runTask?.cancel()
             chosenPhotos = scopeChoice == .selection ? model.selectedPhotos : []
             await computeInstantAnalysis(for: activeScope)
+        }
+        .onChange(of: model.lastLibrarySource) { _, source in
+            // The album or Smart View being analyzed was deleted.
+            if source == .photostream, scopeChoice == .lastView { scopeChoice = .library }
         }
         .onDisappear {
             runTask?.cancel()
@@ -480,18 +484,6 @@ struct AnalyticsView: View {
         analyzedCount = photos.count
         missingExifCount = computed.missingExif
         analysis = computed.analysis
-    }
-
-    private func quoted(_ value: String) -> String {
-        let cleaned = value
-            .replacingOccurrences(of: "\"", with: "")
-            .replacingOccurrences(of: "\0", with: "")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !cleaned.isEmpty else { return "\"\"" }
-        if cleaned.contains(where: { $0.isWhitespace || $0 == ":" || $0 == "-" }) {
-            return "\"\(cleaned)\""
-        }
-        return cleaned
     }
 
     private func exportCSV() {

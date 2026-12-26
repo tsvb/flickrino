@@ -950,14 +950,9 @@ final class AppModel {
     /// The current search as a Smart View can hold it: one filter, with the album as a search token.
     var filterForSmartView: PhotoFilter {
         var result = effectiveFilter(for: source, base: filter)
-        var token: String?
-        if source == .notInAlbum {
-            token = "is:not-in-album"
-        } else if let title = albumForCurrentSource?.title {
-            // Tokens can't contain a quote, but `album:` also finds part of a title.
-            let longestPart = title.components(separatedBy: "\"").max { $0.count < $1.count } ?? ""
-            if !longestPart.isEmpty { token = "album:\"\(longestPart)\"" }
-        }
+        let token = source == .notInAlbum
+            ? "is:not-in-album"
+            : albumForCurrentSource.flatMap { ParsedSearchQuery.exactToken("album", $0.title) }
         if let token { result.text = result.text.isEmpty ? token : "\(token) \(result.text)" }
         return result
     }

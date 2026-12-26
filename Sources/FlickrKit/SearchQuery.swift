@@ -21,6 +21,8 @@ public indirect enum NumericFilter: Sendable, Equatable {
 /// - `place:kyoto`, `city:paris`, `country:japan`
 /// - `year:2024`, `year:2020..2024`, `views:>=100`, `faves:>0`, `comments:>0`, `width:>=4000`, `height:>=3000`
 /// - `album:"Japan 2025"`, `-album:Archive`
+/// - `camera:="iPhone 15"` for the whole name, where `camera:"iPhone 15"` also finds "iPhone 15 Pro"
+///   (also for `lens:`, `album:`, `place:`, `city:`, and `country:`)
 /// - `is:untagged`, `is:untitled`, `is:no-description`, `is:private`, `is:public`, `is:friends`, `is:family`,
 ///   `is:geotagged`, `is:ungeotagged`, `is:video`, `is:photo`, `is:not-in-album`, `is:in-album`,
 ///   `is:portrait`, `is:landscape`, `is:square`, `is:panorama`, `is:analyzed`, `has:exif`, `has:vision`,
@@ -97,6 +99,15 @@ public struct ParsedSearchQuery: Sendable, Equatable {
     var plainText: String {
         func quoted(_ term: String) -> String { term.contains(where: \.isWhitespace) ? "\"\(term)\"" : term }
         return (includeTerms.map(quoted) + excludeTerms.map { "-\(quoted($0))" }).joined(separator: " ")
+    }
+
+    /// A token for exactly `name`, such as `camera:="iPhone 15"`. Tokens can't contain a quote, so a name
+    /// that does is searched for by its longest part without one.
+    public static func exactToken(_ key: String, _ name: String) -> String? {
+        let parts = name.replacingOccurrences(of: "\0", with: "").components(separatedBy: "\"")
+        let longest = parts.max { $0.count < $1.count } ?? ""
+        guard !longest.isEmpty else { return nil }
+        return "\(key):\(parts.count == 1 ? "=" : "")\"\(longest)\""
     }
 
     public static let maxInputLength = 4_096

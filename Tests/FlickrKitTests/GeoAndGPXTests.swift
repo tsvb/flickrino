@@ -379,14 +379,21 @@ struct GeoAndGPXTests {
             )
         }
         for hours in [5.5, 5.75, 9.5, -3.5] {
-            // With a small gap, only the real offset fits every photo.
-            #expect(suggestion(hours: hours, minutes: stride(from: 0, through: 240, by: 4), gap: 300)
-                == .init(offsetSeconds: hours * 3600, isAmbiguous: false))
-            for first in [0, -10] {
-                let loose = try #require(suggestion(hours: hours, minutes: stride(from: first, through: 240, by: 4), gap: 1800))
-                #expect(loose.isAmbiguous || loose.offsetSeconds == hours * 3600)
+            for (first, gap) in [(0, 300.0), (0, 1800), (-10, 1800)] {
+                let found = try #require(suggestion(hours: hours, minutes: stride(from: first, through: 240, by: 4), gap: gap))
+                #expect(found.isAmbiguous && abs(found.offsetSeconds - hours * 3600) <= 1800, "\(hours) \(first) \(gap)")
             }
         }
+        // In a short burst of photos, only the real offset fits.
+        #expect(suggestion(hours: 5.5, minutes: stride(from: 0, through: 20, by: 1), gap: 60)?.isAmbiguous == true)
+
+        // Photos taken before or after the track don't make a neighboring part-hour offset win:
+        // Newfoundland is 30 minutes from New York in summer, and Eucla 15 minutes from Tokyo.
+        #expect(suggestion(hours: -4, minutes: stride(from: 0, through: 280, by: 10), gap: 1800)?.offsetSeconds == -14_400.0)
+        #expect(suggestion(hours: 9, minutes: stride(from: -45, through: 240, by: 10), gap: 1800)
+            == .init(offsetSeconds: 9 * 3600, isAmbiguous: true))
+        // Nor is a neighboring whole hour certain when this Mac's zone fits nearly as well.
+        #expect(suggestion(hours: -4, minutes: stride(from: 0, through: 320, by: 10), gap: 1800)?.isAmbiguous == true)
     }
 
     @Test("When several time zones match equally well, this Mac's zone is suggested and marked as uncertain")

@@ -7,11 +7,15 @@ import Testing
 @MainActor
 @Suite("Navigation", .serialized)
 struct NavigationTests {
-    /// Photos 1 and 2 are in the album "Japan"; 2 and 3 have no tags.
+    /// Photos 1 and 2 are in the first album; 2 and 3 have no tags.
     private func makeLibrary() async throws -> AppModel {
         let model = try await makeSyncedModel(FakeFlickr(
-            ["1": .init(tags: ["temple"]), "2": .init(), "3": .init()],
-            albums: [.init(id: "9", title: "The \"Big\" Japan Trip", photoIDs: ["1", "2"])]
+            ["1": .init(tags: ["temple"]), "2": .init(), "3": .init(), "4": .init(tags: ["bridge"])],
+            albums: [
+                .init(id: "9", title: "Japan", photoIDs: ["1", "2"]),
+                .init(id: "10", title: "Japan 2023", photoIDs: ["4"]),
+                .init(id: "11", title: "The \"Big\" Trip", photoIDs: ["2", "4"]),
+            ]
         ))
         await model.loadAlbums()
         return model
@@ -72,7 +76,7 @@ struct NavigationTests {
         model.select(source: .album(album.id))
         if fromWorkspace { model.select(source: .aiQueue) }
         await model.deleteAlbum(album)
-        #expect(model.albums.isEmpty)
+        #expect(!model.albums.contains { $0.id == album.id })
         #expect(model.source == expected && model.lastLibrarySource == .photostream)
     }
 
@@ -80,9 +84,13 @@ struct NavigationTests {
     func savedSearchKeepsItsScope() async throws {
         defer { UserDefaults.standard.removeObject(forKey: SavedSmartView.defaultsKey(forUserID: FakeFlickr.userID)) }
         let model = try await makeLibrary()
-        for (source, ids) in [(PhotoSource.album("9"), Set(["2"])), (.notInAlbum, ["3"]), (.photostream, ["2", "3"])] {
+        let cases: [(PhotoSource, String, Set<String>)] = [
+            (.album("9"), "", ["1", "2"]), (.album("9"), "is:untagged", ["2"]), (.album("11"), "", ["2", "4"]),
+            (.notInAlbum, "is:untagged", ["3"]), (.photostream, "is:untagged", ["2", "3"]),
+        ]
+        for (source, text, ids) in cases {
             model.select(source: source)
-            model.filter.text = "is:untagged"
+            model.filter.text = text
             let view = model.saveSmartView(name: "Untagged", icon: "tag", filter: model.filterForSmartView)
             #expect(model.source == .customSmart(view.id))
             try await expectGrid(ids, in: model)

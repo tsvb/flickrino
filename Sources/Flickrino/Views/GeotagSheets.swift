@@ -565,7 +565,7 @@ struct GPXImportSheet: View {
                     .padding(.vertical, 3)
                     .background(color.opacity(0.12), in: Capsule())
                     .help(suggestedOffset.isAmbiguous
-                        ? "Several time zones match these photos equally well. Choose the one the camera was set to."
+                        ? "More than one time zone could match these photos. Choose the one the camera was set to."
                         : "This time zone matches the most photos")
             }
         }

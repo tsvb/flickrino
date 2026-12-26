@@ -72,7 +72,8 @@ photos full size or two side by side.
 
 **Search** — results come from the local index, so they are immediate. Combine
 plain words with tokens: `camera:"Nikon Z 7" iso:>=1600`, `place:kyoto
-year:2020..2024`, `is:untagged -album:Archive`. Save any search as a Smart View.
+year:2020..2024`, `is:untagged -album:Archive`. Names match in part;
+`camera:="Nikon Z 7"` leaves out the Z 7II. Save any search as a Smart View.
 
 **Filter and sort** — a bar above the grid covering sort order (capture date,
 upload date, interestingness), capture and upload date ranges, tags with

@@ -123,9 +123,9 @@ struct SearchQueryTests {
             sampleCoordinate: GeoCoordinate(latitude: 48.85, longitude: 2.35)
         )
         let token = malicious.searchToken
-        #expect(token == #"city:"Paris is:private""#)
+        #expect(token == #"city:" is:private" country:="France""#)
         let parsed = ParsedSearchQuery.parse(token)
-        #expect(parsed.includeCities == ["Paris is:private"])
+        #expect(parsed.includeCities == [" is:private"] && parsed.includeCountries == ["=France"])
         #expect(parsed.isPublic == nil)
     }
 }
@@ -252,6 +252,31 @@ struct SearchResultTests {
             #expect(try await search(index, token) == ["1"], "\(token)")
             #expect(try await search(index, "-\(token)") == ["2"], "\(token)")
         }
+    }
+
+    @Test("An exact name leaves out longer names, and a place its namesakes in other countries")
+    func exactNames() async throws {
+        let index = LibraryIndex(inMemory: true)
+        try await index.upsertPhotos(["1", "2", "3"].map { Photo(id: $0, latitude: 1, longitude: 1) })
+        try await index.updatePlaces([
+            "1": PlaceInfo(name: "", city: "York", country: "United Kingdom"),
+            "2": PlaceInfo(name: "", city: "New York", country: "United States"),
+            "3": PlaceInfo(name: "", city: "York", country: "United States"),
+        ])
+        let album = "100% É_a"
+        try await index.replaceAlbums([Album(id: "a", title: album, photoCount: 1), Album(id: "b", title: "\(album) 2", photoCount: 1)])
+        try await index.replaceAlbumMembership(albumID: "a", photoIDs: ["1"])
+        try await index.replaceAlbumMembership(albumID: "b", photoIDs: ["2"])
+
+        #expect(try await search(index, "city:york") == ["1", "2", "3"])
+        #expect(try await search(index, "city:=york") == ["1", "3"])
+        #expect(try await search(index, "-city:=York") == ["2"])
+        for place in try await index.placeCounts() {
+            #expect(try await search(index, place.searchToken).count == place.count, "\(place.displayLabel)")
+        }
+        #expect(try await search(index, "album:\"\(album)\"") == ["1", "2"])
+        #expect(try await search(index, #require(ParsedSearchQuery.exactToken("album", album))) == ["1"])
+        #expect(ParsedSearchQuery.exactToken("album", "\"\"") == nil)
     }
 
     @Test("Sorting by views ignores faves, and Flickr gets the closest sort it has")
