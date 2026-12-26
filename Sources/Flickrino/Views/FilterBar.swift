@@ -345,7 +345,7 @@ private struct FilterBarSyncIndicator: View {
                 Button {
                     showSearchHelp.toggle()
                 } label: {
-                    Image(systemName: "questionmark.circle")
+                    Image(systemName: "questionmark.circle").accessibilityLabel("Search help")
                         .foregroundStyle(.secondary)
                 }
                 .buttonStyle(.plain)
@@ -655,7 +655,7 @@ private struct SaveSmartViewPopover: View {
                     Button {
                         icon = symbol
                     } label: {
-                        Image(systemName: symbol)
+                        Image(systemName: symbol).accessibilityLabel(symbol.replacingOccurrences(of: ".", with: " "))
                             .font(.callout)
                             .frame(width: 26, height: 26)
                             .background(

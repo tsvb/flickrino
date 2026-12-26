@@ -804,7 +804,7 @@ private struct BatchLocationSection: View {
                     Button {
                         runQuickPlaceSearch()
                     } label: {
-                        Image(systemName: "magnifyingglass")
+                        Image(systemName: "magnifyingglass").accessibilityLabel("Search for place")
                     }
                     .disabled(placeQuery.trimmingCharacters(in: .whitespaces).isEmpty)
                 }

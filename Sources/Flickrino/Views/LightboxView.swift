@@ -474,10 +474,10 @@ struct LightboxView: View {
 
                     if isLeft {
                         HStack(spacing: 4) {
-                            Button { step(by: -1) } label: { Image(systemName: "chevron.left") }
+                            Button { step(by: -1) } label: { Image(systemName: "chevron.left").accessibilityLabel("Previous left photo") }
                                 .disabled(!canStepBack)
                                 .help("Previous left photo (←)")
-                            Button { step(by: 1) } label: { Image(systemName: "chevron.right") }
+                            Button { step(by: 1) } label: { Image(systemName: "chevron.right").accessibilityLabel("Next left photo") }
                                 .disabled(!canStepForward)
                                 .help("Next left photo (→)")
                         }
@@ -485,10 +485,10 @@ struct LightboxView: View {
                         .foregroundStyle(.white.opacity(0.85))
                     } else {
                         HStack(spacing: 4) {
-                            Button { stepCompare(by: -1) } label: { Image(systemName: "chevron.left") }
+                            Button { stepCompare(by: -1) } label: { Image(systemName: "chevron.left").accessibilityLabel("Previous right photo") }
                                 .disabled(!canStepBack)
                                 .help("Previous right candidate (⇧←)")
-                            Button { stepCompare(by: 1) } label: { Image(systemName: "chevron.right") }
+                            Button { stepCompare(by: 1) } label: { Image(systemName: "chevron.right").accessibilityLabel("Next right photo") }
                                 .disabled(!canStepForward)
                                 .help("Next right candidate (⇧→)")
                         }
@@ -673,7 +673,7 @@ struct LightboxView: View {
                     Button {
                         swapComparePhotos()
                     } label: {
-                        Image(systemName: "arrow.left.arrow.right")
+                        Image(systemName: "arrow.left.arrow.right").accessibilityLabel("Swap left and right photos")
                     }
                     .buttonStyle(.plain)
                     .foregroundStyle(.white.opacity(0.85))

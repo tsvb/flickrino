@@ -91,7 +91,7 @@ struct SettingsView: View {
                     Button {
                         revealFlickrAPIKey.toggle()
                     } label: {
-                        Image(systemName: revealFlickrAPIKey ? "eye.slash" : "eye")
+                        Image(systemName: revealFlickrAPIKey ? "eye.slash" : "eye").accessibilityLabel(revealFlickrAPIKey ? "Hide API key" : "Reveal API key")
                             .foregroundStyle(.secondary)
                     }
                     .buttonStyle(.plain)

@@ -157,7 +157,9 @@ If you'd rather the app *could not* delete, reconnect and choose
 | Local index (SQLite + FTS5: metadata, EXIF, AI results) | `~/Library/Application Support/Flickrino/library.sqlite` |
 | Thumbnail cache (SHA256-keyed, 500 MB LRU) | `~/Library/Caches/Flickrino/thumbnails` |
 
-Both caches can be cleared from Settings → Storage.
+Settings → Storage can clear the thumbnail and EXIF caches and rebuild the index
+from Flickr. Signing out removes the index, including EXIF and AI results, from
+this Mac.
 
 ## Layout
 
@@ -200,9 +202,10 @@ graph and coerces at the point of use.
   access again. `build-app.sh` avoids this by signing with your Developer ID
   Application certificate if you have one. To use a different certificate, set
   `CODESIGN_IDENTITY` to its name, or set it to `-` for ad-hoc signing.
-- **Rate limit.** Flickr allows roughly 3600 calls per hour per key. Bulk EXIF
-  analysis is the only thing that gets near it, and its cache means you pay
-  that once.
+- **Rate limit.** Flickr allows roughly 3600 calls per hour per key. Bulk
+  EXIF analysis and edits to thousands of photos can get near it. EXIF is cached,
+  so you pay for that once; a bulk edit that hits the limit stops, says what is
+  left, and keeps those photos selected.
 - **The photostream switches methods when you filter before the library is
   indexed.** With no filter set it
   calls `people.getPhotos`; the moment anything is set it calls `photos.search`,

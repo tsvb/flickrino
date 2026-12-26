@@ -242,7 +242,7 @@ struct TagManagerView: View {
                     .font(.callout)
                 if !searchQuery.isEmpty {
                     Button { searchQuery = "" } label: {
-                        Image(systemName: "xmark.circle.fill")
+                        Image(systemName: "xmark.circle.fill").accessibilityLabel("Clear tag filter")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
@@ -452,7 +452,7 @@ struct TagManagerView: View {
                                     Button {
                                         selectedTags.remove(item.tag)
                                     } label: {
-                                        Image(systemName: "xmark")
+                                        Image(systemName: "xmark").accessibilityLabel("Deselect \(item.tag)")
                                             .font(.system(size: 8, weight: .bold))
                                     }
                                     .buttonStyle(.plain)

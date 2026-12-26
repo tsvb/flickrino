@@ -261,7 +261,7 @@ struct PlacesMapView: View {
                         mapQuery = ""
                         applyMapQuery()
                     } label: {
-                        Image(systemName: "xmark.circle.fill")
+                        Image(systemName: "xmark.circle.fill").accessibilityLabel("Clear search")
                             .foregroundStyle(.secondary)
                     }
                     .buttonStyle(.plain)
@@ -352,7 +352,7 @@ struct PlacesMapView: View {
             Button {
                 fitAllPhotos()
             } label: {
-                Image(systemName: "viewfinder")
+                Image(systemName: "viewfinder").accessibilityLabel("Zoom to fit all photos")
             }
             .controlSize(.small)
             .disabled(model.mapPhotos.isEmpty)
@@ -451,7 +451,7 @@ struct PlacesMapView: View {
                             ungeotaggedQuery = ""
                             triggerUngeotaggedLoad(query: "")
                         } label: {
-                            Image(systemName: "xmark.circle.fill")
+                            Image(systemName: "xmark.circle.fill").accessibilityLabel("Clear search")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }
@@ -485,7 +485,7 @@ struct PlacesMapView: View {
                 Button {
                     showUngeotaggedTray = false
                 } label: {
-                    Image(systemName: "xmark.circle.fill")
+                    Image(systemName: "xmark.circle.fill").accessibilityLabel("Close")
                         .foregroundStyle(.secondary)
                 }
                 .buttonStyle(.plain)
@@ -620,7 +620,7 @@ struct PlacesMapView: View {
             Button {
                 model.selection = []
             } label: {
-                Image(systemName: "xmark.circle.fill")
+                Image(systemName: "xmark.circle.fill").accessibilityLabel("Dismiss")
                     .foregroundStyle(.secondary)
             }
             .buttonStyle(.plain)
@@ -676,7 +676,7 @@ struct PlacesMapView: View {
                 Button {
                     activeCluster = nil
                 } label: {
-                    Image(systemName: "xmark.circle.fill")
+                    Image(systemName: "xmark.circle.fill").accessibilityLabel("Close")
                         .foregroundStyle(.secondary)
                 }
                 .buttonStyle(.plain)
@@ -1112,7 +1112,7 @@ private struct PlaceBrowserPopover: View {
                                 Button {
                                     onOpenInGrid(place)
                                 } label: {
-                                    Image(systemName: "square.grid.2x2")
+                                    Image(systemName: "square.grid.2x2").accessibilityLabel("Open \(place.displayLabel) in photo grid")
                                         .font(.caption)
                                         .foregroundStyle(.secondary)
                                 }

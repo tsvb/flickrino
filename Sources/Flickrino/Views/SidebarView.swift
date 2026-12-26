@@ -89,7 +89,7 @@ struct SidebarView: View {
                             .font(.callout)
                         if !albumQuery.isEmpty {
                             Button { albumQuery = "" } label: {
-                                Image(systemName: "xmark.circle.fill")
+                                Image(systemName: "xmark.circle.fill").accessibilityLabel("Clear album filter")
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
                             }
@@ -123,7 +123,7 @@ struct SidebarView: View {
                         showAlbumSearch.toggle()
                         if !showAlbumSearch { albumQuery = "" }
                     } label: {
-                        Image(systemName: "magnifyingglass")
+                        Image(systemName: "magnifyingglass").accessibilityLabel("Filter albums")
                             .foregroundStyle(showAlbumSearch || !albumQuery.isEmpty ? Color.accentColor : .secondary)
                     }
                     .buttonStyle(.plain)
@@ -138,7 +138,7 @@ struct SidebarView: View {
                             }
                         }
                     } label: {
-                        Image(systemName: "arrow.up.arrow.down")
+                        Image(systemName: "arrow.up.arrow.down").accessibilityLabel("Sort albums")
                             .foregroundStyle(albumSort == .defaultOrder ? .secondary : Color.accentColor)
                     }
                     .menuStyle(.borderlessButton)
@@ -633,7 +633,7 @@ struct SmartViewEditorSheet: View {
                             Button {
                                 icon = symbol
                             } label: {
-                                Image(systemName: symbol)
+                                Image(systemName: symbol).accessibilityLabel(symbol.replacingOccurrences(of: ".", with: " "))
                                     .frame(width: 28, height: 28)
                                     .background(
                                         icon == symbol ? Color.accentColor.opacity(0.22) : Color.secondary.opacity(0.1),
