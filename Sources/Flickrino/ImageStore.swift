@@ -193,7 +193,7 @@ private final class MemoryImageCache: @unchecked Sendable {
 
 /// Off-main actor coordinating URL-level raw download coalescing, decode coalescing,
 /// hardened SHA256 disk caching, and async LRU pruning without blocking on disk/network I/O.
-private actor ImagePipeline {
+actor ImagePipeline {
     struct DecodedImage: Sendable {
         let cgImage: CGImage
         let isNativeResolution: Bool
@@ -239,9 +239,9 @@ private actor ImagePipeline {
     private var bytesSinceLastPrune = 0
     private var isPruning = false
 
-    init(diskDirectory: URL) {
+    init(diskDirectory: URL, session: URLSession = HardenedSession.media) {
         self.diskDirectory = diskDirectory
-        self.session = HardenedSession.media
+        self.session = session
         try? SecureFileIO.ensurePrivateDirectory(diskDirectory)
     }
 
@@ -451,8 +451,10 @@ private actor ImagePipeline {
 
     /// Deterministic SHA256-based filename with a fixed `.cache` extension so cache entries
     /// survive app relaunches without trusting arbitrary remote URL path extensions.
+    ///
+    /// "v2" leaves behind entries from version 1.0.0, which could be Flickr's stand-in for a missing photo.
     static func diskFilename(for url: URL) -> String {
-        let digest = SHA256.hash(data: Data(url.absoluteString.utf8))
+        let digest = SHA256.hash(data: Data("v2 \(url.absoluteString)".utf8))
         let hex = digest.prefix(16).map { String(format: "%02x", $0) }.joined()
         return "\(hex).cache"
     }
@@ -491,7 +493,9 @@ private actor ImagePipeline {
 
         guard let http = response as? HTTPURLResponse,
               (200..<300).contains(http.statusCode),
-              !data.isEmpty else {
+              !data.isEmpty,
+              // Otherwise it would be kept, analyzed, and compared as if it were the photo.
+              !(http.url.map(Downloader.isUnavailablePlaceholder) ?? false) else {
             throw VisionError.imageUnreadable
         }
 

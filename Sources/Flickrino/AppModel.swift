@@ -143,6 +143,7 @@ final class AppModel {
 
     let activity = ActivityProgressStore()
     let syncStatus = SyncStatusStore()
+    @ObservationIgnored let transfers = TransferActivity()
     let mutationCoordinator = PhotoMutationCoordinator()
     /// Photos a bulk edit is working through, so the same edit can't run on them twice at once.
     @ObservationIgnored var photosBeingEdited: Set<String> = []
@@ -1215,6 +1216,7 @@ final class AppModel {
         hasLoadedPhotos = false
         photoDrafts = [:]
         hasOpenEdits = false
+        transfers.stopAll()
 
         // Cancel every in-flight mutation, write-through SQLite task, sync, refresh, and background job.
         let previousTracked = Array(trackedMutationTasks.values)
@@ -2115,7 +2117,7 @@ final class AppModel {
     var unfinishedWork: String? {
         var parts: [String] = []
         if activity.activeRunCount > 0 { parts.append("Changes are still being made on Flickr.") }
-        if let transfer = activity.transfer { parts.append(transfer) }
+        if let transfers = transfers.unfinished { parts.append(transfers) }
         if visionQueue.isRunning { parts.append("The AI queue is still running.") }
         let drafts = photoDrafts.count + (hasOpenEdits ? 1 : 0)
         if drafts > 0 {
@@ -3094,6 +3096,18 @@ final class AppModel {
         photos = order.compactMap { photoByID[$0] }
     }
 
+    /// Brings the index up to date before a backup is planned from it.
+    /// Returns false if Flickr couldn't be checked, leaving the index as it was after the last sync.
+    func refreshLibraryForBackup() async throws -> Bool {
+        // A sync that is already running may have started before the newest photos arrived, and
+        // starting another would end it, which for a rebuild means starting over.
+        while isSyncingIndex { try await Task.sleep(for: .milliseconds(50)) }
+        let lastSync = indexStats.lastIncrementalSync
+        startIndexSync()
+        while isSyncingIndex { try await Task.sleep(for: .milliseconds(50)) }
+        return indexStats.lastIncrementalSync != lastSync
+    }
+
     /// Builds a `BackupExporter` plan for selected photos, a single album, or the entire library.
     /// Throws rather than returning a partial plan, so a backup never looks complete when it is not.
     func buildBackupPlan(
@@ -3101,59 +3115,89 @@ final class AppModel {
         fullLibrary: Bool = false,
         organizeIntoAlbumFolders: Bool = true
     ) async throws -> [BackupPlanItem] {
-        guard fullLibrary || album != nil else {
-            return BackupExporter.buildPlan(photos: selectedPhotos, organizeIntoAlbumFolders: false)
-        }
-
         // What is shown may be older than the index: another task could have found it damaged.
         await refreshIndexStats()
-        if isLocalIndexComplete {
+        let memberships = isLocalIndexComplete ? try await libraryIndex.allAlbumMemberships() : nil
+        guard fullLibrary || album != nil else {
+            return BackupExporter.buildPlan(
+                photos: selectedPhotos,
+                albums: albums,
+                albumMemberships: memberships ?? [:],
+                organizeIntoAlbumFolders: false,
+                membershipsAreComplete: memberships != nil
+            )
+        }
+
+        if let memberships {
             let photos = try await libraryIndex.search(
                 scope: fullLibrary ? .all : .album(album?.id ?? ""),
                 filter: PhotoFilter(),
                 limit: .max,
                 includeTotal: false
             ).photos
-            if fullLibrary {
-                return BackupExporter.buildPlan(
-                    photos: photos,
-                    albums: albums,
-                    albumMemberships: try await libraryIndex.allAlbumMemberships(),
-                    organizeIntoAlbumFolders: organizeIntoAlbumFolders
+            if !fullLibrary, let album {
+                return Self.albumBackupPlan(
+                    album, among: albums, photos: photos, memberships: memberships, organize: organizeIntoAlbumFolders
                 )
             }
-            return Self.albumBackupPlan(album, photos: photos, organize: organizeIntoAlbumFolders)
+            return BackupExporter.buildPlan(
+                photos: photos,
+                albums: albums,
+                albumMemberships: memberships,
+                organizeIntoAlbumFolders: organizeIntoAlbumFolders
+            )
         }
 
         // The index is still being built, so ask Flickr directly.
         guard let client else { throw FlickrError.notAuthenticated }
         if let album, !fullLibrary {
             let photos = try await Self.allPages { try await client.photos(inAlbum: album.id, page: $0, perPage: 500) }
-            return Self.albumBackupPlan(album, photos: photos, organize: organizeIntoAlbumFolders)
+            return Self.albumBackupPlan(
+                album,
+                among: organizeIntoAlbumFolders ? try await client.albums() : [],
+                photos: photos,
+                memberships: nil,
+                organize: organizeIntoAlbumFolders
+            )
         }
         let photos = try await Self.allPages { try await client.myPhotos(page: $0, perPage: 500) }
         guard organizeIntoAlbumFolders else {
-            return BackupExporter.buildPlan(photos: photos, organizeIntoAlbumFolders: false)
+            return BackupExporter.buildPlan(
+                photos: photos, organizeIntoAlbumFolders: false, membershipsAreComplete: false
+            )
         }
         let liveAlbums = try await client.albums()
-        var memberships: [String: [String]] = [:]
+        var liveMemberships: [String: [String]] = [:]
         for album in liveAlbums {
-            memberships[album.id] = try await client.albumPhotoIDs(inAlbum: album.id)
+            liveMemberships[album.id] = try await client.albumPhotoIDs(inAlbum: album.id)
         }
         return BackupExporter.buildPlan(
             photos: photos,
             albums: liveAlbums,
-            albumMemberships: memberships,
+            albumMemberships: liveMemberships,
             organizeIntoAlbumFolders: true
         )
     }
 
-    private static func albumBackupPlan(_ album: Album?, photos: [Photo], organize: Bool) -> [BackupPlanItem] {
-        BackupExporter.buildPlan(
+    /// - Parameters:
+    ///   - albums: every album, so the folder gets the same name as in a library backup.
+    ///   - memberships: nil if only this album's photos are known.
+    private static func albumBackupPlan(
+        _ album: Album,
+        among albums: [Album],
+        photos: [Photo],
+        memberships: [String: [String]]?,
+        organize: Bool
+    ) -> [BackupPlanItem] {
+        var known = memberships ?? [:]
+        known[album.id] = photos.map(\.id)
+        return BackupExporter.buildPlan(
             photos: photos,
-            albums: album.map { [$0] } ?? [],
-            albumMemberships: album.map { [$0.id: photos.map(\.id)] } ?? [:],
-            organizeIntoAlbumFolders: organize
+            albums: albums.contains { $0.id == album.id } ? albums : albums + [album],
+            albumMemberships: known,
+            organizeIntoAlbumFolders: organize,
+            onlyAlbumID: album.id,
+            membershipsAreComplete: memberships != nil
         )
     }
 

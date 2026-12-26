@@ -24,12 +24,19 @@ struct BackupRunTests {
         into folder: URL,
         model: AppModel,
         sidecars: Bool = false,
-        retryFailuresOnly: Bool = false
+        retryFailuresOnly: Bool = false,
+        acceptStaleLibrary: Bool = false
     ) async {
         await run.start(
             scope: scope, into: folder, size: .original, skipExisting: true,
-            writeSidecars: sidecars, organizeByAlbum: true, retryFailuresOnly: retryFailuresOnly, model: model
+            writeSidecars: sidecars, organizeByAlbum: true, retryFailuresOnly: retryFailuresOnly,
+            acceptStaleLibrary: acceptStaleLibrary, model: model
         )
+    }
+
+    private func manifest(in folder: URL) throws -> [String: Any] {
+        let data = try Data(contentsOf: folder.appendingPathComponent("backup-manifest.json"))
+        return try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])
     }
 
     /// Every visible file under `folder`, as a relative path.
@@ -37,7 +44,7 @@ struct BackupRunTests {
         Set((FileManager.default.subpaths(atPath: folder.path) ?? ["unreadable"]).filter {
             var isDirectory: ObjCBool = false
             FileManager.default.fileExists(atPath: folder.appendingPathComponent($0).path, isDirectory: &isDirectory)
-            return !isDirectory.boolValue
+            return !isDirectory.boolValue && !$0.hasPrefix(".")
         })
     }
 
@@ -128,6 +135,104 @@ struct BackupRunTests {
             #expect(model.banner?.message == "Backup finished: 2 downloaded.")
             #expect(run.failedPlanItems.isEmpty)
             #expect(files(in: folder) == libraryFiles.union(["backup-manifest.json"]))
+            let manifest = try manifest(in: folder)
+            #expect(manifest["totalPhotos"] as? Int == 5)
+            #expect(manifest["scope"] as? String == "Entire Library")
+        }
+    }
+
+    @Test("A backup checks Flickr first, so photos added elsewhere since the last sync are in it")
+    func syncsFirst() async throws {
+        let server = makeServer()
+        let model = try await makeSyncedModel(server)
+        server.state.withLock {
+            $0.photos["6"] = .init(title: "P6")
+            $0.recent = ["6"]
+            $0.albums[1].photoIDs.append("6")
+        }
+        try await withTemporaryFolder { folder in
+            await start(BackupRun(), .fullLibrary, into: folder, model: model)
+            #expect(files(in: folder).contains("Best/P6_6.jpg"))
+            #expect(model.banner?.message == "Backup finished: 6 downloaded.")
+        }
+    }
+
+    @Test("If Flickr can't be checked, nothing is backed up until that is accepted, and the manifest gives the library's date")
+    func staleLibrary() async throws {
+        let server = makeServer()
+        let model = try await makeSyncedModel(server)
+        server.state.withLock { $0.failing = ["flickr.photos.recentlyUpdated"] }
+        try await withTemporaryFolder { folder in
+            let run = BackupRun()
+            await start(run, .fullLibrary, into: folder, model: model)
+            #expect(run.staleLibrary?.lastSync != nil)
+            #expect(!run.isBusy && run.lastSummary == nil)
+            #expect(files(in: folder).isEmpty)
+
+            await start(run, .fullLibrary, into: folder, model: model, acceptStaleLibrary: true)
+            #expect(run.staleLibrary == nil)
+            #expect(files(in: folder) == libraryFiles.union(["backup-manifest.json"]))
+            let manifest = try manifest(in: folder)
+            #expect(manifest["libraryAsOf"] != nil)
+        }
+    }
+
+    @Test("Without a connection, the backup stops with one message instead of a list of failures")
+    func stopsWithoutConnection() async throws {
+        let server = makeServer()
+        server.state.withLock { state in (6...40).forEach { state.photos[String($0)] = .init(title: "P\($0)") } }
+        let model = try await makeSyncedModel(server)
+        server.state.withLock { $0.dropped = ["download", "flickr.test.login"] }
+        try await withTemporaryFolder { folder in
+            let run = BackupRun(reconnectPatience: .zero)
+            await start(run, .fullLibrary, into: folder, model: model)
+            #expect(run.lastSummary?.stopReason == .unreachable)
+            #expect(run.failedPlanItems.isEmpty)
+            #expect(model.banner?.message.hasPrefix("Backup stopped. ") == true)
+            #expect(model.banner?.message.hasSuffix("0 of 40 photos saved. Start it again to get the rest.") == true)
+            #expect(model.banner?.kind == .failure)
+        }
+    }
+
+    @Test("Signing out stops a backup")
+    func signingOutStops() async throws {
+        let server = makeServer()
+        let model = try await makeSyncedModel(server)
+        server.state.withLock { $0.held = ["download"] }
+        try await withTemporaryFolder { folder in
+            let run = BackupRun()
+            let task = Task { await start(run, .fullLibrary, into: folder, model: model) }
+            try await eventually("photos are loading") { server.requestCount("download") > 0 }
+            model.token = nil
+            model.transfers.stopAll()
+            await task.value
+            #expect(!run.isBusy)
+            #expect(files(in: folder).isEmpty)
+        }
+    }
+
+    @Test("A backup folder that is gone is asked about, never replaced by Downloads")
+    func missingDestination() async throws {
+        try await withTemporaryFolder { folder in
+            let fallback = folder.appendingPathComponent("Downloads")
+            let backup = folder.appendingPathComponent("Backup", isDirectory: true)
+            try FileManager.default.createDirectory(at: backup, withIntermediateDirectories: true)
+            let bookmark = try backup.bookmarkData()
+            func restore(_ bookmark: Data?, _ path: String) -> BackupDestination? {
+                BackupDestination.restore(bookmark: bookmark, path: path, fallback: fallback).0
+            }
+            func isBackup(_ destination: BackupDestination?) -> Bool {
+                guard case let .available(url) = destination else { return false }
+                return url.resolvingSymlinksInPath().path == backup.path
+            }
+            #expect(restore(nil, "") == .available(fallback))
+            #expect(isBackup(restore(nil, backup.path)))
+            #expect(isBackup(restore(bookmark, backup.path)))
+
+            try FileManager.default.removeItem(at: backup)
+            for destination in [restore(nil, backup.path), restore(bookmark, backup.path)] {
+                guard case .missing = destination else { Issue.record("\(String(describing: destination))"); continue }
+            }
         }
     }
 

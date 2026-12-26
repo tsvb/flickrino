@@ -16,6 +16,8 @@ struct DownloadSource: Sendable, Equatable {
     let url: URL
     /// True when `url` is a video stream rather than a still image.
     let isVideoStream: Bool
+    /// True when the original was asked for but Flickr only offers a smaller or converted copy.
+    var isReduced = false
 
     private static let videoExtensions: Set<String> = ["mp4", "m4v", "mov", "avi", "mpg", "mpeg", "wmv", "3gp", "webm", "mkv"]
 
@@ -39,7 +41,10 @@ struct DownloadSource: Sendable, Equatable {
             guard let url = FlickrClient.selectVideoDownloadURL(from: entries, original: size == .original) else {
                 throw FlickrError.malformedResponse("no downloadable video stream for \(photo.id)")
             }
-            return DownloadSource(url: url, isVideoStream: true)
+            let isOriginal = entries.contains {
+                $0.source == url.absoluteString && $0.label.caseInsensitiveCompare("Video Original") == .orderedSame
+            }
+            return DownloadSource(url: url, isVideoStream: true, isReduced: size == .original && !isOriginal)
         }
 
         if let direct = photo.url(size: size), URLValidator.isValidFlickrMediaURL(direct) {
@@ -64,13 +69,13 @@ struct DownloadSource: Sendable, Equatable {
         }
         for label in preferred {
             if let match = stills.first(where: { $0.label == label }) {
-                return DownloadSource(url: match.url, isVideoStream: false)
+                return DownloadSource(url: match.url, isVideoStream: false, isReduced: size == .original && label != "Original")
             }
         }
         guard let largest = stills.last else {
             throw FlickrError.malformedResponse("no valid downloadable size for photo \(photo.id)")
         }
-        return DownloadSource(url: largest.url, isVideoStream: false)
+        return DownloadSource(url: largest.url, isVideoStream: false, isReduced: size == .original)
     }
 
     /// Whether a redirect target may supply the bytes.
@@ -122,6 +127,7 @@ extension DownloadSource {
                 } else {
                     do {
                         try validate(response)
+                        try checkContents(of: temp, response: response)
                     } catch {
                         try? FileManager.default.removeItem(at: temp)
                         throw error
@@ -145,8 +151,7 @@ extension DownloadSource {
         if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
             throw DownloadError("HTTP \(http.statusCode)")
         }
-        // Flickr can answer for a missing photo by redirecting to a stock "unavailable" picture.
-        if response.url?.lastPathComponent.lowercased().hasPrefix("photo_unavailable") == true {
+        if let finalURL = response.url, Downloader.isUnavailablePlaceholder(finalURL) {
             throw DownloadError("Flickr says this photo is unavailable")
         }
         let type = response.mimeType?.lowercased() ?? ""
@@ -155,9 +160,25 @@ extension DownloadSource {
         }
     }
 
+    /// The system reports a download that ends early only when the server said how long it would be.
+    private func checkContents(of file: URL, response: URLResponse) throws {
+        let kind = isVideoStream ? "video" : "photo"
+        let size = Int64(try file.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0)
+        guard size > 0 else { throw DownloadError("Flickr sent an empty file") }
+        if response.expectedContentLength > 0 {
+            guard size >= response.expectedContentLength else { throw DownloadError("The \(kind) arrived incomplete") }
+            return
+        }
+        switch MediaFile.condition(of: file) {
+        case .whole, .unverifiable: return
+        case .truncated: throw DownloadError("The \(kind) arrived incomplete")
+        case .unrecognized: throw DownloadError("Flickr sent something other than the \(kind)")
+        }
+    }
+
     private static func isTransient(_ error: URLError) -> Bool {
         switch error.code {
-        case .timedOut, .networkConnectionLost, .cannotConnectToHost: return true
+        case .timedOut, .networkConnectionLost, .cannotConnectToHost, .dnsLookupFailed: return true
         default: return false
         }
     }
@@ -168,6 +189,11 @@ public actor Downloader {
 
     public init(client: FlickrClient) {
         self.client = client
+    }
+
+    /// Flickr can answer for a missing photo by redirecting to a stock "unavailable" picture.
+    public static func isUnavailablePlaceholder(_ url: URL) -> Bool {
+        url.lastPathComponent.lowercased().hasPrefix("photo_unavailable")
     }
 
     /// Downloads a batch, reporting after each file. Runs a handful at a time —

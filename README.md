@@ -95,12 +95,16 @@ much of the library that covers. Text search accepts `-` to exclude a term
 
 **Upload** — drag and drop or file picker. Set title, description, tags,
 privacy, and a destination album for the batch. Uploads run serially with
-per-file status, so a single rejected file doesn't sink the run.
+per-file status, so a single rejected file doesn't sink the run. If the
+connection drops before Flickr answers, the app looks for the photo there before
+sending it again.
 
 **Download and back up** — any size from thumbnail to original, for the
 selection, one album, or the whole library, sorted into album folders. Running it
-again fetches only what's missing. It can also write a JSON file next to each
-photo with its title, tags, albums, EXIF, and AI results.
+again checks Flickr for changes and fetches only what's missing, incomplete, or
+replaced since. It can also write a JSON file next to each photo with its title,
+tags, albums, EXIF, and AI results. A hidden `.flickrino-backup.json` in the
+backup folder remembers which version of each photo was saved.
 
 **Places** — your geotagged photos on a map. Geotag by dragging photos onto the
 map, searching for a place, or matching a GPX track by capture time.
@@ -177,6 +181,9 @@ Sources/FlickrKit/          # no UI, fully testable
   ClaudeVision, GeminiVision, AppleVisionAnalyzer, LocalServerVision
                             # AI providers
   BackupExporter.swift      # incremental backups into album folders
+  BackupRecord.swift        # which version of each photo a backup holds
+  MediaFile.swift           # tells whole photos and videos from cut-off ones
+  TransferProblem.swift     # problems that end a whole upload or backup
   DuplicateFinder.swift, TagTaxonomy.swift, GPXMatcher.swift
   Downloader.swift, ExifCache.swift, Keychain.swift, JSONValue.swift
 
@@ -184,6 +191,7 @@ Sources/Flickrino/          # SwiftUI app
   AppModel.swift            # all app state, @Observable
   UploadQueue.swift         # staging, scanning, and uploading files
   BackupRun.swift           # one backup's plan, progress, and result
+  TransferActivity.swift    # keeps the Mac awake, stops transfers at sign-out
   Views/
 
 Tests/FlickrKitTests/       # OAuth vectors, response parsing, EXIF normalization, sync

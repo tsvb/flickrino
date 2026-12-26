@@ -33,8 +33,44 @@ public struct UploadOptions: Sendable {
     }
 }
 
+public enum UploadError: LocalizedError {
+    /// The whole file was sent, or may have been, but Flickr's answer never came. Sending it again
+    /// without looking for it first could put it on Flickr twice.
+    case unconfirmed(reason: any Error)
+    case fileChanged
+
+    public var errorDescription: String? {
+        switch self {
+        case .unconfirmed: "The connection ended before Flickr confirmed this upload."
+        case .fileChanged: "This file changed while it was being read. Try again once it has finished saving."
+        }
+    }
+}
+
+/// Follows how much of an upload has left this Mac.
+private final class UploadProgressDelegate: NSObject, URLSessionTaskDelegate, Sendable {
+    private let progress = Mutex<(sent: Int64, expected: Int64)>((0, 0))
+
+    var sent: Int64 { progress.withLock { $0.sent } }
+    var expected: Int64 { progress.withLock { $0.expected } }
+
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        didSendBodyData bytesSent: Int64,
+        totalBytesSent: Int64,
+        totalBytesExpectedToSend: Int64
+    ) {
+        // The count starts over if the system sends the body again on a new connection.
+        progress.withLock { $0 = (max($0.sent, totalBytesSent), totalBytesExpectedToSend) }
+    }
+}
+
 public extension FlickrClient {
     /// Uploads one file and returns the new photo ID.
+    ///
+    /// Throws `UploadError.unconfirmed` if the file may be on Flickr anyway. Look for it with
+    /// `findUpload` before sending it again. After any other error the file was not uploaded.
     ///
     /// The upload endpoint is not part of the REST API: it takes multipart form data
     /// and answers in XML. The OAuth signature covers only the text parameters —
@@ -95,18 +131,126 @@ public extension FlickrClient {
         request.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
         request.timeoutInterval = 300
 
-        let (data, response) = try await uploadSession.upload(for: request, fromFile: tempURL)
+        let progress = UploadProgressDelegate()
+        let data: Data, response: URLResponse
+        do {
+            (data, response) = try await uploadSession.upload(for: request, fromFile: tempURL, delegate: progress)
+        } catch {
+            guard Self.mayHaveArrived(after: error, sent: progress.sent, expected: progress.expected) else { throw error }
+            throw UploadError.unconfirmed(reason: error)
+        }
         guard let http = response as? HTTPURLResponse else {
-            throw FlickrError.malformedResponse("no HTTP response from upload")
+            throw UploadError.unconfirmed(reason: FlickrError.malformedResponse("no HTTP response from upload"))
         }
         let xml = String(decoding: data, as: UTF8.self)
         guard (200..<300).contains(http.statusCode) else {
-            throw FlickrError.http(
+            let error = FlickrError.http(
                 status: http.statusCode,
                 body: HardenedSession.redactSensitiveText(xml)
             )
+            // A 4xx answer turns the request down. Anything else can come from a server in front of
+            // the one that already has the file.
+            guard (400..<500).contains(http.statusCode), http.statusCode != 408 else {
+                throw UploadError.unconfirmed(reason: error)
+            }
+            throw error
         }
-        return try Self.parseUploadResponse(xml)
+        do {
+            return try Self.parseUploadResponse(xml)
+        } catch FlickrError.api(code: 6, _) {
+            throw TransferProblem.uploadLimitReached
+        } catch let error as FlickrError {
+            if case .api = error { throw error }
+            throw UploadError.unconfirmed(reason: error)
+        }
+    }
+
+    /// Whether Flickr may have received the whole file even though the request ended with `error`.
+    static func mayHaveArrived(after error: any Error, sent: Int64, expected: Int64) -> Bool {
+        // Without its last bytes the request is not complete, and Flickr has nothing to save.
+        if expected > 0 { return sent >= expected }
+        // The system reported no progress, which usually, but not always, means nothing was sent.
+        guard let error = error as? URLError else { return !(error is CancellationError) }
+        switch error.code {
+        case .cancelled, .cannotFindHost, .cannotConnectToHost, .dnsLookupFailed, .notConnectedToInternet,
+             .internationalRoamingOff, .dataNotAllowed, .secureConnectionFailed, .cannotOpenFile, .fileDoesNotExist:
+            return false
+        default:
+            return true
+        }
+    }
+
+    /// Looks for an upload whose answer never came, and returns its photo ID or nil if it is not there.
+    ///
+    /// Compares the title, the kind of file, and, for photos, the size and capture time, among photos
+    /// that arrived around the attempt. Taking another photo for this one would lose the file, so
+    /// anything that differs rules a photo out.
+    /// - Parameter excluding: photos known to be something else, such as this queue's other uploads.
+    func findUpload(
+        of fileURL: URL,
+        title: String,
+        isVideo: Bool,
+        startedAt: Date,
+        endedAt: Date,
+        excluding: Set<String> = []
+    ) async throws -> String? {
+        // Flickr turns down requests from a clock that is off by more than a few minutes, so it can't be
+        // off by more. Afterward, it can take a while to finish with a file it already has.
+        let earliest = startedAt.addingTimeInterval(-10 * 60)
+        let latest = endedAt.addingTimeInterval(60 * 60)
+        let (recent, isComplete) = try await photosUploaded(from: earliest, to: latest)
+
+        let local = isVideo ? nil : await Task.detached { UploadDuplicateChecker.fingerprint(for: fileURL) }.value
+        let wanted = Self.comparableTitle(title)
+        let match = recent.first { photo in
+            guard !excluding.contains(photo.id),
+                  Self.comparableTitle(photo.title) == wanted,
+                  (photo.media.lowercased() == "video") == isVideo else { return false }
+            if let uploaded = photo.dateUploaded, uploaded < earliest || uploaded > latest { return false }
+            if let width = local?.pixelWidth, let height = local?.pixelHeight,
+               let remoteWidth = photo.originalWidth, let remoteHeight = photo.originalHeight,
+               // Flickr turns photos upright, which swaps the sides.
+               Set([width, height]) != Set([remoteWidth, remoteHeight]) { return false }
+            if let taken = local?.dateTaken, let remoteTaken = photo.dateTaken,
+               abs(taken.timeIntervalSince(remoteTaken)) > 2 { return false }
+            return true
+        }
+        // A list with gaps can show that the photo is there, but not that it is missing.
+        guard match != nil || isComplete else {
+            throw FlickrError.malformedResponse("Flickr returned an incomplete photo list")
+        }
+        return match?.id
+    }
+
+    /// The photos that arrived between two dates, and whether that is all of them.
+    private func photosUploaded(from earliest: Date, to latest: Date) async throws -> (photos: [Photo], isComplete: Bool) {
+        let token = try requireToken()
+        var found: [String: Photo] = [:]
+        var page = 1
+        while true {
+            try Task.checkCancellation()
+            let list = try await call("flickr.people.getPhotos", [
+                "user_id": token.userID,
+                "min_upload_date": String(Int(earliest.timeIntervalSince1970)),
+                "max_upload_date": String(Int(latest.timeIntervalSince1970.rounded(.up))),
+                "extras": Self.photoExtras,
+                "per_page": "500",
+                "page": String(page),
+            ])["photos"]
+            guard let total = list["total"].int else {
+                throw FlickrError.malformedResponse("photo list has no total")
+            }
+            let known = found.count
+            for photo in try Self.page(from: list).photos { found[photo.id] = photo }
+            if found.count >= total { return (Array(found.values), true) }
+            // Flickr answers a page past the end with the last one, so look for new photos, not for an empty page.
+            guard found.count > known else { return (Array(found.values), false) }
+            page += 1
+        }
+    }
+
+    private static func comparableTitle(_ title: String) -> String {
+        title.split(whereSeparator: \.isWhitespace).joined(separator: " ")
     }
 
     /// Removes abandoned `flickrino-upload-*.body` staging files older than `age` seconds.
@@ -165,7 +309,7 @@ public extension FlickrClient {
         }
     }
 
-    private static func writeMultipartBody(
+    static func writeMultipartBody(
         to destination: URL,
         boundary: String,
         fields: [String: String],
@@ -198,13 +342,42 @@ public extension FlickrClient {
 
         let input = try FileHandle(forReadingFrom: fileURL)
         defer { try? input.close() }
+        let before = try FileVersion(of: input)
         let chunkSize = 256 * 1024
-        while let chunk = try input.read(upToCount: chunkSize), !chunk.isEmpty {
+        var copied: Int64 = 0
+        while true {
             if isCancelled() { throw CancellationError() }
-            try output.write(contentsOf: chunk)
+            // Without a pool of their own, the chunks would stay in memory until the whole file is read.
+            let count = try autoreleasepool {
+                guard let chunk = try input.read(upToCount: chunkSize), !chunk.isEmpty else { return 0 }
+                try output.write(contentsOf: chunk)
+                return chunk.count
+            }
+            guard count > 0 else { break }
+            copied += Int64(count)
+            // Stop now: a file that is still being written could keep growing as fast as it is read.
+            guard copied <= before.size else { throw UploadError.fileChanged }
         }
+        // A photo still being exported or synced would otherwise arrive on Flickr damaged.
+        guard copied == before.size, try FileVersion(of: input) == before else { throw UploadError.fileChanged }
 
         try write("\r\n--\(boundary)--\r\n")
+    }
+
+    private struct FileVersion: Equatable {
+        let size: Int64
+        let modifiedSeconds: Int
+        let modifiedNanoseconds: Int
+
+        init(of handle: FileHandle) throws {
+            var info = stat()
+            guard fstat(handle.fileDescriptor, &info) == 0 else {
+                throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+            }
+            size = Int64(info.st_size)
+            modifiedSeconds = info.st_mtimespec.tv_sec
+            modifiedNanoseconds = info.st_mtimespec.tv_nsec
+        }
     }
 
     /// Makes a file name safe inside a quoted multipart header, so it cannot end the header early.
@@ -272,10 +445,10 @@ private final class UploadResponseParser: NSObject, XMLParserDelegate {
         if !trimmed.isEmpty {
             return trimmed
         }
-        throw FlickrError.api(
-            code: errorCode ?? -1,
-            message: errorMessage ?? "upload rejected"
-        )
+        guard let errorCode else {
+            throw FlickrError.malformedResponse(String(xml.prefix(300)))
+        }
+        throw FlickrError.api(code: errorCode, message: errorMessage ?? "upload rejected")
     }
 
     func parser(

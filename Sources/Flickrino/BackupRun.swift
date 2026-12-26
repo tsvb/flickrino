@@ -12,15 +12,41 @@ final class BackupRun {
         case fullLibrary
     }
 
+    /// A library backup that is waiting for an answer, because Flickr couldn't be checked for new photos.
+    struct StaleLibrary: Equatable {
+        var lastSync: Date?
+    }
+
+    private struct LastRun {
+        var scope: Scope
+        var organizeByAlbum: Bool
+        var destination: URL
+        var size: PhotoSize
+        var libraryAsOf: Date?
+        /// This run and the retries that followed it, counted as one.
+        var total: BackupSummary
+    }
+
     private(set) var isPreparingPlan = false
     private(set) var isRunning = false
     private(set) var progress: BackupProgress?
     private(set) var failedPlanItems: [BackupPlanItem] = []
     private(set) var lastSummary: BackupSummary?
+    /// Set when `start` ended without backing anything up. Start again with `acceptStaleLibrary` to go ahead.
+    var staleLibrary: StaleLibrary?
+    @ObservationIgnored private var lastRun: LastRun?
+
+    @ObservationIgnored private let reconnectPatience: Duration
+
+    init(reconnectPatience: Duration = .seconds(60)) {
+        self.reconnectPatience = reconnectPatience
+    }
 
     var isBusy: Bool { isRunning || isPreparingPlan }
 
-    /// - Parameter retryFailuresOnly: repeats only what failed last time, ignoring `scope`.
+    /// - Parameters:
+    ///   - retryFailuresOnly: repeats only what failed last time, ignoring `scope`.
+    ///   - acceptStaleLibrary: plans from the last sync if Flickr can't be checked for new photos.
     func start(
         scope: Scope,
         into destination: URL,
@@ -29,48 +55,86 @@ final class BackupRun {
         writeSidecars: Bool,
         organizeByAlbum: Bool,
         retryFailuresOnly: Bool = false,
+        acceptStaleLibrary: Bool = false,
+        model: AppModel
+    ) async {
+        guard !isBusy else { return }
+        staleLibrary = nil
+        await model.transfers.run("Backing up photos") {
+            await self.run(
+                scope: scope, into: destination, size: size, skipExisting: skipExisting,
+                writeSidecars: writeSidecars, organizeByAlbum: organizeByAlbum,
+                retryFailuresOnly: retryFailuresOnly, acceptStaleLibrary: acceptStaleLibrary, model: model
+            )
+        }
+    }
+
+    private func run(
+        scope: Scope,
+        into destination: URL,
+        size: PhotoSize,
+        skipExisting: Bool,
+        writeSidecars: Bool,
+        organizeByAlbum: Bool,
+        retryFailuresOnly: Bool,
+        acceptStaleLibrary: Bool,
         model: AppModel
     ) async {
         guard let client = model.client else { return }
 
         let plan: [BackupPlanItem]
-        if retryFailuresOnly, !failedPlanItems.isEmpty {
+        var scope = scope
+        var organizeByAlbum = organizeByAlbum
+        var libraryAsOf: Date?
+        var earlier: BackupSummary?
+        let isRetry = retryFailuresOnly && !failedPlanItems.isEmpty
+        if isRetry, let lastRun {
             plan = failedPlanItems
+            // The choices in the sheet may have changed since.
+            (scope, organizeByAlbum, libraryAsOf) = (lastRun.scope, lastRun.organizeByAlbum, lastRun.libraryAsOf)
+            if lastRun.destination == destination, lastRun.size == size { earlier = lastRun.total }
         } else {
             isPreparingPlan = true
-            let built: [BackupPlanItem]
+            defer { isPreparingPlan = false }
             do {
+                if scope != .selected, model.isLocalIndexComplete {
+                    let isCurrent = try await model.refreshLibraryForBackup()
+                    guard model.token?.userID == client.userID else { return }
+                    libraryAsOf = model.indexStats.lastIncrementalSync ?? model.indexStats.lastFullSync
+                    guard isCurrent || acceptStaleLibrary else {
+                        staleLibrary = StaleLibrary(lastSync: libraryAsOf)
+                        return
+                    }
+                }
                 switch scope {
                 case .selected:
-                    built = try await model.buildBackupPlan(
+                    plan = try await model.buildBackupPlan(
                         album: nil,
                         fullLibrary: false,
                         organizeIntoAlbumFolders: false
                     )
                 case let .album(album):
-                    built = try await model.buildBackupPlan(
+                    plan = try await model.buildBackupPlan(
                         album: album,
                         fullLibrary: false,
                         organizeIntoAlbumFolders: organizeByAlbum
                     )
                 case .fullLibrary:
-                    built = try await model.buildBackupPlan(
+                    plan = try await model.buildBackupPlan(
                         album: nil,
                         fullLibrary: true,
                         organizeIntoAlbumFolders: organizeByAlbum
                     )
                 }
             } catch {
-                isPreparingPlan = false
                 if !(error is CancellationError), !Task.isCancelled {
                     let reason = HardenedSession.redactSensitiveText(error.localizedDescription)
                     model.report("Backup not started: couldn\u{2019}t list every photo. \(reason)", kind: .failure)
                 }
                 return
             }
-            isPreparingPlan = false
-            guard !Task.isCancelled else { return }
-            plan = built
+            // Signing out empties the library, so a plan made meanwhile may be missing photos.
+            guard !Task.isCancelled, model.token?.userID == client.userID else { return }
         }
 
         guard !plan.isEmpty else {
@@ -102,7 +166,9 @@ final class BackupRun {
             skipExisting: skipExisting,
             writeJSONSidecars: writeSidecars,
             writeManifest: scope != .selected || writeSidecars,
-            organizeIntoAlbumFolders: scope != .selected && organizeByAlbum
+            organizeIntoAlbumFolders: scope != .selected && organizeByAlbum,
+            scopeName: isRetry && earlier == nil ? "Retried from \(scope.name)" : scope.name,
+            libraryAsOf: libraryAsOf
         )
 
         let planIDs = Set(plan.map(\.photo.id))
@@ -126,13 +192,14 @@ final class BackupRun {
         guard !Task.isCancelled else { return }
 
         let gate = BackupProgressGate()
-        let exporter = BackupExporter(client: client)
+        let exporter = BackupExporter(client: client, reconnectPatience: reconnectPatience)
         let summary = await exporter.export(
             plan: plan,
             into: destination,
             options: options,
             exifByPhotoID: exifSnapshot,
-            visionByPhotoID: visionSnapshot
+            visionByPhotoID: visionSnapshot,
+            continuing: earlier
         ) { update in
             guard gate.shouldEmit(completed: update.completed, total: update.total) else { return }
             Task { @MainActor in
@@ -151,6 +218,10 @@ final class BackupRun {
         } else {
             failedPlanItems = []
         }
+        lastRun = LastRun(
+            scope: scope, organizeByAlbum: organizeByAlbum, destination: destination, size: size,
+            libraryAsOf: libraryAsOf, total: earlier.map(summary.continuing) ?? summary
+        )
 
         lastSummary = summary
         progress = BackupProgress(
@@ -162,13 +233,26 @@ final class BackupRun {
             bytesDownloaded: summary.bytesDownloaded,
             currentFile: ""
         )
+        report(summary, wasStopped: wasStopped, model: model)
+    }
+
+    private func report(_ summary: BackupSummary, wasStopped: Bool, model: AppModel) {
+        var notes: [String] = []
+        if summary.savedReduced > 0 {
+            let count = summary.savedReduced
+            notes.append("\(count.formatted()) saved at reduced size, because Flickr didn\u{2019}t offer the original.")
+        }
+        if let recordError = summary.recordError {
+            notes.append(HardenedSession.redactSensitiveText(recordError))
+        }
 
         if wasStopped {
             let failures = summary.failures.isEmpty ? "" : ", \(summary.failures.count.formatted()) failed"
-            model.report(
-                "Backup stopped: \(summary.succeededCount.formatted()) of \(summary.total.formatted()) photos saved\(failures). Start it again to get the rest.",
-                kind: summary.failures.isEmpty ? .info : .failure
-            )
+            let reason = summary.stopReason.map { " \($0.localizedDescription)" } ?? ""
+            let saved = "\(summary.succeededCount.formatted()) of \(summary.total.formatted()) photos saved\(failures)."
+            let message = ["Backup stopped\(reason.isEmpty ? ":" : ".\(reason)") \(saved) Start it again to get the rest."] + notes
+            let isProblem = !summary.failures.isEmpty || summary.stopReason != nil || summary.recordError != nil
+            model.report(message.joined(separator: " "), kind: isProblem ? .failure : .info)
             return
         }
 
@@ -178,9 +262,55 @@ final class BackupRun {
         if !summary.failures.isEmpty { parts.append("\(summary.failures.count) failed") }
         let detail = parts.isEmpty ? "Nothing to export." : parts.joined(separator: ", ") + "."
         model.report(
-            "Backup finished: \(detail)",
-            kind: summary.failures.isEmpty ? .success : .failure
+            (["Backup finished: \(detail)"] + notes).joined(separator: " "),
+            kind: summary.failures.isEmpty && summary.recordError == nil ? .success : .failure
         )
+    }
+}
+
+extension BackupRun.Scope {
+    /// Names the backup in its manifest.
+    var name: String {
+        switch self {
+        case .selected: "Selected Photos"
+        case let .album(album): "Album: \(album?.title ?? "")"
+        case .fullLibrary: "Entire Library"
+        }
+    }
+}
+
+/// The folder a backup goes to, remembered between launches.
+enum BackupDestination: Equatable {
+    case available(URL)
+    /// The last folder can't be found, most likely because its drive isn't connected.
+    case missing(path: String)
+
+    /// - Parameters:
+    ///   - bookmark: preferred, because it still finds a folder that was moved or renamed.
+    ///   - fallback: where to go if no folder was ever chosen.
+    static func restore(bookmark: Data?, path: String, fallback: URL?) -> (BackupDestination?, isStale: Bool) {
+        var lastPath = path
+        if let bookmark {
+            var isStale = false
+            let resolved = try? URL(
+                resolvingBookmarkData: bookmark, options: [.withSecurityScope], relativeTo: nil, bookmarkDataIsStale: &isStale
+            )
+            if let resolved, exists(resolved) { return (.available(resolved), isStale) }
+            lastPath = resolved?.path(percentEncoded: false)
+                ?? URL.resourceValues(forKeys: [.pathKey], fromBookmarkData: bookmark)?.path ?? path
+        }
+        if !path.isEmpty {
+            let url = URL(fileURLWithPath: path, isDirectory: true)
+            if exists(url) { return (.available(url), false) }
+        }
+        if bookmark != nil || !path.isEmpty { return (.missing(path: lastPath), false) }
+        return (fallback.map(Self.available), false)
+    }
+
+    private static func exists(_ folder: URL) -> Bool {
+        let scoped = folder.startAccessingSecurityScopedResource()
+        defer { if scoped { folder.stopAccessingSecurityScopedResource() } }
+        return FileManager.default.fileExists(atPath: folder.path)
     }
 }
 

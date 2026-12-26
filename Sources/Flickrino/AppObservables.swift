@@ -18,8 +18,6 @@ final class ActivityProgressStore {
     private(set) var activeRunCount: Int = 0
     /// Whether anything running can be stopped partway, and whether that was asked for already.
     private(set) var canStop = false
-    /// Set by the upload and backup sheets while they work, as a sentence to show before quitting.
-    var transfer: String?
     private(set) var isStopping = false
 
     @ObservationIgnored
