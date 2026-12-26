@@ -147,6 +147,8 @@ final class AppModel {
     let mutationCoordinator = PhotoMutationCoordinator()
     /// Photos a bulk edit is working through, so the same edit can't run on them twice at once.
     @ObservationIgnored var photosBeingEdited: Set<String> = []
+    /// Results of running bulk edits that the grid doesn't show yet.
+    @ObservationIgnored var heldUpdates: [ObjectIdentifier: any HeldUpdates] = [:]
     @ObservationIgnored let unconfirmedEdits = UnconfirmedEdits()
     @ObservationIgnored private var photosEditedSinceLoad = false
     /// Goes up when an account's data is torn down, so work that was waiting can tell and stop.
@@ -2650,6 +2652,7 @@ final class AppModel {
         mutate: (inout Photo, Value) -> Void
     ) {
         guard !updatesByID.isEmpty else { return }
+        flushHeldUpdates()
         photosEditedSinceLoad = true
 
         if !photos.isEmpty {
@@ -2744,6 +2747,7 @@ final class AppModel {
 
     func applyLocationsInMemoryBatch(_ updatedPhotos: [Photo]) {
         guard !updatedPhotos.isEmpty else { return }
+        flushHeldUpdates()
         photosEditedSinceLoad = true
         var byID: [String: Photo] = [:]
         byID.reserveCapacity(updatedPhotos.count)

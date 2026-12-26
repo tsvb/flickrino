@@ -396,6 +396,20 @@ struct TransferReliabilityTests {
         try await check(retouched, secrets: ["a"], skipExisting: false, expected: ["Lake_1.jpg": original])
     }
 
+    @Test("A backup folder that is a link to another place works, with and without album folders")
+    func linkedFolder() async throws {
+        let client = echoClient(.init([]))
+        try await withFolder { folder in
+            let real = folder.appendingPathComponent("Drive"), link = folder.appendingPathComponent("Downloads")
+            try FileManager.default.createDirectory(at: real, withIntermediateDirectories: true)
+            try FileManager.default.createSymbolicLink(at: link, withDestinationURL: real)
+            let plan = [BackupPlanItem(photo: photo("1", secret: "a"), folders: ["", "Trip"], albumNames: [])]
+            #expect(await BackupExporter(client: client).export(plan: plan, into: link, options: options()) { _ in }.downloaded == 1)
+            #expect(await BackupExporter(client: client).export(plan: plan, into: link, options: options()) { _ in }.skipped == 1)
+            #expect(contents(real, "Lake_1.jpg") == "1_a_o.jpg" && contents(real, "Trip/Lake_1.jpg") == "1_a_o.jpg")
+        }
+    }
+
     @Test("Dates known only roughly are shown and backed up that way, and don't make a shoot")
     func approximateDates() async throws {
         let taken = Photo.parseDateTaken("1998-05-01 00:00:00")

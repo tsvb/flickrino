@@ -53,6 +53,32 @@ struct BulkEditTests {
 
     // MARK: Partial Results
 
+    @Test("A photo saved while a bulk edit runs keeps the newer values on screen")
+    func laterSaveWins() async throws {
+        let (model, _) = try await makeModel(["1": .init(), "2": .init()])
+        let gate = AsyncStream<Void>.makeStream()
+        let work = Task {
+            await model.runBulkEdit(
+                ["1", "2"], id: { $0 }, label: "Editing…",
+                edit: { id, _ -> [String]? in
+                    if id == "2" { for await _ in gate.stream {} }
+                    return ["bulk"]
+                },
+                apply: { model.applyInMemoryBatch($0) { $0.tags = $1 } },
+                summary: { _ in "Edited" }
+            )
+        }
+        func tags(_ id: String) -> [String]? { model.photos.first { $0.id == id }?.tags }
+        try await eventually("the first photo is done") {
+            model.heldUpdates.values.contains { $0.holds("1") } || tags("1") == ["bulk"]
+        }
+        model.applyInMemoryBatch(["1": ["newer"]]) { $0.tags = $1 }
+        gate.continuation.finish()
+        _ = await work.value
+        #expect(tags("1") == ["newer"] && tags("2") == ["bulk"])
+        #expect(model.heldUpdates.isEmpty)
+    }
+
     @Test("A photo that is still being changed can't be changed a second time")
     func overlappingEdits() async throws {
         let (model, server) = try await makeModel(["1": .init(), "2": .init()])

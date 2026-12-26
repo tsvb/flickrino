@@ -262,6 +262,9 @@ public actor BackupExporter {
         continuing earlier: BackupSummary? = nil,
         onProgress: @Sendable @escaping (BackupProgress) -> Void
     ) async -> BackupSummary {
+        // The chosen folder may be a link, such as a Downloads folder that lives on another drive.
+        let rootDirectory = FileManager.default.fileExists(atPath: rootDirectory.path)
+            ? rootDirectory.resolvingSymlinksInPath() : rootDirectory
         // Pre-create unique directories and build a single-pass O(N) directory index once.
         let prepared = Self.prepareDirectories(plan: plan, rootDirectory: rootDirectory)
         var summary = BackupSummary(

@@ -66,7 +66,39 @@ struct BulkEditTally {
     var isComplete: Bool { failed.isEmpty && untried.isEmpty }
 }
 
+/// Results of a bulk edit that the grid doesn't show yet, because it is updated a few times a second.
+@MainActor
+protocol HeldUpdates: AnyObject {
+    func holds(_ photoID: String) -> Bool
+    func flush()
+}
+
+@MainActor
+private final class HeldValues<Value>: HeldUpdates {
+    var values: [String: Value] = [:]
+    private let apply: @MainActor ([String: Value]) -> Void
+
+    init(apply: @escaping @MainActor ([String: Value]) -> Void) {
+        self.apply = apply
+    }
+
+    func holds(_ photoID: String) -> Bool { values[photoID] != nil }
+
+    func flush() {
+        guard !values.isEmpty else { return }
+        // Emptied first, because applying a change flushes whatever is held.
+        let ready = values
+        values = [:]
+        apply(ready)
+    }
+}
+
 extension AppModel {
+    /// Shows held results before something newer changes the same photos, so they can't undo it on screen.
+    func flushHeldUpdates() {
+        for held in heldUpdates.values { held.flush() }
+    }
+
     private enum EditOutcome<Value: Sendable>: Sendable {
         case changed(Value)
         case unchanged
@@ -132,7 +164,9 @@ extension AppModel {
 
         await run(label, stop: stop) {
             var tally = BulkEditTally()
-            var pending: [String: Value] = [:]
+            let held = HeldValues(apply: apply)
+            self.heldUpdates[ObjectIdentifier(held)] = held
+            defer { self.heldUpdates[ObjectIdentifier(held)] = nil }
             var lastFlush = CFAbsoluteTimeGetCurrent()
 
             _ = await runConcurrent(items, maxConcurrent: maxConcurrent) { item -> (String, EditOutcome<Value>) in
@@ -156,11 +190,11 @@ extension AppModel {
                 switch outcome.1 {
                 case let .changed(value):
                     tally.changed.append(outcome.0)
-                    pending[outcome.0] = value
+                    for other in self.heldUpdates.values where other !== held && other.holds(outcome.0) { other.flush() }
+                    held.values[outcome.0] = value
                     let now = CFAbsoluteTimeGetCurrent()
                     if now - lastFlush >= Self.uiBatchFlushInterval {
-                        apply(pending)
-                        pending.removeAll(keepingCapacity: true)
+                        held.flush()
                         lastFlush = now
                     }
                 case .unchanged:
@@ -176,7 +210,7 @@ extension AppModel {
 
             // Only signing out cancels the task itself, and then there is nothing left to update.
             guard !Task.isCancelled else { return }
-            if !pending.isEmpty { apply(pending) }
+            held.flush()
             await onFinish(tally)
             guard !Task.isCancelled else { return }
 
@@ -425,7 +459,9 @@ extension AppModel {
         guard canWrite else { return }
         let target = canonical.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !target.isEmpty, !sources.isEmpty, let photos = await everyPhoto(withAnyTag: sources) else { return }
-        let affected = TagTaxonomy.planMerge(sourceTags: sources, into: target, photos: photos).map(\.photo)
+        let affected = await Task.detached(priority: .userInitiated) {
+            TagTaxonomy.planMerge(sourceTags: sources, into: target, photos: photos).map(\.photo)
+        }.value
         guard !affected.isEmpty else {
             report("No photos needed tag updates.")
             return
@@ -451,7 +487,9 @@ extension AppModel {
     /// Deletes one or more tags globally across every photo carrying them.
     func globalDeleteTags(_ tags: [String]) async {
         guard canWrite, !tags.isEmpty, let photos = await everyPhoto(withAnyTag: tags) else { return }
-        let affected = TagTaxonomy.planDelete(tags: tags, photos: photos).map(\.photo)
+        let affected = await Task.detached(priority: .userInitiated) {
+            TagTaxonomy.planDelete(tags: tags, photos: photos).map(\.photo)
+        }.value
         guard !affected.isEmpty else {
             report("No photos carry the selected tag\(tags.count == 1 ? "" : "s").")
             return
