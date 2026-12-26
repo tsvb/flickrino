@@ -370,6 +370,7 @@ struct UploadSheet: View {
         ) { result in
             if case let .success(urls) = result { queue.add(urls, model: model) }
         }
+        .interactiveDismissDisabled(isUploading || summary.pendingCount > 0)
         .onDisappear {
             uploadTask?.cancel()
             queue.close()

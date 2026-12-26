@@ -39,6 +39,13 @@ struct VisionPanel: View {
         }
     }
 
+    private struct PendingDescription {
+        let photo: Photo
+        let summary: String
+    }
+
+    @State private var pendingDescription: PendingDescription?
+
     var body: some View {
         let currentResult = model.visionResults[photo.id]
         let currentFingerprint = ResultFingerprint(result: currentResult)
@@ -85,7 +92,11 @@ struct VisionPanel: View {
                     isApplying: isApplying,
                     excludedTags: $excludedTags,
                     onApplyDescription: { summary in
-                        Task { await applyDescription(summary) }
+                        if hasDescription {
+                            pendingDescription = PendingDescription(photo: photo, summary: summary)
+                        } else {
+                            Task { await applyDescription(summary, to: photo.id) }
+                        }
                     },
                     onApplyTitle: { title in
                         Task { await applyTitle(title) }
@@ -99,6 +110,19 @@ struct VisionPanel: View {
                     .font(.callout)
                     .foregroundStyle(.secondary)
             }
+        }
+        .confirmationDialog(
+            "Replace this photo\u{2019}s description?",
+            isPresented: Binding(get: { pendingDescription != nil }, set: { if !$0 { pendingDescription = nil } }),
+            titleVisibility: .visible,
+            presenting: pendingDescription
+        ) { pending in
+            Button("Replace Description", role: .destructive) {
+                Task { await applyDescription(pending.summary, to: pending.photo.id) }
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: { pending in
+            Text("The current one will be lost:\n\n\(String(pending.photo.description.prefix(300)))")
         }
         .onChange(of: photo.id) {
             excludedTags = []
@@ -137,11 +161,15 @@ struct VisionPanel: View {
         analyzeTasks[photoID]?.cancel()
     }
 
-    private func applyDescription(_ summary: String) async {
+    private var hasDescription: Bool {
+        !photo.description.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    private func applyDescription(_ summary: String, to photoID: String) async {
         guard !isApplying, model.canWrite else { return }
         isApplying = true
         defer { isApplying = false }
-        await model.saveMetadataAndTags(photoID: photo.id, title: nil, description: summary, tags: nil)
+        await model.saveMetadataAndTags(photoID: photoID, title: nil, description: summary, tags: nil)
     }
 
     private func applyTitle(_ suggestedTitle: String) async {

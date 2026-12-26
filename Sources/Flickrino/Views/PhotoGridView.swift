@@ -718,7 +718,7 @@ private struct PhotoGridCellMenu: View {
             if !model.selection.contains(photo.id) {
                 model.selection = [photo.id]
             }
-            model.enqueueSelectionInAIQueue(autoStart: false)
+            model.enqueueSelectionInAIQueue()
         }
         Divider()
         Button("Open on Flickr") {

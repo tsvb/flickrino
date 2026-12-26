@@ -103,7 +103,8 @@ sending it again.
 selection, one album, or the whole library, sorted into album folders. Running it
 again checks Flickr for changes and fetches only what's missing, incomplete, or
 replaced since. It can also write a JSON file next to each photo with its title,
-tags, albums, EXIF, and AI results. A hidden `.flickrino-backup.json` in the
+tags, albums, EXIF, and AI results. If you edited a photo in the backup folder,
+your copy is kept beside a newer one from Flickr. A hidden `.flickrino-backup.json` in the
 backup folder remembers which version of each photo was saved.
 
 **Places** — your geotagged photos on a map. Geotag by dragging photos onto the
@@ -130,6 +131,9 @@ Choose where it runs:
 | Apple Private Cloud Compute | yes, to Apple |
 | Google Gemini | yes, to Google |
 | Anthropic Claude | yes, to Anthropic |
+
+A run analyzes only the photos you started it with. If it sends them off your
+Mac, photos you add later wait until you add them to the run yourself.
 
 **Albums** — create from a selection, rename, set cover, reorder, add and remove
 photos, delete. Deleting an album leaves the photos in your photostream.

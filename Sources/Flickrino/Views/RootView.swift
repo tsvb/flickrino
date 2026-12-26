@@ -107,7 +107,7 @@ struct RootView: View {
         }
         .onReceive(NotificationCenter.default.publisher(for: .showAnalyze)) { _ in
             if model.isConnected, sheet == nil {
-                model.enqueueSelectionInAIQueue(autoStart: false)
+                model.enqueueSelectionInAIQueue()
             }
         }
         .onReceive(NotificationCenter.default.publisher(for: .refreshLibrary)) { _ in
@@ -271,7 +271,7 @@ private struct RootToolbarModifier: ViewModifier {
                 .disabled(!model.hasSelection || !model.canWrite)
 
                 Button {
-                    model.enqueueSelectionInAIQueue(autoStart: false)
+                    model.enqueueSelectionInAIQueue()
                 } label: {
                     Label("AI Queue", systemImage: "sparkles")
                 }

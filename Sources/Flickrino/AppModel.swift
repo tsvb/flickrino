@@ -1616,14 +1616,8 @@ final class AppModel {
         await refreshLocalTagCounts()
     }
 
-    func enqueueSelectionInAIQueue(autoStart: Bool = false) {
-        let targets = selectedPhotos
-        if !targets.isEmpty {
-            visionQueue.enqueue(targets, existingResults: visionResults)
-            if autoStart {
-                visionQueue.start(using: self)
-            }
-        }
+    func enqueueSelectionInAIQueue() {
+        visionQueue.enqueue(selectedPhotos, existingResults: visionResults)
         source = .aiQueue
         releaseWorkspaceMemory(except: .aiQueue)
     }

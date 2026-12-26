@@ -129,8 +129,8 @@ final class VisionQueue {
     /// The settings the current run started with. Changes in Settings apply to the next run, so queued
     /// photos can't end up with a provider nobody chose for them.
     private(set) var runSettings: VisionSettings?
-    /// Photos added during a run that sends them off this Mac. They wait, because what the user agreed
-    /// to when starting the run didn't include them.
+    /// Queued photos that the current run leaves alone, because what the user agreed to when starting it
+    /// didn't include them: those queued already, and those added later if the run sends them off this Mac.
     private(set) var heldPhotoIDs: Set<String> = []
     /// Stopped, but still waiting for answers to requests that were already sent.
     @ObservationIgnored private var isFinishingAfterStop = false
@@ -362,7 +362,8 @@ final class VisionQueue {
         return count
     }
 
-    func start(using model: AppModel) {
+    /// - Parameter chosen: the photos the user agreed to analyze. Anything else in the queue waits.
+    func start(using model: AppModel, only chosen: Set<String>? = nil) {
         guard !isRunning else {
             if isPaused {
                 resume()
@@ -382,7 +383,11 @@ final class VisionQueue {
             }
         }
 
-        guard queuedCount > 0 else {
+        let held = chosen.map { chosen in
+            Set(items.lazy.filter { $0.status.isPending && !chosen.contains($0.id) }.map(\.id))
+        } ?? []
+        let runCount = queuedCount - held.count
+        guard runCount > 0 else {
             setActionStatus("No pending photos in the queue.", isError: false)
             return
         }
@@ -398,10 +403,10 @@ final class VisionQueue {
         isRunning = true
         isPaused = false
         isFinishingAfterStop = false
-        heldPhotoIDs.removeAll()
+        heldPhotoIDs = held
         completedDurations.removeAll()
         nextQueuedSearchCursor = 0
-        setActionStatus("Streaming \(queuedCount.formatted()) photo\(queuedCount == 1 ? "" : "s") with \(settings.activeSummaryLabel)…", isError: false)
+        setActionStatus("Streaming \(runCount.formatted()) photo\(runCount == 1 ? "" : "s") with \(settings.activeSummaryLabel)…", isError: false)
 
         workerTask = Task { [weak self, weak model] in
             guard let self, let model else { return }
@@ -797,7 +802,7 @@ final class VisionQueue {
                 let done = runSucceeded
                 let failed = runFailed
                 let waiting = heldPhotoIDs.count
-                let note = waiting == 0 ? "" : " \(waiting.formatted()) added during the run \(waiting == 1 ? "is" : "are") waiting."
+                let note = waiting == 0 ? "" : " \(waiting.formatted()) more \(waiting == 1 ? "is" : "are") waiting in the queue."
                 let msg = (failed == 0
                     ? "Finished queue: \(done.formatted()) photo\(done == 1 ? "" : "s") processed."
                     : "Finished queue: \(done.formatted()) succeeded, \(failed.formatted()) failed.") + note

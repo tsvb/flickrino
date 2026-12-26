@@ -68,6 +68,7 @@ struct PlacesMapView: View {
     @State private var ungeotaggedQuery = ""
     @State private var ungeotaggedDebounceTask: Task<Void, Never>?
     @State private var ungeotaggedLoadTask: Task<Void, Never>?
+    @State private var isLoadingUngeotagged = false
     @State private var isMapDropTargeted = false
     @State private var pendingBulkGeotag: PendingBulkGeotag?
     @State private var gpxTargets: GPXTargets?
@@ -170,6 +171,10 @@ struct PlacesMapView: View {
         }
         .onChange(of: model.mapFocusRequestID) {
             handlePendingFocus()
+        }
+        .onChange(of: model.ungeotaggedMapPhotos.isEmpty) { _, isEmpty in
+            // The tray holds only the first few hundred, so there may be more once those are done.
+            if isEmpty, showUngeotaggedTray { triggerUngeotaggedLoad(query: ungeotaggedQuery) }
         }
         .onChange(of: showUngeotaggedTray) { _, isOpen in
             if isOpen {
@@ -493,8 +498,12 @@ struct PlacesMapView: View {
             }
 
             if model.ungeotaggedMapPhotos.isEmpty {
-                Text(ungeotaggedQuery.isEmpty
-                    ? "Every photo in your library is geotagged!"
+                Text(isLoadingUngeotagged
+                    ? "Looking for photos without a location…"
+                    : ungeotaggedQuery.isEmpty
+                    ? model.isLocalIndexComplete
+                        ? "Every photo in your library is geotagged!"
+                        : "No photos without a location so far. Your library is still being indexed."
                     : "No ungeotagged photos matched \u{201C}\(ungeotaggedQuery)\u{201D}.")
                     .font(.callout)
                     .foregroundStyle(.secondary)
@@ -863,8 +872,10 @@ struct PlacesMapView: View {
 
     private func triggerUngeotaggedLoad(query: String) {
         ungeotaggedLoadTask?.cancel()
+        isLoadingUngeotagged = true
         ungeotaggedLoadTask = Task {
             await model.loadUngeotaggedPhotos(query: query)
+            if !Task.isCancelled { isLoadingUngeotagged = false }
         }
     }
 

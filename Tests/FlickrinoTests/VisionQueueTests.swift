@@ -109,6 +109,33 @@ struct VisionQueueTests {
         #expect(queue.items.allSatisfy { !$0.ignoresCachedResult })
     }
 
+    @Test("Starting with chosen photos leaves the rest of the queue alone")
+    func analyzesOnlyChosenPhotos() async throws {
+        let (model, _, analyzer) = try await makeModel(5)
+        let queue = model.visionQueue
+        let ids = model.photos.map(\.id)
+        queue.enqueue(Array(model.photos.prefix(2)), existingResults: [:])
+        queue.start(using: model)
+        try await finish(queue)
+        analyzer.calls.withLock { $0 = [] }
+
+        queue.enqueue(Array(model.photos.dropFirst(2)), existingResults: [:])
+        queue.requeueDifferentModel(currentModelID: "newer-model", existingResults: model.visionResults)
+        #expect(queue.queuedCount == 5)
+        queue.start(using: model, only: Set(ids.prefix(2)))
+        #expect(queue.heldPhotoIDs == Set(ids.dropFirst(2)))
+        try await finish(queue)
+        #expect(Set(analyzer.photoIDs) == Set(ids.prefix(2)))
+        #expect(queue.queuedCount == 3 && queue.heldPhotoIDs.isEmpty)
+
+        // Nothing chosen is queued anymore, so nothing starts.
+        queue.start(using: model, only: Set(ids.prefix(2)))
+        #expect(!queue.isRunning)
+        queue.start(using: model)
+        try await finish(queue)
+        #expect(analyzer.photoIDs.count == 5)
+    }
+
     @Test("Results are kept across a restart of the queue and saved to the index before quitting")
     func savesBeforeQuitting() async throws {
         let (model, _, _) = try await makeModel(2)

@@ -18,6 +18,8 @@ struct AnalyticsView: View {
     @Environment(AppModel.self) private var model
 
     @State private var scopeChoice: ScopeChoice?
+    /// The selection when "Selected" was chosen. Opening a photo from here changes the live one.
+    @State private var chosenPhotos: [Photo] = []
     @State private var analyzedCount = 0
     @State private var analysis: LibraryAnalysis?
     @State private var missingExifCount = 0
@@ -110,6 +112,7 @@ struct AnalyticsView: View {
                 return
             }
             runTask?.cancel()
+            chosenPhotos = scopeChoice == .selection ? model.selectedPhotos : []
             await computeInstantAnalysis(for: activeScope)
         }
         .onDisappear {
@@ -155,8 +158,9 @@ struct AnalyticsView: View {
                     if model.lastLibrarySource != .photostream {
                         Text(model.title(for: model.lastLibrarySource)).tag(ScopeChoice.lastView)
                     }
-                    if !model.selection.isEmpty {
-                        Text("Selected (\(model.selection.count))").tag(ScopeChoice.selection)
+                    let selectedCount = activeScope == .selection ? chosenPhotos.count : model.selection.count
+                    if activeScope == .selection || selectedCount > 0 {
+                        Text("Selected (\(selectedCount.formatted()))").tag(ScopeChoice.selection)
                     }
                 }
                 .labelsHidden()
@@ -388,7 +392,7 @@ struct AnalyticsView: View {
     private func loadPhotos(for choice: ScopeChoice) async -> [Photo] {
         switch choice {
         case .selection:
-            return model.selectedPhotos
+            return chosenPhotos
         case .lastView:
             return await model.photosInScope(model.lastLibrarySource)
         case .library:

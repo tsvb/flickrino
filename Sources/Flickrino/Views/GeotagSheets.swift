@@ -190,7 +190,7 @@ struct LocationPickerSheet: View {
             }
             Button("Cancel", role: .cancel) {}
         } message: {
-            Text(bulkConfirmationMessage)
+            Text(Self.confirmationMessage(for: targetPhotos))
         }
         .onAppear {
             if let initial = initialCoordinate {
@@ -216,7 +216,8 @@ struct LocationPickerSheet: View {
         }
     }
 
-    private var bulkConfirmationMessage: String {
+    /// What giving several photos the same location changes, for a confirmation.
+    static func confirmationMessage(for targetPhotos: [Photo]) -> String {
         let publicCount = targetPhotos.filter(\.isPublic).count
         let existingGeoCount = targetPhotos.filter(\.hasLocation).count
         var parts: [String] = [

@@ -806,6 +806,12 @@ private struct BatchLocationSection: View {
     @State private var showGPXSheet = false
     @State private var confirmRemoveLocations = false
     @State private var pendingRemoveLocationTargets: [Photo] = []
+    @State private var pendingPlace: PendingPlace?
+
+    private struct PendingPlace {
+        let place: PlaceSearchResult
+        let targets: [Photo]
+    }
 
     var body: some View {
         Section("Batch Location & GPX") {
@@ -828,17 +834,7 @@ private struct BatchLocationSection: View {
                 VStack(alignment: .leading, spacing: 4) {
                     ForEach(placeResults.prefix(5)) { item in
                         Button {
-                            let targets = model.selectedPhotos
-                            placeResults = []
-                            placeQuery = ""
-                            Task {
-                                await model.bulkSetLocation(
-                                    latitude: item.coordinate.latitude,
-                                    longitude: item.coordinate.longitude,
-                                    place: item.placeInfo,
-                                    for: targets
-                                )
-                            }
+                            pendingPlace = PendingPlace(place: item, targets: model.selectedPhotos)
                         } label: {
                             VStack(alignment: .leading, spacing: 1) {
                                 Text(item.name)
@@ -904,6 +900,30 @@ private struct BatchLocationSection: View {
         .sheet(isPresented: $showGPXSheet) {
             GPXImportSheet(targetPhotos: model.selectedPhotos)
                 .environment(model)
+        }
+        .confirmationDialog(
+            pendingPlace.map {
+                "Set the location of \($0.targets.count.formatted()) photo\($0.targets.count == 1 ? "" : "s") to \($0.place.name)?"
+            } ?? "",
+            isPresented: Binding(get: { pendingPlace != nil }, set: { if !$0 { pendingPlace = nil } }),
+            titleVisibility: .visible,
+            presenting: pendingPlace
+        ) { pending in
+            Button("Set Location") {
+                placeResults = []
+                placeQuery = ""
+                Task {
+                    await model.bulkSetLocation(
+                        latitude: pending.place.coordinate.latitude,
+                        longitude: pending.place.coordinate.longitude,
+                        place: pending.place.placeInfo,
+                        for: pending.targets
+                    )
+                }
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: { pending in
+            Text(LocationPickerSheet.confirmationMessage(for: pending.targets))
         }
         .confirmationDialog(
             "Remove GPS coordinates from \(pendingRemoveLocationTargets.count) photo\(pendingRemoveLocationTargets.count == 1 ? "" : "s")?",

@@ -244,6 +244,7 @@ struct DownloadSheet: View {
         .onAppear {
             configureDefaults()
         }
+        .interactiveDismissDisabled(isBusy)
         .onDisappear {
             downloadTask?.cancel()
         }

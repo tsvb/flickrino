@@ -19,7 +19,7 @@ struct AIQueueView: View {
 
     /// A run to confirm because it costs money, sends private photos out, or replaces stored results.
     struct RunRequest: Equatable {
-        enum Kind { case start, upgrade, redoAll, addToRun }
+        enum Kind { case start, retryFailed, upgrade, redoAll, addToRun }
         let kind: Kind
         let photoIDs: Set<String>
         let engine: String
@@ -142,6 +142,11 @@ struct AIQueueView: View {
         switch kind {
         case .start:
             photos = queue.items.filter { $0.status.isPending }
+        case .retryFailed:
+            photos = queue.items.filter {
+                if case .failed = $0.status { return true }
+                return false
+            }
         case .upgrade:
             photos = queue.itemsFromOtherModels(
                 currentModelID: settings.activeModelID,
@@ -187,13 +192,14 @@ struct AIQueueView: View {
             queue.addToRun(run.photoIDs)
             return
         }
+        if run.kind == .retryFailed { queue.requeueFailed() }
         if run.kind == .upgrade {
             queue.requeueDifferentModel(
                 currentModelID: model.visionSettings.activeModelID,
                 existingResults: model.visionResults
             )
         }
-        queue.start(using: model)
+        queue.start(using: model, only: run.photoIDs)
     }
 
     var body: some View {
@@ -389,7 +395,7 @@ struct AIQueueView: View {
 
                     if !queue.heldPhotoIDs.isEmpty {
                         Button("Add \(queue.heldPhotoIDs.count.formatted()) to This Run") { request(.addToRun) }
-                            .help("Photos added after the run started wait for your OK, because they leave this Mac")
+                            .help("These photos weren\u{2019}t part of what you started, so they wait for your OK")
                     }
                 } else {
                     Button(
@@ -439,10 +445,10 @@ struct AIQueueView: View {
 
                 if queue.failedCount > 0 && !queue.isRunning && !queue.isBulkApplying {
                     Button("Retry Failed (\(queue.failedCount))") {
-                        queue.requeueFailed()
-                        request(.start)
+                        request(.retryFailed)
                     }
                     .controlSize(.small)
+                    .disabled(!model.canRunVision)
                 }
 
                 if queue.saveFailedCount > 0 && !queue.isBulkApplying {
@@ -591,12 +597,12 @@ struct AIQueueView: View {
         } actions: {
             HStack(spacing: 10) {
                 Button("Queue All Untagged") {
-                    Task { await enqueueMatching("is:untagged", autoStart: false) }
+                    Task { await enqueueMatching("is:untagged") }
                 }
                 .buttonStyle(.borderedProminent)
 
                 Button("Queue All Unanalyzed") {
-                    Task { await enqueueMatching("-is:analyzed", autoStart: false) }
+                    Task { await enqueueMatching("-is:analyzed") }
                 }
 
                 if selectionCount > 0 {
@@ -658,7 +664,7 @@ struct AIQueueView: View {
         .listStyle(.inset)
     }
 
-    private func enqueueMatching(_ token: String, autoStart: Bool = false) async {
+    private func enqueueMatching(_ token: String) async {
         isEnqueueing = true
         defer { isEnqueueing = false }
 
@@ -670,9 +676,6 @@ struct AIQueueView: View {
         let added = queue.enqueue(matching, existingResults: model.visionResults)
         if added == 0 {
             queue.setActionStatus("All \(matching.count.formatted()) matching photos are already in the queue.", isError: false)
-        }
-        if autoStart {
-            queue.start(using: model)
         }
     }
 }

@@ -167,7 +167,7 @@ struct FilterBar: View {
         }
         .buttonStyle(.plain)
         .popover(isPresented: $showDates, arrowEdge: .bottom) {
-            DateRangePopover()
+            DateRangePopover(filter: model.filter)
                 .environment(model)
         }
     }
@@ -431,7 +431,17 @@ private struct SearchHelpPopover: View {
 
 private struct DateRangePopover: View {
     @Environment(AppModel.self) private var model
-    @State private var basis = Basis.taken
+    @Environment(\.dismiss) private var dismiss
+    @State private var basis: Basis
+    /// Kept here until Apply, so the grid never disagrees with the filter that is shown.
+    @State private var draft: PhotoFilter
+
+    init(filter: PhotoFilter) {
+        _draft = State(initialValue: filter)
+        let isUploadOnly = filter.takenFrom == nil && filter.takenTo == nil
+            && (filter.uploadedFrom != nil || filter.uploadedTo != nil)
+        _basis = State(initialValue: isUploadOnly ? .uploaded : .taken)
+    }
 
     enum Basis: String, CaseIterable {
         case taken = "Capture date"
@@ -439,8 +449,6 @@ private struct DateRangePopover: View {
     }
 
     var body: some View {
-        @Bindable var model = model
-
         VStack(alignment: .leading, spacing: 12) {
             Picker("", selection: $basis) {
                 ForEach(Basis.allCases, id: \.self) { Text($0.rawValue).tag($0) }
@@ -449,33 +457,40 @@ private struct DateRangePopover: View {
             .labelsHidden()
 
             if basis == .taken {
-                bound("From", date: $model.filter.takenFrom)
-                bound("To", date: $model.filter.takenTo)
+                bound("From", date: $draft.takenFrom)
+                bound("To", date: $draft.takenTo)
                 Text("Capture date comes from EXIF. Flickr falls back to the upload time when a photo has none, so scans and screenshots can sort oddly.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
                     .frame(width: 260)
             } else {
-                bound("From", date: $model.filter.uploadedFrom)
-                bound("To", date: $model.filter.uploadedTo)
+                bound("From", date: $draft.uploadedFrom)
+                bound("To", date: $draft.uploadedTo)
             }
 
             HStack {
                 Button("Clear") {
-                    model.filter.takenFrom = nil
-                    model.filter.takenTo = nil
-                    model.filter.uploadedFrom = nil
-                    model.filter.uploadedTo = nil
-                    model.applyFilter()
+                    draft = PhotoFilter()
+                    apply()
                 }
                 Spacer()
-                Button("Apply") { model.applyFilter() }
+                Button("Apply") { apply() }
                     .buttonStyle(.borderedProminent)
+                    .keyboardShortcut(.defaultAction)
             }
         }
         .padding(14)
         .frame(width: 290)
+    }
+
+    private func apply() {
+        model.filter.takenFrom = draft.takenFrom
+        model.filter.takenTo = draft.takenTo
+        model.filter.uploadedFrom = draft.uploadedFrom
+        model.filter.uploadedTo = draft.uploadedTo
+        model.applyFilter()
+        dismiss()
     }
 
     private func bound(_ label: String, date: Binding<Date?>) -> some View {
