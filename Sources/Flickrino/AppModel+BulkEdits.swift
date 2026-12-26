@@ -318,7 +318,10 @@ extension AppModel {
                 try await client.setSafetyLevel(photoID: photo.id, safetyLevel: safetyLevel, hidden: hidden)
                 return true
             },
-            summary: { "Set safety level to \(safetyLevel.label) on \(Self.counted($0.doneCount))" }
+            summary: {
+                let search = hidden.map { $0 ? ", hidden from search," : ", shown in search," } ?? ""
+                return "Set safety level to \(safetyLevel.label)\(search) on \(Self.counted($0.doneCount))"
+            }
         )
     }
 

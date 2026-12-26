@@ -7,6 +7,8 @@ struct VisionPanel: View {
     let photo: Photo
 
     @State private var analyzeTasks: [String: Task<Void, Never>] = [:]
+    /// Stopped, but still waiting for the answer to a request that was already sent.
+    @State private var stoppingIDs: Set<String> = []
     @State private var excludedTags: Set<String> = []
     @State private var isApplying = false
 
@@ -51,6 +53,7 @@ struct VisionPanel: View {
                             cancelAnalysis(for: photo.id)
                         }
                         .controlSize(.small)
+                        .disabled(stoppingIDs.contains(photo.id))
                     }
                 } else {
                     Button(currentResult == nil ? "Analyze" : "Redo") {
@@ -107,16 +110,20 @@ struct VisionPanel: View {
             for task in analyzeTasks.values {
                 task.cancel()
             }
-            analyzeTasks.removeAll()
         }
     }
 
     private func startAnalysis(for targetPhoto: Photo) {
-        analyzeTasks[targetPhoto.id]?.cancel()
+        guard analyzeTasks[targetPhoto.id] == nil else { return }
+        let account = model.accountGeneration
         analyzeTasks[targetPhoto.id] = Task {
-            defer { analyzeTasks.removeValue(forKey: targetPhoto.id) }
+            defer {
+                analyzeTasks.removeValue(forKey: targetPhoto.id)
+                stoppingIDs.remove(targetPhoto.id)
+            }
+            // An answer that arrives after stopping is kept, because it has been paid for.
             let outcome = await VisionRunner.analyze(photo: targetPhoto, model: model)
-            guard !Task.isCancelled, !VisionRunner.isCancellationResult(outcome) else { return }
+            guard account == model.accountGeneration, !VisionRunner.isCancellationResult(outcome) else { return }
             if let error = outcome.error, model.visionResults[targetPhoto.id]?.analysis != nil {
                 // The earlier analysis stays on screen, so the failure needs its own message.
                 model.report("AI analysis failed: \(error)", kind: .failure)
@@ -126,8 +133,8 @@ struct VisionPanel: View {
     }
 
     private func cancelAnalysis(for photoID: String) {
+        stoppingIDs.insert(photoID)
         analyzeTasks[photoID]?.cancel()
-        analyzeTasks.removeValue(forKey: photoID)
     }
 
     private func applyDescription(_ summary: String) async {

@@ -92,7 +92,11 @@ struct QuickWinsBundleTests {
         try await client.setSafetyLevel(photoID: "101", safetyLevel: .restricted, hidden: true)
         params = captured.withLock { $0 }
         #expect(params["safety_level"] == "3")
-        #expect(params["hidden"] == "2")
+        #expect(params["hidden"] == "1")
+
+        try await client.setSafetyLevel(photoID: "101", safetyLevel: .safe, hidden: false)
+        params = captured.withLock { $0 }
+        #expect(params["hidden"] == "0")
 
         let readOnly = FlickrClient(app: creds, token: token, permission: .read, session: session)
         do {

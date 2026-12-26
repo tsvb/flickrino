@@ -19,9 +19,10 @@ struct AIQueueView: View {
 
     /// A run to confirm because it costs money, sends private photos out, or replaces stored results.
     struct RunRequest: Equatable {
-        enum Kind { case start, upgrade, redoAll }
+        enum Kind { case start, upgrade, redoAll, addToRun }
         let kind: Kind
-        let count: Int
+        let photoIDs: Set<String>
+        let engine: String
         let message: String
     }
 
@@ -135,7 +136,8 @@ struct AIQueueView: View {
 
     /// Starts the run, or asks first when there's something to know about it.
     private func request(_ kind: RunRequest.Kind) {
-        let settings = model.visionSettings
+        // Photos added to a run get the provider that it started with.
+        let settings = kind == .addToRun ? queue.runSettings ?? model.visionSettings : model.visionSettings
         let photos: [VisionQueueItem]
         switch kind {
         case .start:
@@ -147,10 +149,13 @@ struct AIQueueView: View {
             )
         case .redoAll:
             photos = queue.items.filter { $0.status == .ready }
+        case .addToRun:
+            photos = queue.items.filter { queue.heldPhotoIDs.contains($0.id) }
         }
+        let replacesResults = kind == .upgrade || kind == .redoAll
 
         var points: [String] = []
-        if kind != .start {
+        if replacesResults {
             points.append("The analyses stored for these photos will be replaced.")
         }
         if settings.sendsPhotosOffDevice {
@@ -160,11 +165,16 @@ struct AIQueueView: View {
             }
         }
         let cost = VisionPricing.preflightCost(count: photos.count, settings: settings)
-        if cost >= 1 || (kind != .start && cost > 0) {
+        if cost >= 1 || (replacesResults && cost > 0) {
             points.append("Estimated cost: \(VisionPricing.preflightEstimate(count: photos.count, settings: settings)).")
         }
 
-        let run = RunRequest(kind: kind, count: photos.count, message: points.joined(separator: " "))
+        let run = RunRequest(
+            kind: kind,
+            photoIDs: Set(photos.map(\.id)),
+            engine: settings.activeSummaryLabel,
+            message: points.joined(separator: " ")
+        )
         if points.isEmpty {
             begin(run)
         } else {
@@ -173,6 +183,10 @@ struct AIQueueView: View {
     }
 
     private func begin(_ run: RunRequest) {
+        if run.kind == .addToRun {
+            queue.addToRun(run.photoIDs)
+            return
+        }
         if run.kind == .upgrade {
             queue.requeueDifferentModel(
                 currentModelID: model.visionSettings.activeModelID,
@@ -215,7 +229,7 @@ struct AIQueueView: View {
         }
         .confirmationDialog(
             pendingRun.map {
-                "Analyze \($0.count.formatted()) photo\($0.count == 1 ? "" : "s") with \(model.visionSettings.activeSummaryLabel)?"
+                "Analyze \($0.photoIDs.count.formatted()) photo\($0.photoIDs.count == 1 ? "" : "s") with \($0.engine)?"
             } ?? "",
             isPresented: Binding(get: { pendingRun != nil }, set: { if !$0 { pendingRun = nil } }),
             titleVisibility: .visible,
@@ -372,6 +386,11 @@ struct AIQueueView: View {
                     Button("Stop", systemImage: "stop.fill", role: .destructive) {
                         queue.stop()
                     }
+
+                    if !queue.heldPhotoIDs.isEmpty {
+                        Button("Add \(queue.heldPhotoIDs.count.formatted()) to This Run") { request(.addToRun) }
+                            .help("Photos added after the run started wait for your OK, because they leave this Mac")
+                    }
                 } else {
                     Button(
                         queue.queuedCount > 0 ? "Start Queue (\(queue.queuedCount.formatted()))" : "Start Queue",
@@ -380,7 +399,7 @@ struct AIQueueView: View {
                         request(queue.queuedCount > 0 ? .start : .redoAll)
                     }
                     .buttonStyle(.borderedProminent)
-                    .disabled((queue.queuedCount == 0 && queue.skipAlreadyAnalyzed) || queue.items.isEmpty || !model.canRunVision || queue.isBulkApplying)
+                    .disabled((queue.queuedCount == 0 && queue.skipAlreadyAnalyzed) || queue.items.isEmpty || !model.canRunVision || queue.isBulkApplying || isEnqueueing)
                 }
 
                 if queue.isBulkApplying {

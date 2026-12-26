@@ -306,7 +306,8 @@ public extension FlickrClient {
             "safety_level": String(safetyLevel.rawValue),
         ]
         if let hidden {
-            params["hidden"] = hidden ? "2" : "1"
+            // 1 hides and 0 shows here. Uploads use different values for the same setting.
+            params["hidden"] = hidden ? "1" : "0"
         }
         try await call("flickr.photos.setSafetyLevel", params, httpMethod: "POST")
     }

@@ -278,6 +278,16 @@ public enum HardenedSession {
         return URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
     }
 
+    /// `boundedData` for requests that cost money: once sent, one runs to its answer even if the caller
+    /// is canceled, so that a paid answer isn't thrown away.
+    static func uninterruptedData(
+        for request: URLRequest,
+        session: URLSession,
+        maxBytes: Int
+    ) async throws -> (Data, URLResponse) {
+        try await Task { try await boundedData(for: request, session: session, maxBytes: maxBytes) }.value
+    }
+
     /// Reads a response up to `maxBytes` in OS chunks using a per-task delegate, canceling immediately if exceeded.
     public static func boundedData(
         for request: URLRequest,

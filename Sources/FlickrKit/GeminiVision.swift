@@ -264,7 +264,7 @@ public struct GeminiVision: Sendable {
         let maxAttempts = 3
         for attempt in 0..<maxAttempts {
             try Task.checkCancellation()
-            let (data, response) = try await HardenedSession.boundedData(
+            let (data, response) = try await HardenedSession.uninterruptedData(
                 for: request,
                 session: session,
                 maxBytes: 4 * 1024 * 1024
@@ -299,51 +299,56 @@ public struct GeminiVision: Sendable {
             }
 
             let json = try JSONValue(data: data)
-            if let blockReason = json["promptFeedback"]["blockReason"].string, !blockReason.isEmpty {
-                throw VisionError.refused("Blocked by Gemini safety filter (\(blockReason)).")
-            }
-
-            let candidate = json["candidates"][0]
-            if let finish = candidate["finishReason"].string,
-               finish == "SAFETY" || finish == "RECITATION" || finish == "PROHIBITED_CONTENT" {
-                throw VisionError.refused("Gemini declined this image (\(finish)).")
-            }
-
-            // Skip internal reasoning/thought parts emitted by thinking models so only the JSON answer is parsed.
-            let text = candidate["content"]["parts"].array
-                .filter { $0["thought"].bool != true }
-                .compactMap { $0["text"].string }
-                .joined()
-            guard !text.isEmpty else {
-                if candidate["finishReason"].string == "MAX_TOKENS" {
-                    throw VisionError.malformed("Gemini hit the token limit before producing a response.")
-                }
-                throw VisionError.malformed("empty response from Gemini")
-            }
-
-            let cleaned = LocalServerVision.extractJSONObject(from: text)
-            guard let responseData = cleaned.data(using: .utf8) else {
-                throw VisionError.malformed("could not decode Gemini JSON")
-            }
-
-            let analysis: VisionAnalysis
-            do {
-                analysis = try ClaudeVision.decodeJSON(VisionAnalysis.self, from: responseData).sanitized()
-            } catch {
-                if candidate["finishReason"].string == "MAX_TOKENS" {
-                    throw VisionError.malformed("Gemini response was truncated (MAX_TOKENS).")
-                }
-                throw VisionError.malformed("could not decode Gemini JSON: \(error.localizedDescription)")
-            }
-
-            let promptTokens = json["usageMetadata"]["promptTokenCount"].int ?? 0
+            let inputTokens = json["usageMetadata"]["promptTokenCount"].int ?? 0
             // Thinking tokens are billed at the output token rate; include them for accurate cost reporting.
             let outputTokens = (json["usageMetadata"]["candidatesTokenCount"].int ?? 0)
                 + (json["usageMetadata"]["thoughtsTokenCount"].int ?? 0)
-            return (analysis, promptTokens, outputTokens)
+            do {
+                return (try Self.analysis(from: json), inputTokens, outputTokens)
+            } catch {
+                throw BilledVisionFailure(error: error, inputTokens: inputTokens, outputTokens: outputTokens)
+            }
         }
 
         throw VisionError.malformed("Gemini request failed after retries")
+    }
+
+    private static func analysis(from json: JSONValue) throws -> VisionAnalysis {
+        if let blockReason = json["promptFeedback"]["blockReason"].string, !blockReason.isEmpty {
+            throw VisionError.refused("Blocked by Gemini safety filter (\(blockReason)).")
+        }
+
+        let candidate = json["candidates"][0]
+        if let finish = candidate["finishReason"].string,
+           finish == "SAFETY" || finish == "RECITATION" || finish == "PROHIBITED_CONTENT" {
+            throw VisionError.refused("Gemini declined this image (\(finish)).")
+        }
+
+        // Skip internal reasoning/thought parts emitted by thinking models so only the JSON answer is parsed.
+        let text = candidate["content"]["parts"].array
+            .filter { $0["thought"].bool != true }
+            .compactMap { $0["text"].string }
+            .joined()
+        guard !text.isEmpty else {
+            if candidate["finishReason"].string == "MAX_TOKENS" {
+                throw VisionError.malformed("Gemini hit the token limit before producing a response.")
+            }
+            throw VisionError.malformed("empty response from Gemini")
+        }
+
+        let cleaned = LocalServerVision.extractJSONObject(from: text)
+        guard let responseData = cleaned.data(using: .utf8) else {
+            throw VisionError.malformed("could not decode Gemini JSON")
+        }
+
+        do {
+            return try ClaudeVision.decodeJSON(VisionAnalysis.self, from: responseData).sanitized()
+        } catch {
+            if candidate["finishReason"].string == "MAX_TOKENS" {
+                throw VisionError.malformed("Gemini response was truncated (MAX_TOKENS).")
+            }
+            throw VisionError.malformed("could not decode Gemini JSON: \(error.localizedDescription)")
+        }
     }
 
     private static func isLegacyNonThinkingModel(_ modelName: String) -> Bool {

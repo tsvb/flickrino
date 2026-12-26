@@ -745,8 +745,7 @@ final class AppModel {
                 return .bearerToken(existing.accessToken)
             }
             if let inFlight = googleRefreshTask {
-                let refreshed = try await inFlight.value
-                return .bearerToken(refreshed.accessToken)
+                return try await adoptRefreshed(inFlight.value, replacing: existing)
             }
 
             let clientID = googleOAuthClientID
@@ -765,14 +764,20 @@ final class AppModel {
                 }
             }
 
-            let refreshed = try await refreshTask.value
-            // Persist silently without replacing user-visible banners on background refreshes.
-            if googleOAuthToken != nil {
-                googleOAuthToken = refreshed
-                try? await persistAsync()
-            }
-            return .bearerToken(refreshed.accessToken)
+            return try await adoptRefreshed(refreshTask.value, replacing: existing)
         }
+    }
+
+    /// Stores a refreshed token, unless the user signed out or connected another account meanwhile.
+    func adoptRefreshed(_ refreshed: GoogleOAuthToken, replacing existing: GoogleOAuthToken) async throws -> GeminiCredential {
+        guard let current = googleOAuthToken else {
+            throw VisionError.providerUnavailable("Sign in with Google Cloud OAuth in Settings → AI.")
+        }
+        guard current == existing else { return .bearerToken(current.accessToken) }
+        googleOAuthToken = refreshed
+        // Persist silently without replacing user-visible banners on background refreshes.
+        try? await persistAsync()
+        return .bearerToken(refreshed.accessToken)
     }
 
     /// Credentials for `settings`, which a queue run fixes when it starts.
@@ -1134,6 +1139,7 @@ final class AppModel {
     }
 
     func adoptGoogleOAuthToken(_ token: GoogleOAuthToken, silent: Bool = false) {
+        googleRefreshTask = nil
         googleOAuthToken = token
         enqueuePersist(onSuccess: {
             guard !silent else { return }
@@ -1627,7 +1633,10 @@ final class AppModel {
         // Starting would also run whatever else is waiting, possibly on a paid provider.
         let queue = visionQueue
         let hasOtherWork = queue.isRunning || queue.queuedCount > 0
-        queue.enqueue(fetched, existingResults: visionResults, autoApplyOverride: override)
+        // Asking for AI in the upload sheet is the go-ahead for these photos.
+        queue.enqueue(
+            fetched, existingResults: visionResults, autoApplyOverride: override, joinsRun: autoStart && canRunVision
+        )
         source = .aiQueue
         releaseWorkspaceMemory(except: .aiQueue)
         if fetched.count < photoIDs.count {

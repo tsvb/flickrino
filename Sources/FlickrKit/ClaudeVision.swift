@@ -482,7 +482,7 @@ public struct ClaudeVision: Sendable {
         let maxAttempts = 3
         for attempt in 0..<maxAttempts {
             try Task.checkCancellation()
-            let (data, response) = try await HardenedSession.boundedData(
+            let (data, response) = try await HardenedSession.uninterruptedData(
                 for: request,
                 session: session,
                 maxBytes: 4 * 1024 * 1024
@@ -504,36 +504,41 @@ public struct ClaudeVision: Sendable {
             }
 
             let json = try JSONValue(data: data)
-            // Check the stop reason before touching content — a refused turn carries no answer.
-            if json["stop_reason"].string == "refusal" {
-                throw VisionError.refused(json["stop_details"]["explanation"].string ?? "the model declined to analyze this image")
+            let inputTokens = json["usage"]["input_tokens"].int ?? 0
+            let outputTokens = json["usage"]["output_tokens"].int ?? 0
+            do {
+                return (try Self.analysis(from: json), inputTokens, outputTokens)
+            } catch {
+                throw BilledVisionFailure(error: error, inputTokens: inputTokens, outputTokens: outputTokens)
             }
-
-            // Anything cut short would otherwise surface as a meaningless JSON parsing error.
-            if json["stop_reason"].string == "max_tokens" {
-                throw VisionError.truncated("Lower the effort in Settings → AI and try again.")
-            }
-            if json["stop_reason"].string == "schema_enforcement_failed" {
-                throw VisionError.malformed("the model's answer didn't match the requested format")
-            }
-
-            let text = json["content"].array
-                .filter { $0["type"].string == "text" }
-                .compactMap { $0["text"].string }
-                .joined()
-            guard let responseData = text.data(using: .utf8), !text.isEmpty else {
-                throw VisionError.malformed("empty response body")
-            }
-
-            let analysis = try Self.decodeJSON(VisionAnalysis.self, from: responseData).sanitized()
-            return (
-                analysis,
-                json["usage"]["input_tokens"].int ?? 0,
-                json["usage"]["output_tokens"].int ?? 0
-            )
         }
 
         throw VisionError.malformed("request failed after retries")
+    }
+
+    private static func analysis(from json: JSONValue) throws -> VisionAnalysis {
+        // Check the stop reason before touching content — a refused turn carries no answer.
+        if json["stop_reason"].string == "refusal" {
+            throw VisionError.refused(json["stop_details"]["explanation"].string ?? "the model declined to analyze this image")
+        }
+
+        // Anything cut short would otherwise surface as a meaningless JSON parsing error.
+        if json["stop_reason"].string == "max_tokens" {
+            throw VisionError.truncated("Lower the effort in Settings → AI and try again.")
+        }
+        if json["stop_reason"].string == "schema_enforcement_failed" {
+            throw VisionError.malformed("the model's answer didn't match the requested format")
+        }
+
+        let text = json["content"].array
+            .filter { $0["type"].string == "text" }
+            .compactMap { $0["text"].string }
+            .joined()
+        guard let responseData = text.data(using: .utf8), !text.isEmpty else {
+            throw VisionError.malformed("empty response body")
+        }
+
+        return try decodeJSON(VisionAnalysis.self, from: responseData).sanitized()
     }
 
     static func maxTokens(isHaiku: Bool, effort: String) -> Int {
@@ -718,6 +723,15 @@ private struct MessagesRequest: Encodable, Sendable {
     let thinking: Thinking?
     let output_config: OutputConfig
     let fallbacks: String?
+}
+
+/// A request that the provider answered, and may charge for, without a usable analysis.
+public struct BilledVisionFailure: LocalizedError {
+    public let error: any Error
+    public let inputTokens: Int
+    public let outputTokens: Int
+
+    public var errorDescription: String? { error.localizedDescription }
 }
 
 public enum VisionError: LocalizedError {

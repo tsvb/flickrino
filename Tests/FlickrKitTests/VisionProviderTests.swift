@@ -525,6 +525,50 @@ struct VisionProviderTests {
         #expect(synthesized.notes.contains("2 regions"))
     }
 
+    @Test("A cut-off answer still reports what it cost", arguments: [VisionProvider.claude, .gemini])
+    func failureKeepsUsage(provider: VisionProvider) async throws {
+        let session = VisionMockProtocol.makeSession { request in
+            let body = provider == .claude
+                ? #"{"content":[],"stop_reason":"max_tokens","usage":{"input_tokens":150,"output_tokens":45}}"#
+                : #"{"candidates":[{"finishReason":"MAX_TOKENS"}],"usageMetadata":{"promptTokenCount":150,"thoughtsTokenCount":45}}"#
+            return (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data(body.utf8))
+        }
+        let settings = VisionSettings(provider: provider)
+        let image = Data([0xFF, 0xD8, 0xFF])
+        let failure = await #expect(throws: BilledVisionFailure.self) {
+            _ = provider == .claude
+                ? try await ClaudeVision(apiKey: "k", settings: settings, session: session).analyze(imageData: image)
+                : try await GeminiVision(credential: .apiKey("k"), settings: settings, session: session).analyze(imageData: image)
+        }
+        #expect(failure?.inputTokens == 150)
+        #expect(failure?.outputTokens == 45)
+        #expect(failure?.error is VisionError)
+    }
+
+    @Test("Canceling keeps the answer to a request that was already sent, and sends nothing new")
+    func canceledRequestFinishes() async throws {
+        let sent = Mutex(0)
+        let session = VisionMockProtocol.makeSession { request in
+            sent.withLock { $0 += 1 }
+            Thread.sleep(forTimeInterval: 0.2)
+            let body = #"{"content":[{"type":"text","text":"{\"summary\":\"Kept\",\"suggestedTitle\":\"\",\"suggestedTags\":[],\"subjects\":[],\"quality\":\"\",\"notes\":\"\"}"}],"stop_reason":"end_turn"}"#
+            return (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data(body.utf8))
+        }
+        let claude = ClaudeVision(apiKey: "k", settings: VisionSettings(provider: .claude), session: session)
+        let request = Task { try await claude.analyze(imageData: Data([0xFF, 0xD8, 0xFF])).0.summary }
+        while sent.withLock({ $0 }) == 0 { try await Task.sleep(for: .milliseconds(5)) }
+        request.cancel()
+        #expect(try await request.value == "Kept")
+
+        let late = Task {
+            while !Task.isCancelled { await Task.yield() }
+            _ = try await claude.analyze(imageData: Data([0xFF, 0xD8, 0xFF]))
+        }
+        late.cancel()
+        await #expect(throws: CancellationError.self) { try await late.value }
+        #expect(sent.withLock { $0 } == 1)
+    }
+
     @Test("ClaudeVision trims API key, enforces sensible max_tokens bounds, and sanitizes responses")
     func claudeVisionHardening() async throws {
         let captured = Mutex<[(apiKey: String?, body: String)]>([])

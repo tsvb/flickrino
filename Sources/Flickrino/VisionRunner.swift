@@ -106,7 +106,6 @@ enum VisionRunner {
                 outcome = try await local.analyze(imageData: prepared, context: promptContext)
             }
 
-            try Task.checkCancellation()
             return VisionResult(
                 photo: photo,
                 analysis: outcome.0.sanitized(),
@@ -117,7 +116,18 @@ enum VisionRunner {
             )
         } catch is CancellationError {
             return VisionResult(photo: photo, error: cancelledErrorMessage, model: modelID)
+        } catch let failure as BilledVisionFailure {
+            return VisionResult(
+                photo: photo,
+                error: HardenedSession.redactSensitiveText(failure.localizedDescription),
+                model: modelID,
+                inputTokens: failure.inputTokens,
+                outputTokens: failure.outputTokens,
+                stopsRun: stopsRun(failure.error)
+            )
         } catch {
+            // A download that was interrupted by stopping isn't a failure.
+            if Task.isCancelled { return VisionResult(photo: photo, error: cancelledErrorMessage, model: modelID) }
             let safeMessage = HardenedSession.redactSensitiveText(error.localizedDescription)
             return VisionResult(photo: photo, error: safeMessage, model: modelID, stopsRun: stopsRun(error))
         }

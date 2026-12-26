@@ -122,6 +122,108 @@ struct VisionQueueTests {
         #expect(saved.count == 2)
     }
 
+    @Test("Stopping keeps the answer to a request that was already sent, so it isn't paid for twice")
+    func keepsAnswerAfterStop() async throws {
+        let (model, server, analyzer) = try await makeModel(2)
+        let queue = model.visionQueue
+        queue.autoApply.applyTitle = true
+        let (answers, answer) = AsyncStream.makeStream(of: Void.self)
+        let analysis = analysis
+        queue.analyzePhoto = { photo, context in
+            analyzer.calls.withLock { $0.append((photo.id, context.settings.provider)) }
+            // Like a request in flight, this doesn't end when the run is canceled.
+            await Task { for await _ in answers { break } }.value
+            return VisionResult(photo: photo, analysis: analysis, model: "test-model")
+        }
+        queue.enqueue(model.photos, existingResults: [:])
+        queue.start(using: model)
+        try await eventually("a request is sent") { analyzer.photoIDs.count == 1 }
+        let first = try #require(analyzer.photoIDs.first)
+
+        queue.stop()
+        #expect(queue.queuedCount == 1)
+        answer.yield()
+        try await eventually("the answer is kept") { queue.readyCount == 1 }
+        #expect(model.visionResults[first]?.analysis != nil)
+        #expect(server[first]?.title != "Beach")
+
+        queue.start(using: model)
+        try await eventually("the other photo is sent") { analyzer.photoIDs.count == 2 }
+        answer.finish()
+        try await finish(queue)
+        #expect(Set(analyzer.photoIDs).count == 2)
+    }
+
+    @Test("Photos added to a run that sends them off this Mac wait until the user agrees")
+    func holdsAdditions() async throws {
+        let (model, _, analyzer) = try await makeModel(4)
+        let queue = model.visionQueue
+        model.visionSettings.provider = .claude
+        defer { model.visionSettings.provider = .appleOnDevice }
+        model.anthropicKey = "test"
+        let photos = model.photos
+        let ids = photos.map(\.id)
+        let analysis = analysis
+        queue.analyzePhoto = { photo, context in
+            analyzer.calls.withLock { $0.append((photo.id, context.settings.provider)) }
+            if photo.id == ids[0] {
+                await MainActor.run {
+                    _ = queue.enqueue(Array(photos[1...2]), existingResults: [:])
+                    queue.addToRun([ids[1]])
+                    _ = queue.enqueue([photos[3]], existingResults: [:], joinsRun: true)
+                }
+            }
+            return VisionResult(photo: photo, analysis: analysis, model: "test-model")
+        }
+        queue.enqueue([photos[0]], existingResults: [:])
+        queue.start(using: model)
+        try await finish(queue)
+        #expect(Set(analyzer.photoIDs) == [ids[0], ids[1], ids[3]])
+        #expect(queue.queuedCount == 1)
+
+        queue.start(using: model)
+        try await finish(queue)
+        #expect(analyzer.photoIDs.last == ids[2])
+    }
+
+    @Test("Retrying a save that did reach Flickr settles it")
+    func settlesLostReply() async throws {
+        let (model, server, _) = try await makeModel(1)
+        let queue = model.visionQueue
+        queue.autoApply.applyTitle = true
+        server.state.withLock { $0.dropped = ["flickr.photos.setMeta"] }
+        queue.enqueue(model.photos, existingResults: [:])
+        queue.start(using: model)
+        try await finish(queue)
+        #expect(server["1"]?.title == "Beach")
+        #expect(queue.saveFailedCount == 1)
+
+        server.state.withLock { $0.dropped = [] }
+        await queue.retryFailedSaves(model: model)
+        #expect(queue.appliedCount == 1)
+        #expect(model.photos.first?.title == "Beach")
+    }
+
+    @Test("A Google token refreshed for one account doesn't replace the account connected meanwhile")
+    func keepsNewGoogleAccount() async throws {
+        let (model, _, _) = try await makeModel(1)
+        func token(_ name: String) -> GoogleOAuthToken {
+            GoogleOAuthToken(accessToken: name, refreshToken: "", expiresAt: .distantFuture, email: name)
+        }
+        model.googleOAuthToken = token("new")
+        let credential = try await model.adoptRefreshed(token("refreshed"), replacing: token("old"))
+        guard case .bearerToken("new") = credential else {
+            Issue.record("used the old account")
+            return
+        }
+        #expect(model.googleOAuthToken == token("new"))
+
+        model.googleOAuthToken = nil
+        await #expect(throws: VisionError.self) {
+            _ = try await model.adoptRefreshed(token("refreshed"), replacing: token("old"))
+        }
+    }
+
     @Test("Uploads sent to the queue don't start other photos that were waiting")
     func uploadsDontStartOthers() async throws {
         let (model, server, analyzer) = try await makeModel(1)

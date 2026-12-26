@@ -104,6 +104,11 @@ final class VisionQueue {
     /// The settings the current run started with. Changes in Settings apply to the next run, so queued
     /// photos can't end up with a provider nobody chose for them.
     private(set) var runSettings: VisionSettings?
+    /// Photos added during a run that sends them off this Mac. They wait, because what the user agreed
+    /// to when starting the run didn't include them.
+    private(set) var heldPhotoIDs: Set<String> = []
+    /// Stopped, but still waiting for answers to requests that were already sent.
+    @ObservationIgnored private var isFinishingAfterStop = false
 
     /// Internal non-observable bookkeeping for O(1) lookup, cancellation, and pause/resume.
     @ObservationIgnored private var indexByID: [String: Int] = [:]
@@ -148,7 +153,7 @@ final class VisionQueue {
 
     var estimatedRemainingLabel: String? {
         guard isRunning, !isPaused, !completedDurations.isEmpty else { return nil }
-        let remaining = queuedCount + activeCount
+        let remaining = max(0, queuedCount - heldPhotoIDs.count) + activeCount
         guard remaining > 0 else { return nil }
         let avg = completedDurations.reduce(0, +) / Double(completedDurations.count)
         let effectiveRate = max(1.0, Double(currentConcurrency))
@@ -161,14 +166,18 @@ final class VisionQueue {
     }
 
     /// Appends photos to the queue without duplicating photos already queued.
+    /// - Parameter joinsRun: the user agreed to analyze these photos, so a run in progress may take them.
     /// Returns how many new items were added.
     @discardableResult
     func enqueue(
         _ photos: [Photo],
         existingResults: [String: VisionResult],
-        autoApplyOverride: VisionAutoApplyOptions? = nil
+        autoApplyOverride: VisionAutoApplyOptions? = nil,
+        joinsRun: Bool = false
     ) -> Int {
         var added = 0
+        let holds = !joinsRun && isRunning && runSettings?.sendsPhotosOffDevice == true
+        var held: Set<String> = []
         items.reserveCapacity(items.count + photos.count)
         for photo in photos where indexByID[photo.id] == nil {
             let existing = existingResults[photo.id]
@@ -185,18 +194,32 @@ final class VisionQueue {
             )
             indexByID[photo.id] = newIndex
             adjustCounters(for: initialStatus, photoID: photo.id, delta: +1)
+            if holds, initialStatus == .queued { held.insert(photo.id) }
             added += 1
         }
+        if !held.isEmpty { heldPhotoIDs.formUnion(held) }
         if added > 0 {
-            setActionStatus("Queued \(added.formatted()) photo\(added == 1 ? "" : "s").", isError: false)
+            let note = held.isEmpty ? "" : " Add \(held.count == 1 ? "it" : "them") to this run, or start again when it finishes."
+            setActionStatus("Queued \(added.formatted()) photo\(added == 1 ? "" : "s").\(note)", isError: false)
         }
         return added
+    }
+
+    /// Lets the current run take photos that were added after it started.
+    func addToRun(_ photoIDs: Set<String>) {
+        guard isRunning else {
+            setActionStatus("The run finished before the photos were added. Start the queue to analyze them.", isError: false)
+            return
+        }
+        heldPhotoIDs.subtract(photoIDs)
+        nextQueuedSearchCursor = 0
     }
 
     func removeItem(id: String) {
         guard let idx = indexByID[id] else { return }
         items.remove(at: idx)
         prefetchedPhotoIDs.remove(id)
+        heldPhotoIDs.remove(id)
         rebuildIndexAndCounters()
     }
 
@@ -208,6 +231,7 @@ final class VisionQueue {
         for id in ids {
             prefetchedPhotoIDs.remove(id)
         }
+        heldPhotoIDs.subtract(ids)
         rebuildIndexAndCounters()
     }
 
@@ -348,6 +372,8 @@ final class VisionQueue {
         lastFailure = ("", 0)
         isRunning = true
         isPaused = false
+        isFinishingAfterStop = false
+        heldPhotoIDs.removeAll()
         completedDurations.removeAll()
         nextQueuedSearchCursor = 0
         setActionStatus("Streaming \(queuedCount.formatted()) photo\(queuedCount == 1 ? "" : "s") with \(settings.activeSummaryLabel)…", isError: false)
@@ -400,14 +426,24 @@ final class VisionQueue {
         isRunning = false
         isPaused = false
         runSettings = nil
+        heldPhotoIDs.removeAll()
         resumeIfPaused()
+        var finishing = 0
         for idx in items.indices {
             if case .analyzing = items[idx].status {
-                setStatus(.queued, forIndex: idx)
+                // Its task settles the status: `ready` if the answer still comes, `queued` if it wasn't sent.
+                finishing += 1
             } else if case .applying = items[idx].status {
                 let summary = appliedSummary(for: items[idx])
                 setStatus(summary.isEmpty ? .ready : .applied(summary), forIndex: idx)
             }
+        }
+        if finishing > 0 {
+            isFinishingAfterStop = true
+            setActionStatus(
+                "Stopping. \(finishing) photo\(finishing == 1 ? "" : "s") already sent will finish first.",
+                isError: false
+            )
         }
         if let model = activeModel {
             activeModel = nil
@@ -531,19 +567,23 @@ final class VisionQueue {
         return badges.joined(separator: " · ")
     }
 
+    private func isRunnable(_ item: VisionQueueItem) -> Bool {
+        item.status == .queued && !heldPhotoIDs.contains(item.id)
+    }
+
     private func nextQueuedPhotoID() -> String? {
         guard queuedCount > 0, !items.isEmpty else { return nil }
         if nextQueuedSearchCursor >= items.count {
             nextQueuedSearchCursor = 0
         }
         for idx in nextQueuedSearchCursor..<items.count {
-            if items[idx].status == .queued {
+            if isRunnable(items[idx]) {
                 nextQueuedSearchCursor = idx + 1
                 return items[idx].id
             }
         }
         for idx in 0..<min(nextQueuedSearchCursor, items.count) {
-            if items[idx].status == .queued {
+            if isRunnable(items[idx]) {
                 nextQueuedSearchCursor = idx + 1
                 return items[idx].id
             }
@@ -588,12 +628,14 @@ final class VisionQueue {
                 prefetchTask = nil
                 activeModel = nil
                 runSettings = nil
+                heldPhotoIDs.removeAll()
             }
             resumeIfPaused()
             prefetchedPhotoIDs.removeAll()
         }
 
         let analyzePhoto = self.analyzePhoto
+        let account = model.accountGeneration
         currentConcurrency = Self.concurrency(for: settings.provider)
         interRequestDelaySeconds = 0
         consecutiveRateLimitErrors = 0
@@ -664,17 +706,20 @@ final class VisionQueue {
                         let elapsed = CFAbsoluteTimeGetCurrent() - start
 
                         let autoApplyPlan: VisionAutoApplyOptions? = await MainActor.run {
-                            guard let self, let model else { return nil }
-                            guard !Task.isCancelled,
-                                  self.isRunning,
-                                  self.runGeneration == generation,
-                                  !VisionRunner.isCancellationResult(result) else {
+                            guard let self, let model, model.accountGeneration == account else { return nil }
+                            // An answer that arrives after stopping is kept, because it has been paid for.
+                            let isCurrentRun = !Task.isCancelled && self.isRunning && self.runGeneration == generation
+                            if !VisionRunner.isCancellationResult(result) {
+                                model.recordVisionResult(result)
+                            }
+                            guard isCurrentRun else {
+                                self.settleAfterStop(photoID: photoID, result: result)
                                 return nil
                             }
+                            guard !VisionRunner.isCancellationResult(result) else { return nil }
                             if result.analysis != nil {
                                 self.recordDuration(elapsed)
                             }
-                            model.recordVisionResult(result)
                             self.handleAnalysisFinished(photoID: photoID, result: result)
 
                             guard result.analysis != nil, model.canWrite else { return nil }
@@ -703,7 +748,7 @@ final class VisionQueue {
                     if isPaused && !Task.isCancelled && runGeneration == generation {
                         continue
                     }
-                    if queuedCount > 0 && !Task.isCancelled && runGeneration == generation {
+                    if queuedCount > 0, items.contains(where: isRunnable), !Task.isCancelled, runGeneration == generation {
                         continue
                     }
                     // Nothing running and nothing queued — queue drained!
@@ -726,9 +771,11 @@ final class VisionQueue {
             if runGeneration == generation {
                 let done = runSucceeded
                 let failed = runFailed
-                let msg = failed == 0
+                let waiting = heldPhotoIDs.count
+                let note = waiting == 0 ? "" : " \(waiting.formatted()) added during the run \(waiting == 1 ? "is" : "are") waiting."
+                let msg = (failed == 0
                     ? "Finished queue: \(done.formatted()) photo\(done == 1 ? "" : "s") processed."
-                    : "Finished queue: \(done.formatted()) succeeded, \(failed.formatted()) failed."
+                    : "Finished queue: \(done.formatted()) succeeded, \(failed.formatted()) failed.") + note
                 setActionStatus(msg, isError: failed > 0)
                 model.report(msg, kind: failed == 0 ? .success : .failure)
             }
@@ -747,7 +794,7 @@ final class VisionQueue {
         let start = min(nextQueuedSearchCursor, items.count)
         for idx in start..<items.count where urls.count < count {
             let candidate = items[idx]
-            guard candidate.status == .queued,
+            guard isRunnable(candidate),
                   prefetchedPhotoIDs.insert(candidate.id).inserted,
                   let url = candidate.photo.url(size: .large) ?? candidate.photo.url(size: .medium) else {
                 continue
@@ -757,7 +804,7 @@ final class VisionQueue {
         if urls.count < count && start > 0 {
             for idx in 0..<start where urls.count < count {
                 let candidate = items[idx]
-                guard candidate.status == .queued,
+                guard isRunnable(candidate),
                       prefetchedPhotoIDs.insert(candidate.id).inserted,
                       let url = candidate.photo.url(size: .large) ?? candidate.photo.url(size: .medium) else {
                     continue
@@ -788,13 +835,36 @@ final class VisionQueue {
         }
     }
 
-    private func handleAnalysisFinished(photoID: String, result: VisionResult) {
-        guard let idx = indexByID[photoID], items.indices.contains(idx) else { return }
+    private func addCost(of result: VisionResult) {
         totalSpentCost += VisionPricing.cost(
             model: result.model,
             input: result.inputTokens,
             output: result.outputTokens
         )
+    }
+
+    /// Updates a photo whose run was stopped while it was being analyzed.
+    private func settleAfterStop(photoID: String, result: VisionResult) {
+        addCost(of: result)
+        if let idx = indexByID[photoID], items.indices.contains(idx), items[idx].status == .analyzing {
+            if VisionRunner.isCancellationResult(result) {
+                setStatus(.queued, forIndex: idx)
+            } else if let error = result.error {
+                setStatus(.failed(error), forIndex: idx)
+            } else {
+                items[idx].ignoresCachedResult = false
+                setStatus(.ready, forIndex: idx)
+            }
+        }
+        if isFinishingAfterStop, !items.contains(where: { $0.status == .analyzing }) {
+            isFinishingAfterStop = false
+            setActionStatus("Queue stopped.", isError: false)
+        }
+    }
+
+    private func handleAnalysisFinished(photoID: String, result: VisionResult) {
+        addCost(of: result)
+        guard let idx = indexByID[photoID], items.indices.contains(idx) else { return }
         if let error = result.error {
             runFailed += 1
             setStatus(.failed(error), forIndex: idx)
@@ -1098,7 +1168,25 @@ final class VisionQueue {
 
                 let willChangeMeta = willChangeTitle || willChangeDesc
                 let willChangeTags = nextTags != nil
-                guard willChangeMeta || willChangeTags else { return .skipped }
+                guard willChangeMeta || willChangeTags else {
+                    guard case .saveFailed = fallbackInfo.previousStatus else { return .skipped }
+                    // The earlier save did reach Flickr, and only its reply was lost.
+                    await MainActor.run {
+                        model.applyPhotoUpdateFromQueue(livePhoto, changedMeta: true, changedTags: false)
+                        guard let idx = self.indexByID[photoID], self.items.indices.contains(idx) else { return }
+                        self.items[idx].photo = livePhoto
+                        if options.applyTitle, livePhoto.title == analysis.suggestedTitle {
+                            self.items[idx].appliedTitle = true
+                        }
+                        if options.fillEmptyDescription, livePhoto.description == analysis.summary {
+                            self.items[idx].appliedDescription = true
+                        }
+                        self.items[idx].unsavedFields = nil
+                        let summary = self.appliedSummary(for: self.items[idx])
+                        self.setStatus(summary.isEmpty ? .ready : .applied(summary), forIndex: idx)
+                    }
+                    return .updated
+                }
 
                 await MainActor.run {
                     self.setStatus(.applying("Saving to Flickr…"), forID: photoID)
