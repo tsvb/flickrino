@@ -1,0 +1,263 @@
+import Foundation
+import SQLite3
+import Testing
+@testable import FlickrKit
+
+/// Overwrites the first page of the photos table, so that the index opens but can't be read.
+func damagePhotosTable(at url: URL) throws {
+    var db: OpaquePointer?
+    #expect(sqlite3_open(url.path, &db) == SQLITE_OK)
+    var statement: OpaquePointer?
+    #expect(sqlite3_prepare_v2(db, "SELECT rootpage FROM sqlite_master WHERE name = 'photos';", -1, &statement, nil) == SQLITE_OK)
+    #expect(sqlite3_step(statement) == SQLITE_ROW)
+    let page = Int(sqlite3_column_int64(statement, 0))
+    sqlite3_finalize(statement)
+    sqlite3_close(db)
+
+    var bytes = try Data(contentsOf: url)
+    let size = Int(bytes[16]) << 8 | Int(bytes[17])
+    bytes.replaceSubrange((page - 1) * size..<page * size, with: Data(repeating: 0xFF, count: size))
+    try bytes.write(to: url)
+}
+
+@Suite("Library index integrity")
+struct IndexIntegrityTests {
+    private func withDatabase(_ body: (URL) async throws -> Void) async throws {
+        let folder = FileManager.default.temporaryDirectory
+            .appendingPathComponent("flickrino-index-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        try await body(folder.appendingPathComponent("library.sqlite"))
+    }
+
+    private func files(beside url: URL) throws -> [String] {
+        try FileManager.default.contentsOfDirectory(atPath: url.deletingLastPathComponent().path)
+    }
+
+    private func analysis(_ photo: Photo) -> VisionResult {
+        VisionResult(
+            photo: photo,
+            analysis: VisionAnalysis(summary: "Paid for", suggestedTitle: "", suggestedTags: [], subjects: [], quality: "", notes: ""),
+            error: nil, model: "m", inputTokens: 1, outputTokens: 1
+        )
+    }
+
+    // MARK: Damage
+
+    @Test("A file that is not a database is set aside, replaced, and reported once, even after a relaunch")
+    func replacesDamagedFile() async throws {
+        try await withDatabase { url in
+            let garbage = Data(repeating: 0x5A, count: 8_192)
+            try garbage.write(to: url)
+            try Data("old log".utf8).write(to: URL(fileURLWithPath: url.path + "-wal"))
+
+            #expect(try await LibraryIndex(fileURL: url).stats().photoCount == 0)
+            let index = LibraryIndex(fileURL: url)
+            try await index.upsertPhotos([Photo(id: "1")])
+            let copy = try #require(try await index.takeDamagedCopyURL())
+            #expect(try Data(contentsOf: copy) == garbage)
+            #expect(FileManager.default.fileExists(atPath: copy.path + "-wal"))
+            #expect(try await index.takeDamagedCopyURL() == nil)
+            #expect(try await index.stats().photoCount == 1)
+        }
+    }
+
+    @Test("Damage found while the index is in use starts a new file the next time")
+    func replacesFileDamagedInUse() async throws {
+        try await withDatabase { url in
+            do {
+                let index = LibraryIndex(fileURL: url)
+                try await index.upsertPhotos([Photo(id: "1")])
+            }
+            try damagePhotosTable(at: url)
+
+            let index = LibraryIndex(fileURL: url)
+            await #expect(throws: LibraryIndexError.self) { try await index.stats() }
+            #expect(try await index.stats().photoCount == 0)
+            #expect(try await index.takeDamagedCopyURL() != nil)
+        }
+    }
+
+    @Test("A locked index is an error, not damage")
+    func lockedIsNotDamaged() async throws {
+        #expect(!LibraryIndexError.sqlite(code: SQLITE_BUSY, message: "").isDamage)
+        #expect(!LibraryIndexError.sqlite(code: SQLITE_FULL, message: "").isDamage)
+        #expect(!LibraryIndexError.sqlite(code: SQLITE_IOERR, message: "").isDamage)
+        #expect(LibraryIndexError.sqlite(code: SQLITE_CORRUPT, message: "").isDamage)
+        #expect(LibraryIndexError.sqlite(code: SQLITE_NOTADB, message: "").isDamage)
+    }
+
+    @Test("Clearing removes a damaged file and every copy set aside earlier")
+    func clearRemovesDamagedFiles() async throws {
+        try await withDatabase { url in
+            let secret = Data(String(repeating: "private title ", count: 500).utf8)
+            try secret.write(to: url)
+            _ = try await LibraryIndex(fileURL: url).stats()
+            try secret.write(to: url)
+            try? FileManager.default.removeItem(atPath: url.path + "-wal")
+            #expect(try files(beside: url).contains { $0.contains("damaged") })
+
+            let index = LibraryIndex(fileURL: url)
+            try await index.clear()
+            #expect(try !files(beside: url).contains { $0.contains("damaged") })
+            for name in try files(beside: url) {
+                let data = try Data(contentsOf: url.deletingLastPathComponent().appendingPathComponent(name))
+                #expect(data.range(of: Data("private title".utf8)) == nil)
+            }
+            #expect(try await index.takeDamagedCopyURL() == nil)
+        }
+    }
+
+    // MARK: Writes
+
+    @Test("A page requested before an edit does not undo it, and a wrong clock does not freeze a photo")
+    func syncKeepsNewerEdit() async throws {
+        let index = LibraryIndex(inMemory: true)
+        try await index.upsertPhotos([Photo(id: "1", title: "Old", tags: ["old"])])
+        let requestedAt = Date()
+        try await Task.sleep(for: .milliseconds(5))
+        try await index.updatePhotoMeta(photoID: "1", title: "Edited", description: "")
+        try await index.updatePhotoTags(photoID: "1", tags: ["edited"])
+
+        let page = [Photo(id: "1", title: "Old", tags: ["old"]), Photo(id: "2", title: "New")]
+        try await index.upsertPhotos(page, requestedAt: requestedAt)
+        #expect(try await index.photo(id: "1")?.title == "Edited")
+        #expect(try await index.tagCounts().map(\.tag) == ["edited"])
+        #expect(try await index.photo(id: "2") != nil)
+
+        try await Task.sleep(for: .milliseconds(5))
+        try await index.upsertPhotos([Photo(id: "1", title: "Later")], requestedAt: Date())
+        #expect(try await index.photo(id: "1")?.title == "Later")
+    }
+
+    @Test("A row dated in the future is still refreshed and pruned")
+    func ignoresFutureDates() async throws {
+        try await withDatabase { url in
+            let index = LibraryIndex(fileURL: url)
+            try await index.upsertPhotos([Photo(id: "1", title: "Old")])
+            var db: OpaquePointer?
+            #expect(sqlite3_open(url.path, &db) == SQLITE_OK)
+            #expect(sqlite3_exec(db, "UPDATE photos SET updated_at = 9999999999;", nil, nil, nil) == SQLITE_OK)
+            sqlite3_close(db)
+
+            #expect(try await index.photoIDs(notIn: [], lastWrittenBefore: Date()) == ["1"])
+            try await index.upsertPhotos([Photo(id: "1", title: "New")], requestedAt: Date())
+            #expect(try await index.photo(id: "1")?.title == "New")
+        }
+    }
+
+    @Test("An analysis of a photo the index lacks is kept, without passing for the library or outranking sync")
+    func savesAnalysisOfUnknownPhoto() async throws {
+        let index = LibraryIndex(inMemory: true)
+        try await index.upsertPhotos([Photo(id: "2", title: "Current")])
+        try await index.saveVisionResults([
+            analysis(Photo(id: "1", title: "Not indexed yet")), analysis(Photo(id: "2", title: "Older copy")),
+        ])
+        #expect(try await Set(index.loadVisionResults().keys) == ["1", "2"])
+        #expect(try await index.photo(id: "2")?.title == "Current")
+        #expect(try await !index.stats().isPopulated)
+
+        try await index.upsertPhotos([Photo(id: "1", title: "From sync")], requestedAt: Date().addingTimeInterval(-60))
+        #expect(try await index.photo(id: "1")?.title == "From sync")
+        #expect(try await index.loadVisionResults()["1"]?.analysis?.summary == "Paid for")
+    }
+
+    @Test("An analysis from another account does not bring its photo along")
+    func ignoresOtherAccountsAnalysis() async throws {
+        let index = LibraryIndex(inMemory: true)
+        try await index.setMetaValue("me", for: "user_id")
+        try await index.saveVisionResults([analysis(Photo(id: "1", ownerID: "other"))])
+        #expect(try await index.photo(id: "1") == nil)
+    }
+
+    @Test("A photo's fingerprint is dropped when its image changes, and only then")
+    func dropsStaleFingerprint() async throws {
+        let index = LibraryIndex(inMemory: true)
+        let original = Photo(id: "1", secret: "aaa", server: "9", urls: ["n": "https://live.staticflickr.com/9/1_aaa_n.jpg"])
+        try await index.upsertPhotos([original])
+        try await index.saveEmbeddings(["1": .init(revision: 2, vector: [1, 0])])
+
+        var renamed = original
+        renamed.title = "Renamed"
+        renamed.urls = [:] // As returned by getInfo; the address is then built from the same parts.
+        try await index.upsertPhotos([renamed])
+        #expect(try await index.loadEmbeddings().count == 1)
+
+        var replaced = original
+        replaced.secret = "bbb"
+        replaced.urls = ["n": "https://live.staticflickr.com/9/1_bbb_n.jpg"]
+        try await index.upsertPhotos([replaced])
+        #expect(try await index.loadEmbeddings().isEmpty)
+    }
+
+    @Test("A place name is saved only where the photo still is")
+    func placeOfMovedPhoto() async throws {
+        let index = LibraryIndex(inMemory: true)
+        try await index.upsertPhotos([
+            Photo(id: "1", latitude: 35.0, longitude: 135.7), Photo(id: "2", latitude: 48.85, longitude: 2.35), Photo(id: "3"),
+        ])
+        let kyoto = PlaceInfo(city: "Kyoto", country: "Japan")
+        let lookedUp = GeoCoordinate(latitude: 35.0, longitude: 135.7)
+        try await index.updatePlaces(
+            ["1": kyoto, "2": kyoto, "3": kyoto], lookedUpAt: ["1": lookedUp, "2": lookedUp, "3": lookedUp]
+        )
+        #expect(try await index.placeInfo(for: "1") == kyoto)
+        #expect(try await index.placeInfo(for: "2") == nil)
+        #expect(try await index.placeInfo(for: "3") == nil)
+    }
+
+    @Test("How exact a capture date is survives a round trip and a date edit")
+    func storesGranularity() async throws {
+        let listed = Photo(json: JSONValue(["id": "1", "datetaken": "1965-01-01 00:00:00", "datetakengranularity": "6"]))
+        let info = Photo(infoJSON: JSONValue([
+            "id": "1", "dates": ["taken": "1965-01-01 00:00:00", "takengranularity": 8],
+        ] as [String: Any]))
+        #expect(listed.dateTakenGranularity == 6)
+        #expect(info.dateTakenGranularity == 8)
+
+        let index = LibraryIndex(inMemory: true)
+        try await index.upsertPhotos([listed])
+        #expect(try await index.photo(id: "1") == listed)
+        try await index.updatePhotoDates(photoID: "1", dateTaken: Date(timeIntervalSince1970: 0))
+        #expect(try await index.photo(id: "1")?.dateTakenGranularity == 6)
+        try await index.updatePhotoDates(photoID: "1", dateTaken: Date(timeIntervalSince1970: 0), dateTakenGranularity: 0)
+        #expect(try await index.photo(id: "1")?.dateTakenGranularity == 0)
+    }
+
+    // MARK: Migration
+
+    @Test("An index from an earlier version keeps everything but its fingerprints", arguments: [5, 6])
+    func migratesOlderIndex(version: Int) async throws {
+        try await withDatabase { url in
+            do {
+                let index = LibraryIndex(fileURL: url)
+                try await index.upsertPhotos([Photo(id: "1", title: "Kept", tags: ["tag"])])
+                try await index.saveVisionResults([analysis(Photo(id: "1"))])
+                try await index.replaceAlbums([Album(id: "a", title: "Album", photoCount: 1)])
+                try await index.replaceAlbumMembership(albumID: "a", photoIDs: ["1"])
+                try await index.saveEmbeddings(["1": .init(revision: 2, vector: [1, 0])])
+                try await index.setMetaValue("100", for: "last_full_sync")
+            }
+            var db: OpaquePointer?
+            #expect(sqlite3_open(url.path, &db) == SQLITE_OK)
+            #expect(sqlite3_exec(db, """
+                ALTER TABLE photos DROP COLUMN date_taken_granularity;
+                ALTER TABLE albums DROP COLUMN date_update;
+                ALTER TABLE albums DROP COLUMN members_date_update;
+                ALTER TABLE albums DROP COLUMN members_checked_at;
+                ALTER TABLE albums DROP COLUMN members_stale;
+                PRAGMA user_version = \(version);
+            """, nil, nil, nil) == SQLITE_OK)
+            sqlite3_close(db)
+
+            let index = LibraryIndex(fileURL: url)
+            #expect(try await index.photo(id: "1")?.title == "Kept")
+            #expect(try await index.loadVisionResults()["1"]?.analysis?.summary == "Paid for")
+            #expect(try await index.photoIDs(inAlbum: "a") == ["1"])
+            #expect(try await index.loadEmbeddings().isEmpty)
+            let stats = try await index.stats()
+            #expect(stats.lastFullSync != nil && stats.staleAlbumCount == 0)
+            #expect(try await index.takeDamagedCopyURL() == nil)
+        }
+    }
+}

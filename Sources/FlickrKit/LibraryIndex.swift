@@ -20,10 +20,14 @@ public struct IndexStats: Sendable, Equatable {
     public var lastFullSync: Date?
     public var lastIncrementalSync: Date?
     public var userID: String?
+    /// Albums whose photo list changed on Flickr but could not be read yet, so the saved one may be wrong.
+    public var staleAlbumCount: Int = 0
     public var databaseBytes: Int64 = 0
     public var lastSyncHadChanges: Bool = true
 
-    public var isPopulated: Bool { photoCount > 0 || lastFullSync != nil }
+    /// Photos alone don't count until a sync has claimed the index for an account: one saved along with
+    /// its AI results must not pass for the library.
+    public var isPopulated: Bool { (photoCount > 0 && userID != nil) || lastFullSync != nil }
 
     public init() {}
 }
@@ -155,8 +159,17 @@ public enum LibraryIndexError: LocalizedError {
 
     public var errorDescription: String? {
         switch self {
+        case .sqlite where isDamage:
+            return "The library index on this Mac is damaged. Sync again to rebuild it from Flickr."
         case let .sqlite(code, message):
             return "Local index error (\(code)): \(message)"
+        }
+    }
+
+    /// The file itself is broken, as opposed to locked, full, or unreadable for now.
+    var isDamage: Bool {
+        switch self {
+        case let .sqlite(code, _): return [SQLITE_CORRUPT, SQLITE_NOTADB].contains(code & 0xFF)
         }
     }
 }
@@ -168,7 +181,7 @@ public enum LibraryIndexError: LocalizedError {
 /// in Albums and "Not in an album", where Flickr's API drops most filter parameters.
 public actor LibraryIndex {
     private static let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
-    private static let schemaVersion: Int32 = 6
+    private static let schemaVersion: Int32 = 7
     private static let inClauseChunkSize = 500
 
     private static let gmtCalendar: Calendar = {
@@ -199,6 +212,13 @@ public actor LibraryIndex {
 
     private let fileURL: URL?
     private var connectionBox: ConnectionBox?
+    /// Set when SQLite finds damage, so the next use starts a new file.
+    private var isDamaged = false
+
+    // Sync replaces album data with replies that may be older than a change the app saved meanwhile.
+    // These count the app's own changes, so sync can tell and ask again.
+    private(set) var albumListRevision = 0
+    private var membershipRevisions: [String: Int] = [:]
 
     /// Directory containing the backing SQLite file, or `nil` for in-memory databases.
     internal nonisolated var databaseDirectoryURL: URL? {
@@ -222,8 +242,16 @@ public actor LibraryIndex {
     // MARK: - Connection & Schema
 
     private func connection() throws -> OpaquePointer {
-        if let connectionBox { return connectionBox.handle }
+        if !isDamaged {
+            if let connectionBox { return connectionBox.handle }
+            do {
+                return try openConnection()
+            } catch let error as LibraryIndexError where error.isDamage && fileURL != nil {}
+        }
+        return try replaceDamagedFile()
+    }
 
+    private func openConnection() throws -> OpaquePointer {
         let path: String
         if let fileURL {
             try SecureFileIO.ensurePrivateDirectory(fileURL.deletingLastPathComponent())
@@ -249,6 +277,65 @@ public actor LibraryIndex {
         enforceDatabasePermissions()
         connectionBox = box
         return handle
+    }
+
+    // MARK: - Damaged Files
+
+    private static let damagedCopyKey = "damaged_copy"
+    private static let companionSuffixes = ["-wal", "-shm", ""]
+
+    /// Moves a damaged index out of the way instead of deleting it: AI results in it cost money and
+    /// may still be recoverable.
+    private func replaceDamagedFile() throws -> OpaquePointer {
+        connectionBox = nil
+        guard let fileURL else { return try openConnection() }
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "yyyy-MM-dd-HHmmss"
+        let base = damagedCopyPrefix(for: fileURL) + formatter.string(from: Date())
+        let folder = fileURL.deletingLastPathComponent()
+        var name = "\(base).sqlite"
+        var attempt = 1
+        while FileManager.default.fileExists(atPath: folder.appendingPathComponent(name).path) {
+            attempt += 1
+            name = "\(base)-\(attempt).sqlite"
+        }
+
+        // The log goes first: SQLite would replay one left behind into the new file.
+        for suffix in Self.companionSuffixes {
+            let source = URL(fileURLWithPath: fileURL.path + suffix)
+            guard FileManager.default.fileExists(atPath: source.path) else { continue }
+            try FileManager.default.moveItem(at: source, to: folder.appendingPathComponent(name + suffix))
+        }
+        let db = try openConnection()
+        isDamaged = false
+        let stmt = try prepare(db, "INSERT OR REPLACE INTO sync_meta (key, value) VALUES (?, ?);")
+        defer { sqlite3_finalize(stmt) }
+        bindText(stmt, 1, Self.damagedCopyKey)
+        bindText(stmt, 2, name)
+        try stepDone(db, stmt)
+        return db
+    }
+
+    private func damagedCopyPrefix(for fileURL: URL) -> String {
+        fileURL.deletingPathExtension().lastPathComponent + "-damaged-"
+    }
+
+    /// Where the previous index was moved when it turned out to be damaged. Answers once per
+    /// incident, surviving a relaunch, so the app can tell the user after the rebuild.
+    public func takeDamagedCopyURL() throws -> URL? {
+        guard let fileURL, let name = try metaValue(for: Self.damagedCopyKey) else { return nil }
+        try setMetaValue(nil, for: Self.damagedCopyKey)
+        return fileURL.deletingLastPathComponent().appendingPathComponent(name)
+    }
+
+    private func removeDamagedCopies() throws {
+        guard let fileURL else { return }
+        let folder = fileURL.deletingLastPathComponent()
+        let prefix = damagedCopyPrefix(for: fileURL)
+        for name in try FileManager.default.contentsOfDirectory(atPath: folder.path) where name.hasPrefix(prefix) {
+            try FileManager.default.removeItem(at: folder.appendingPathComponent(name))
+        }
     }
 
     private func enforceDatabasePermissions() {
@@ -577,6 +664,22 @@ public actor LibraryIndex {
                 """)
             }
         }
+
+        // Fingerprints start over because some may show Flickr's "photo unavailable" picture or a
+        // version of the photo that has since been replaced.
+        if currentVersion < 7 {
+            try transaction(db) {
+                try exec(db, """
+                    ALTER TABLE photos ADD COLUMN date_taken_granularity INTEGER NOT NULL DEFAULT 0;
+                    ALTER TABLE albums ADD COLUMN date_update REAL;
+                    ALTER TABLE albums ADD COLUMN members_date_update REAL;
+                    ALTER TABLE albums ADD COLUMN members_checked_at REAL NOT NULL DEFAULT 0;
+                    ALTER TABLE albums ADD COLUMN members_stale INTEGER NOT NULL DEFAULT 0;
+                    DELETE FROM photo_embeddings;
+                    PRAGMA user_version = 7;
+                """)
+            }
+        }
     }
 
     // MARK: - Metadata & Stats
@@ -629,12 +732,14 @@ public actor LibraryIndex {
         }
 
         let auxStmt = try prepare(db, """
-            SELECT (SELECT COUNT(*) FROM albums), (SELECT COUNT(*) FROM photo_embeddings);
+            SELECT (SELECT COUNT(*) FROM albums), (SELECT COUNT(*) FROM photo_embeddings),
+                   (SELECT COUNT(*) FROM albums WHERE members_stale = 1);
         """)
         defer { sqlite3_finalize(auxStmt) }
         if try stepOptionalRow(db, auxStmt) {
             s.albumCount = Int(sqlite3_column_int64(auxStmt, 0))
             s.embeddingIndexedCount = Int(sqlite3_column_int64(auxStmt, 1))
+            s.staleAlbumCount = Int(sqlite3_column_int64(auxStmt, 2))
         }
 
         let metaStmt = try prepare(db, """
@@ -677,7 +782,29 @@ public actor LibraryIndex {
         return s
     }
 
+    /// Removes everything, including damaged copies that were set aside. When SQLite can't do it,
+    /// the files are deleted instead, because signing out must not leave private data behind.
     public func clear() throws {
+        do {
+            try deleteAllRows()
+            if isDamaged { try deleteFiles() }
+        } catch {
+            guard fileURL != nil else { throw error }
+            try deleteFiles()
+        }
+        try removeDamagedCopies()
+    }
+
+    private func deleteFiles() throws {
+        connectionBox = nil
+        isDamaged = false
+        guard let fileURL else { return }
+        for suffix in Self.companionSuffixes where FileManager.default.fileExists(atPath: fileURL.path + suffix) {
+            try FileManager.default.removeItem(atPath: fileURL.path + suffix)
+        }
+    }
+
+    private func deleteAllRows() throws {
         let db = try connection()
         try transaction(db) {
             try exec(db, """
@@ -808,7 +935,12 @@ public actor LibraryIndex {
 
     /// Field-level update for capture and/or upload dates. Non-nil dates are updated while `nil`
     /// arguments preserve the existing stored timestamp.
-    public func updatePhotoDates(photoID: String, dateTaken: Date? = nil, dateUploaded: Date? = nil) throws {
+    public func updatePhotoDates(
+        photoID: String,
+        dateTaken: Date? = nil,
+        dateTakenGranularity: Int? = nil,
+        dateUploaded: Date? = nil
+    ) throws {
         guard dateTaken != nil || dateUploaded != nil else { return }
         let db = try connection()
         let now = Date().timeIntervalSince1970
@@ -818,7 +950,8 @@ public actor LibraryIndex {
             SET date_taken = COALESCE(?, date_taken),
                 date_taken_year = COALESCE(?, date_taken_year),
                 date_uploaded = COALESCE(?, date_uploaded),
-                updated_at = ?
+                updated_at = ?,
+                date_taken_granularity = COALESCE(?, date_taken_granularity)
             WHERE id = ?;
         """)
         defer { sqlite3_finalize(stmt) }
@@ -826,7 +959,8 @@ public actor LibraryIndex {
         bindOptionalInt(stmt, 2, takenYear)
         bindOptionalDouble(stmt, 3, dateUploaded?.timeIntervalSince1970)
         sqlite3_bind_double(stmt, 4, now)
-        bindText(stmt, 5, photoID)
+        bindOptionalInt(stmt, 5, dateTakenGranularity)
+        bindText(stmt, 6, photoID)
         try stepDone(db, stmt)
     }
 
@@ -922,170 +1056,221 @@ public actor LibraryIndex {
 
     /// Inserts or updates a batch of photos inside one transaction, preserving any
     /// previously indexed EXIF and AI Vision columns for existing photo IDs.
-    public func upsertPhotos(_ photos: [Photo]) throws {
+    /// - Parameter requestedAt: when Flickr was asked for `photos`. Rows changed since then are left
+    ///   alone, because the reply may predate an edit made in the app. Leave `nil` for the edit itself.
+    public func upsertPhotos(_ photos: [Photo], requestedAt: Date? = nil) throws {
         guard !photos.isEmpty else { return }
         let db = try connection()
-        let encoder = JSONEncoder()
-        let now = Date().timeIntervalSince1970
-
         try transaction(db) {
-            let upsertSQL = """
-                INSERT INTO photos (
-                    id, owner_id, secret, server, farm, title, title_norm, description,
-                    is_public, is_friend, is_family,
-                    tags_json, tags_text, tag_count,
-                    views, faves, comments, license, media,
-                    date_taken, date_taken_year, date_uploaded,
-                    latitude, longitude, has_geo,
-                    original_secret, original_format, original_width, original_height,
-                    urls_json, updated_at
-                ) VALUES (
-                    ?, ?, ?, ?, ?, ?, ?, ?,
-                    ?, ?, ?,
-                    ?, ?, ?,
-                    ?, ?, ?, ?, ?,
-                    ?, ?, ?,
-                    ?, ?, ?,
-                    ?, ?, ?, ?,
-                    ?, ?
+            try writePhotos(db, photos, updatedAt: Date(), requestedAt: requestedAt)
+        }
+    }
+
+    /// Must run inside a transaction.
+    private func writePhotos(_ db: OpaquePointer, _ photos: [Photo], updatedAt: Date, requestedAt: Date?) throws {
+        let encoder = JSONEncoder()
+        let upsertSQL = """
+            INSERT INTO photos (
+                id, owner_id, secret, server, farm, title, title_norm, description,
+                is_public, is_friend, is_family,
+                tags_json, tags_text, tag_count,
+                views, faves, comments, license, media,
+                date_taken, date_taken_year, date_uploaded,
+                latitude, longitude, has_geo,
+                original_secret, original_format, original_width, original_height,
+                urls_json, updated_at, date_taken_granularity
+            ) VALUES (
+                ?, ?, ?, ?, ?, ?, ?, ?,
+                ?, ?, ?,
+                ?, ?, ?,
+                ?, ?, ?, ?, ?,
+                ?, ?, ?,
+                ?, ?, ?,
+                ?, ?, ?, ?,
+                ?, ?, ?
+            )
+            ON CONFLICT(id) DO UPDATE SET
+                owner_id = excluded.owner_id,
+                secret = excluded.secret,
+                server = excluded.server,
+                farm = excluded.farm,
+                title = excluded.title,
+                title_norm = excluded.title_norm,
+                description = excluded.description,
+                is_public = excluded.is_public,
+                is_friend = excluded.is_friend,
+                is_family = excluded.is_family,
+                tags_json = excluded.tags_json,
+                tags_text = excluded.tags_text,
+                tag_count = excluded.tag_count,
+                views = excluded.views,
+                faves = excluded.faves,
+                comments = excluded.comments,
+                license = excluded.license,
+                media = excluded.media,
+                date_taken = excluded.date_taken,
+                date_taken_year = excluded.date_taken_year,
+                date_uploaded = excluded.date_uploaded,
+                latitude = excluded.latitude,
+                longitude = excluded.longitude,
+                has_geo = excluded.has_geo,
+                place_name = CASE
+                    WHEN excluded.has_geo = 0 THEN ''
+                    WHEN photos.latitude IS NULL OR photos.longitude IS NULL THEN photos.place_name
+                    WHEN ABS(photos.latitude - excluded.latitude) > 0.005 OR ABS(photos.longitude - excluded.longitude) > 0.005 THEN ''
+                    ELSE photos.place_name
+                END,
+                place_city = CASE
+                    WHEN excluded.has_geo = 0 THEN ''
+                    WHEN photos.latitude IS NULL OR photos.longitude IS NULL THEN photos.place_city
+                    WHEN ABS(photos.latitude - excluded.latitude) > 0.005 OR ABS(photos.longitude - excluded.longitude) > 0.005 THEN ''
+                    ELSE photos.place_city
+                END,
+                place_region = CASE
+                    WHEN excluded.has_geo = 0 THEN ''
+                    WHEN photos.latitude IS NULL OR photos.longitude IS NULL THEN photos.place_region
+                    WHEN ABS(photos.latitude - excluded.latitude) > 0.005 OR ABS(photos.longitude - excluded.longitude) > 0.005 THEN ''
+                    ELSE photos.place_region
+                END,
+                place_country = CASE
+                    WHEN excluded.has_geo = 0 THEN ''
+                    WHEN photos.latitude IS NULL OR photos.longitude IS NULL THEN photos.place_country
+                    WHEN ABS(photos.latitude - excluded.latitude) > 0.005 OR ABS(photos.longitude - excluded.longitude) > 0.005 THEN ''
+                    ELSE photos.place_country
+                END,
+                original_secret = COALESCE(excluded.original_secret, photos.original_secret),
+                original_format = COALESCE(excluded.original_format, photos.original_format),
+                original_width = COALESCE(excluded.original_width, photos.original_width),
+                original_height = COALESCE(excluded.original_height, photos.original_height),
+                urls_json = excluded.urls_json,
+                updated_at = excluded.updated_at,
+                date_taken_granularity = excluded.date_taken_granularity
+            -- A time in the future means the Mac's clock was wrong, not that the row is newer.
+            WHERE ?33 IS NULL OR photos.updated_at <= ?33 OR photos.updated_at > excluded.updated_at;
+        """
+        let stmt = try prepare(db, upsertSQL)
+        defer { sqlite3_finalize(stmt) }
+
+        let fingerprinted = try prepare(db, """
+            SELECT p.secret, p.server, p.original_secret, p.original_format, p.urls_json
+            FROM photo_embeddings e INNER JOIN photos p ON p.id = e.photo_id
+            WHERE e.photo_id = ?;
+        """)
+        defer { sqlite3_finalize(fingerprinted) }
+
+        let deleteFingerprint = try prepare(db, "DELETE FROM photo_embeddings WHERE photo_id = ?;")
+        defer { sqlite3_finalize(deleteFingerprint) }
+
+        let deleteTags = try prepare(db, "DELETE FROM photo_tags WHERE photo_id = ?;")
+        defer { sqlite3_finalize(deleteTags) }
+
+        let insertTag = try prepare(db, "INSERT OR IGNORE INTO photo_tags (tag_lower, tag_raw, photo_id) VALUES (?, ?, ?);")
+        defer { sqlite3_finalize(insertTag) }
+
+        let deleteFTS = try prepare(db, Self.deleteFTSSQL)
+        defer { sqlite3_finalize(deleteFTS) }
+
+        let insertFTS = try prepare(db, Self.insertFTSSQL)
+        defer { sqlite3_finalize(insertFTS) }
+
+        for photo in photos {
+            sqlite3_reset(fingerprinted)
+            bindText(fingerprinted, 1, photo.id)
+            var hasNewImage = false
+            if try stepOptionalRow(db, fingerprinted) {
+                let old = Photo(
+                    id: photo.id,
+                    secret: columnText(fingerprinted, 0),
+                    server: columnText(fingerprinted, 1),
+                    originalSecret: columnOptionalText(fingerprinted, 2),
+                    originalFormat: columnOptionalText(fingerprinted, 3),
+                    urls: decodeColumn(fingerprinted, 4, decoder: JSONDecoder(), fast: CompactJSON.stringMap) ?? [:]
                 )
-                ON CONFLICT(id) DO UPDATE SET
-                    owner_id = excluded.owner_id,
-                    secret = excluded.secret,
-                    server = excluded.server,
-                    farm = excluded.farm,
-                    title = excluded.title,
-                    title_norm = excluded.title_norm,
-                    description = excluded.description,
-                    is_public = excluded.is_public,
-                    is_friend = excluded.is_friend,
-                    is_family = excluded.is_family,
-                    tags_json = excluded.tags_json,
-                    tags_text = excluded.tags_text,
-                    tag_count = excluded.tag_count,
-                    views = excluded.views,
-                    faves = excluded.faves,
-                    comments = excluded.comments,
-                    license = excluded.license,
-                    media = excluded.media,
-                    date_taken = excluded.date_taken,
-                    date_taken_year = excluded.date_taken_year,
-                    date_uploaded = excluded.date_uploaded,
-                    latitude = excluded.latitude,
-                    longitude = excluded.longitude,
-                    has_geo = excluded.has_geo,
-                    place_name = CASE
-                        WHEN excluded.has_geo = 0 THEN ''
-                        WHEN photos.latitude IS NULL OR photos.longitude IS NULL THEN photos.place_name
-                        WHEN ABS(photos.latitude - excluded.latitude) > 0.005 OR ABS(photos.longitude - excluded.longitude) > 0.005 THEN ''
-                        ELSE photos.place_name
-                    END,
-                    place_city = CASE
-                        WHEN excluded.has_geo = 0 THEN ''
-                        WHEN photos.latitude IS NULL OR photos.longitude IS NULL THEN photos.place_city
-                        WHEN ABS(photos.latitude - excluded.latitude) > 0.005 OR ABS(photos.longitude - excluded.longitude) > 0.005 THEN ''
-                        ELSE photos.place_city
-                    END,
-                    place_region = CASE
-                        WHEN excluded.has_geo = 0 THEN ''
-                        WHEN photos.latitude IS NULL OR photos.longitude IS NULL THEN photos.place_region
-                        WHEN ABS(photos.latitude - excluded.latitude) > 0.005 OR ABS(photos.longitude - excluded.longitude) > 0.005 THEN ''
-                        ELSE photos.place_region
-                    END,
-                    place_country = CASE
-                        WHEN excluded.has_geo = 0 THEN ''
-                        WHEN photos.latitude IS NULL OR photos.longitude IS NULL THEN photos.place_country
-                        WHEN ABS(photos.latitude - excluded.latitude) > 0.005 OR ABS(photos.longitude - excluded.longitude) > 0.005 THEN ''
-                        ELSE photos.place_country
-                    END,
-                    original_secret = COALESCE(excluded.original_secret, photos.original_secret),
-                    original_format = COALESCE(excluded.original_format, photos.original_format),
-                    original_width = COALESCE(excluded.original_width, photos.original_width),
-                    original_height = COALESCE(excluded.original_height, photos.original_height),
-                    urls_json = excluded.urls_json,
-                    updated_at = excluded.updated_at;
-            """
-            let stmt = try prepare(db, upsertSQL)
-            defer { sqlite3_finalize(stmt) }
-
-            let deleteTags = try prepare(db, "DELETE FROM photo_tags WHERE photo_id = ?;")
-            defer { sqlite3_finalize(deleteTags) }
-
-            let insertTag = try prepare(db, "INSERT OR IGNORE INTO photo_tags (tag_lower, tag_raw, photo_id) VALUES (?, ?, ?);")
-            defer { sqlite3_finalize(insertTag) }
-
-            let deleteFTS = try prepare(db, Self.deleteFTSSQL)
-            defer { sqlite3_finalize(deleteFTS) }
-
-            let insertFTS = try prepare(db, Self.insertFTSSQL)
-            defer { sqlite3_finalize(insertFTS) }
-
-            for photo in photos {
-                sqlite3_reset(stmt)
-                sqlite3_clear_bindings(stmt)
-
-                let tagsJSON = (try? encoder.encode(photo.tags)).map { String(decoding: $0, as: UTF8.self) } ?? "[]"
-                let tagsText = photo.tags.joined(separator: " ")
-                let urlsJSON = (try? encoder.encode(photo.urls)).map { String(decoding: $0, as: UTF8.self) } ?? "{}"
-                let takenYear = photo.dateTaken.map { Self.gmtCalendar.component(.year, from: $0) }
-                let titleNorm = DuplicateFinder.normalizeTitle(photo.title)
-
-                bindText(stmt, 1, photo.id)
-                bindText(stmt, 2, photo.ownerID)
-                bindText(stmt, 3, photo.secret)
-                bindText(stmt, 4, photo.server)
-                sqlite3_bind_int64(stmt, 5, Int64(photo.farm))
-                bindText(stmt, 6, photo.title)
-                bindText(stmt, 7, titleNorm)
-                bindText(stmt, 8, photo.description)
-                sqlite3_bind_int64(stmt, 9, photo.isPublic ? 1 : 0)
-                sqlite3_bind_int64(stmt, 10, photo.isFriend ? 1 : 0)
-                sqlite3_bind_int64(stmt, 11, photo.isFamily ? 1 : 0)
-                bindText(stmt, 12, tagsJSON)
-                bindText(stmt, 13, tagsText)
-                sqlite3_bind_int64(stmt, 14, Int64(photo.tags.count))
-                sqlite3_bind_int64(stmt, 15, Int64(photo.views))
-                sqlite3_bind_int64(stmt, 16, Int64(photo.faves))
-                sqlite3_bind_int64(stmt, 17, Int64(photo.comments))
-                bindText(stmt, 18, photo.license)
-                bindText(stmt, 19, photo.media)
-                bindOptionalDouble(stmt, 20, photo.dateTaken?.timeIntervalSince1970)
-                bindOptionalInt(stmt, 21, takenYear)
-                bindOptionalDouble(stmt, 22, photo.dateUploaded?.timeIntervalSince1970)
-                bindOptionalDouble(stmt, 23, photo.latitude)
-                bindOptionalDouble(stmt, 24, photo.longitude)
-                sqlite3_bind_int64(stmt, 25, photo.hasLocation ? 1 : 0)
-                bindOptionalText(stmt, 26, photo.originalSecret)
-                bindOptionalText(stmt, 27, photo.originalFormat)
-                bindOptionalInt(stmt, 28, photo.originalWidth)
-                bindOptionalInt(stmt, 29, photo.originalHeight)
-                bindText(stmt, 30, urlsJSON)
-                sqlite3_bind_double(stmt, 31, now)
-                try stepDone(db, stmt)
-
-                sqlite3_reset(deleteTags)
-                bindText(deleteTags, 1, photo.id)
-                try stepDone(db, deleteTags)
-
-                for rawTag in photo.tags {
-                    let trimmed = rawTag.trimmingCharacters(in: .whitespacesAndNewlines)
-                    guard !trimmed.isEmpty else { continue }
-                    sqlite3_reset(insertTag)
-                    sqlite3_clear_bindings(insertTag)
-                    bindText(insertTag, 1, BulkMetadata.normalizedTag(trimmed))
-                    bindText(insertTag, 2, trimmed)
-                    bindText(insertTag, 3, photo.id)
-                    try stepDone(db, insertTag)
-                }
-
-                sqlite3_reset(deleteFTS)
-                bindText(deleteFTS, 1, photo.id)
-                try stepDone(db, deleteFTS)
-
-                sqlite3_reset(insertFTS)
-                bindText(insertFTS, 1, photo.id)
-                try stepDone(db, insertFTS)
+                hasNewImage = Self.hasNewImage(old, photo)
             }
+            sqlite3_reset(fingerprinted)
+
+            sqlite3_reset(stmt)
+            sqlite3_clear_bindings(stmt)
+
+            let tagsJSON = (try? encoder.encode(photo.tags)).map { String(decoding: $0, as: UTF8.self) } ?? "[]"
+            let tagsText = photo.tags.joined(separator: " ")
+            let urlsJSON = (try? encoder.encode(photo.urls)).map { String(decoding: $0, as: UTF8.self) } ?? "{}"
+            let takenYear = photo.dateTaken.map { Self.gmtCalendar.component(.year, from: $0) }
+            let titleNorm = DuplicateFinder.normalizeTitle(photo.title)
+
+            bindText(stmt, 1, photo.id)
+            bindText(stmt, 2, photo.ownerID)
+            bindText(stmt, 3, photo.secret)
+            bindText(stmt, 4, photo.server)
+            sqlite3_bind_int64(stmt, 5, Int64(photo.farm))
+            bindText(stmt, 6, photo.title)
+            bindText(stmt, 7, titleNorm)
+            bindText(stmt, 8, photo.description)
+            sqlite3_bind_int64(stmt, 9, photo.isPublic ? 1 : 0)
+            sqlite3_bind_int64(stmt, 10, photo.isFriend ? 1 : 0)
+            sqlite3_bind_int64(stmt, 11, photo.isFamily ? 1 : 0)
+            bindText(stmt, 12, tagsJSON)
+            bindText(stmt, 13, tagsText)
+            sqlite3_bind_int64(stmt, 14, Int64(photo.tags.count))
+            sqlite3_bind_int64(stmt, 15, Int64(photo.views))
+            sqlite3_bind_int64(stmt, 16, Int64(photo.faves))
+            sqlite3_bind_int64(stmt, 17, Int64(photo.comments))
+            bindText(stmt, 18, photo.license)
+            bindText(stmt, 19, photo.media)
+            bindOptionalDouble(stmt, 20, photo.dateTaken?.timeIntervalSince1970)
+            bindOptionalInt(stmt, 21, takenYear)
+            bindOptionalDouble(stmt, 22, photo.dateUploaded?.timeIntervalSince1970)
+            bindOptionalDouble(stmt, 23, photo.latitude)
+            bindOptionalDouble(stmt, 24, photo.longitude)
+            sqlite3_bind_int64(stmt, 25, photo.hasLocation ? 1 : 0)
+            bindOptionalText(stmt, 26, photo.originalSecret)
+            bindOptionalText(stmt, 27, photo.originalFormat)
+            bindOptionalInt(stmt, 28, photo.originalWidth)
+            bindOptionalInt(stmt, 29, photo.originalHeight)
+            bindText(stmt, 30, urlsJSON)
+            sqlite3_bind_double(stmt, 31, updatedAt.timeIntervalSince1970)
+            sqlite3_bind_int64(stmt, 32, Int64(photo.dateTakenGranularity))
+            bindOptionalDouble(stmt, 33, requestedAt?.timeIntervalSince1970)
+            try stepDone(db, stmt)
+            guard sqlite3_changes(db) > 0 else { continue }
+
+            if hasNewImage {
+                sqlite3_reset(deleteFingerprint)
+                bindText(deleteFingerprint, 1, photo.id)
+                try stepDone(db, deleteFingerprint)
+            }
+
+            sqlite3_reset(deleteTags)
+            bindText(deleteTags, 1, photo.id)
+            try stepDone(db, deleteTags)
+
+            for rawTag in photo.tags {
+                let trimmed = rawTag.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmed.isEmpty else { continue }
+                sqlite3_reset(insertTag)
+                sqlite3_clear_bindings(insertTag)
+                bindText(insertTag, 1, BulkMetadata.normalizedTag(trimmed))
+                bindText(insertTag, 2, trimmed)
+                bindText(insertTag, 3, photo.id)
+                try stepDone(db, insertTag)
+            }
+
+            sqlite3_reset(deleteFTS)
+            bindText(deleteFTS, 1, photo.id)
+            try stepDone(db, deleteFTS)
+
+            sqlite3_reset(insertFTS)
+            bindText(insertFTS, 1, photo.id)
+            try stepDone(db, insertFTS)
+        }
+    }
+
+    /// Flickr gives a photo new addresses when its file is replaced or rotated.
+    private static func hasNewImage(_ old: Photo, _ new: Photo) -> Bool {
+        [PhotoSize.small, .thumbnail, .original].contains { size in
+            guard let before = old.url(size: size), let after = new.url(size: size) else { return false }
+            return before != after
         }
     }
 
@@ -1133,9 +1318,11 @@ public actor LibraryIndex {
     /// Indexed photos missing from `validIDs`, ignoring rows written at or after `cutoff`.
     func photoIDs(notIn validIDs: Set<String>, lastWrittenBefore cutoff: Date) throws -> [String] {
         let db = try connection()
-        let stmt = try prepare(db, "SELECT id FROM photos WHERE updated_at < ?;")
+        // As in `writePhotos`, a time in the future only shows that the clock was wrong.
+        let stmt = try prepare(db, "SELECT id FROM photos WHERE updated_at < ? OR updated_at > ?;")
         defer { sqlite3_finalize(stmt) }
         sqlite3_bind_double(stmt, 1, cutoff.timeIntervalSince1970)
+        sqlite3_bind_double(stmt, 2, Date().timeIntervalSince1970)
         var stale: [String] = []
         while try stepOptionalRow(db, stmt) {
             let id = columnText(stmt, 0)
@@ -1151,6 +1338,20 @@ public actor LibraryIndex {
     // MARK: - Albums & Memberships
 
     public func replaceAlbums(_ albums: [Album]) throws {
+        albumListRevision += 1
+        try writeAlbums(albums)
+    }
+
+    /// Stores a list fetched when `albumListRevision` was `revision`. Returns whether anything
+    /// changed, or `nil` without storing it if the app has saved a newer list since.
+    func replaceAlbums(_ albums: [Album], ifRevisionIs revision: Int) throws -> Bool? {
+        guard revision == albumListRevision else { return nil }
+        guard try loadAlbums() != albums else { return false }
+        try writeAlbums(albums)
+        return true
+    }
+
+    private func writeAlbums(_ albums: [Album]) throws {
         let db = try connection()
         let validIDs = Set(albums.map(\.id))
 
@@ -1173,8 +1374,8 @@ public actor LibraryIndex {
             }
 
             let upsertStmt = try prepare(db, """
-                INSERT INTO albums (id, title, description, photo_count, video_count, primary_photo_id, secret, server, sort_order)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO albums (id, title, description, photo_count, video_count, primary_photo_id, secret, server, sort_order, date_update)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(id) DO UPDATE SET
                     title = excluded.title,
                     description = excluded.description,
@@ -1183,7 +1384,8 @@ public actor LibraryIndex {
                     primary_photo_id = excluded.primary_photo_id,
                     secret = excluded.secret,
                     server = excluded.server,
-                    sort_order = excluded.sort_order;
+                    sort_order = excluded.sort_order,
+                    date_update = excluded.date_update;
             """)
             defer { sqlite3_finalize(upsertStmt) }
 
@@ -1198,6 +1400,7 @@ public actor LibraryIndex {
                 bindText(upsertStmt, 7, album.secret)
                 bindText(upsertStmt, 8, album.server)
                 sqlite3_bind_int64(upsertStmt, 9, Int64(index))
+                bindOptionalDouble(upsertStmt, 10, album.dateUpdated?.timeIntervalSince1970)
                 try stepDone(db, upsertStmt)
             }
         }
@@ -1206,7 +1409,7 @@ public actor LibraryIndex {
     public func loadAlbums() throws -> [Album] {
         let db = try connection()
         let stmt = try prepare(db, """
-            SELECT id, title, description, photo_count, video_count, primary_photo_id, secret, server
+            SELECT id, title, description, photo_count, video_count, primary_photo_id, secret, server, date_update
             FROM albums ORDER BY sort_order ASC;
         """)
         defer { sqlite3_finalize(stmt) }
@@ -1218,26 +1421,115 @@ public actor LibraryIndex {
     }
 
     public func replaceAlbumMembership(albumID: String, photoIDs: [String]) throws {
+        membershipRevisions[albumID, default: 0] += 1
         let db = try connection()
         try transaction(db) {
-            let del = try prepare(db, "DELETE FROM album_photos WHERE album_id = ?;")
-            defer { sqlite3_finalize(del) }
-            bindText(del, 1, albumID)
-            try stepDone(db, del)
+            try writeMembership(db, albumID: albumID, photoIDs: photoIDs)
+        }
+    }
 
-            let ins = try prepare(db, "INSERT OR IGNORE INTO album_photos (album_id, photo_id, position) VALUES (?, ?, ?);")
-            defer { sqlite3_finalize(ins) }
-            for (pos, photoID) in photoIDs.enumerated() {
-                sqlite3_reset(ins)
-                bindText(ins, 1, albumID)
-                bindText(ins, 2, photoID)
-                sqlite3_bind_int64(ins, 3, Int64(pos))
-                try stepDone(db, ins)
+    func membershipRevision(of albumID: String) -> Int { membershipRevisions[albumID] ?? 0 }
+
+    /// Stores the photos of an album as read from Flickr when `membershipRevision` was `revision`.
+    /// Returns whether they changed, or `nil` without storing them if the app has changed the album since.
+    func replaceAlbumMembership(of album: Album, photoIDs: [String], ifRevisionIs revision: Int) throws -> Bool? {
+        guard revision == membershipRevision(of: album.id) else { return nil }
+        let db = try connection()
+        var isChanged = false
+        try transaction(db) {
+            // Zero rows means the album was deleted in the app in the meantime.
+            let mark = try prepare(db, """
+                UPDATE albums SET members_date_update = ?, members_checked_at = ?, members_stale = 0 WHERE id = ?;
+            """)
+            defer { sqlite3_finalize(mark) }
+            bindOptionalDouble(mark, 1, album.dateUpdated?.timeIntervalSince1970)
+            sqlite3_bind_double(mark, 2, Date().timeIntervalSince1970)
+            bindText(mark, 3, album.id)
+            try stepDone(db, mark)
+            guard sqlite3_changes(db) > 0 else { return }
+
+            let photoIDs = Self.deduplicatedPreservingOrder(photoIDs)
+            guard try self.photoIDs(inAlbum: album.id) != photoIDs else { return }
+            isChanged = true
+            try writeMembership(db, albumID: album.id, photoIDs: photoIDs)
+        }
+        return isChanged
+    }
+
+    /// Albums whose saved photos need another look: every one that differs from Flickr's album list,
+    /// marked stale until it has been read, then up to `limit` others last checked before `cutoff`.
+    func albumsNeedingMembership(checkedBefore cutoff: Date, limit: Int) throws -> [Album] {
+        let db = try connection()
+        let isDifferent = """
+            members_stale = 1
+            OR photo_count + video_count != (SELECT COUNT(*) FROM album_photos WHERE album_id = albums.id)
+            OR (members_date_update IS NOT NULL AND date_update IS NOT NULL AND members_date_update != date_update)
+        """
+        try exec(db, "UPDATE albums SET members_stale = 1 WHERE \(isDifferent);")
+
+        let stmt = try prepare(db, """
+            SELECT id, title, description, photo_count, video_count, primary_photo_id, secret, server, date_update, members_stale
+            FROM albums
+            WHERE members_stale = 1 OR members_checked_at < ? OR members_checked_at > ?
+            ORDER BY members_stale DESC, members_checked_at ASC;
+        """)
+        defer { sqlite3_finalize(stmt) }
+        sqlite3_bind_double(stmt, 1, cutoff.timeIntervalSince1970)
+        sqlite3_bind_double(stmt, 2, Date().timeIntervalSince1970)
+        var albums: [Album] = []
+        var others = 0
+        while try stepOptionalRow(db, stmt) {
+            if sqlite3_column_int64(stmt, 9) == 0 {
+                guard others < limit else { break }
+                others += 1
             }
+            albums.append(decodeAlbum(from: stmt, startIndex: 0))
+        }
+        return albums
+    }
+
+    /// Remembers that an album could not be read, so the next sync tries again.
+    func markAlbumStale(_ albumID: String) throws {
+        let db = try connection()
+        let stmt = try prepare(db, "UPDATE albums SET members_stale = 1 WHERE id = ?;")
+        defer { sqlite3_finalize(stmt) }
+        bindText(stmt, 1, albumID)
+        try stepDone(db, stmt)
+    }
+
+    func albumCount() throws -> Int {
+        Int(try querySingleInt(connection(), "SELECT COUNT(*) FROM albums;"))
+    }
+
+    /// Removes an album and its memberships, leaving the photos.
+    func deleteAlbum(_ albumID: String) throws {
+        let db = try connection()
+        let stmt = try prepare(db, "DELETE FROM albums WHERE id = ?;")
+        defer { sqlite3_finalize(stmt) }
+        bindText(stmt, 1, albumID)
+        try stepDone(db, stmt)
+    }
+
+    /// Must run inside a transaction.
+    private func writeMembership(_ db: OpaquePointer, albumID: String, photoIDs: [String]) throws {
+        let del = try prepare(db, "DELETE FROM album_photos WHERE album_id = ?;")
+        defer { sqlite3_finalize(del) }
+        bindText(del, 1, albumID)
+        try stepDone(db, del)
+
+        let ins = try prepare(db, "INSERT OR IGNORE INTO album_photos (album_id, photo_id, position) VALUES (?, ?, ?);")
+        defer { sqlite3_finalize(ins) }
+        for (pos, photoID) in photoIDs.enumerated() {
+            sqlite3_reset(ins)
+            bindText(ins, 1, albumID)
+            bindText(ins, 2, photoID)
+            sqlite3_bind_int64(ins, 3, Int64(pos))
+            try stepDone(db, ins)
         }
     }
 
     public func addPhoto(_ photoID: String, toAlbum albumID: String) throws {
+        membershipRevisions[albumID, default: 0] += 1
         let db = try connection()
         let stmt = try prepare(db, """
             INSERT OR IGNORE INTO album_photos (album_id, photo_id, position)
@@ -1252,6 +1544,7 @@ public actor LibraryIndex {
 
     public func removePhotos(_ photoIDs: [String], fromAlbum albumID: String) throws {
         guard !photoIDs.isEmpty else { return }
+        membershipRevisions[albumID, default: 0] += 1
         let db = try connection()
         try transaction(db) {
             let stmt = try prepare(db, "DELETE FROM album_photos WHERE album_id = ? AND photo_id = ?;")
@@ -1268,7 +1561,7 @@ public actor LibraryIndex {
     public func albumsContaining(photoID: String) throws -> [Album] {
         let db = try connection()
         let stmt = try prepare(db, """
-            SELECT a.id, a.title, a.description, a.photo_count, a.video_count, a.primary_photo_id, a.secret, a.server
+            SELECT a.id, a.title, a.description, a.photo_count, a.video_count, a.primary_photo_id, a.secret, a.server, a.date_update
             FROM albums a
             INNER JOIN album_photos ap ON ap.album_id = a.id
             WHERE ap.photo_id = ?
@@ -1293,7 +1586,7 @@ public actor LibraryIndex {
         for chunk in Self.chunked(Array(photoIDs), size: Self.inClauseChunkSize) {
             let placeholders = Self.placeholders(count: chunk.count)
             let stmt = try prepare(db, """
-                SELECT ap.photo_id, a.id, a.title, a.description, a.photo_count, a.video_count, a.primary_photo_id, a.secret, a.server
+                SELECT ap.photo_id, a.id, a.title, a.description, a.photo_count, a.video_count, a.primary_photo_id, a.secret, a.server, a.date_update
                 FROM album_photos ap
                 INNER JOIN albums a ON a.id = ap.album_id
                 WHERE ap.photo_id IN (\(placeholders))
@@ -1597,12 +1890,14 @@ public actor LibraryIndex {
         try saveVisionResults([result])
     }
 
-    /// Persists a batch of AI Vision analyses in a single SQLite transaction.
+    /// Persists a batch of AI Vision analyses in a single SQLite transaction. A photo the index does
+    /// not have yet is added first, so that an analysis is never dropped while the library is syncing.
     public func saveVisionResults(_ results: [VisionResult]) throws {
         let valid = results.filter { $0.analysis != nil }
         guard !valid.isEmpty else { return }
         let db = try connection()
         let encoder = JSONEncoder()
+        let accountID = try metaValue(for: "user_id")
 
         try transaction(db) {
             let stmt = try prepare(db, """
@@ -1640,10 +1935,17 @@ public actor LibraryIndex {
                 bindText(stmt, 10, result.photo.id)
                 try stepDone(db, stmt)
 
-                if sqlite3_changes(db) > 0 {
-                    sqlite3_reset(delFTS); bindText(delFTS, 1, result.photo.id); try stepDone(db, delFTS)
-                    sqlite3_reset(insFTS); bindText(insFTS, 1, result.photo.id); try stepDone(db, insFTS)
+                if sqlite3_changes(db) == 0 {
+                    // An analysis that outlived a change of accounts must not bring its photo along.
+                    let owner = result.photo.ownerID
+                    if let accountID, !owner.isEmpty, owner != accountID { continue }
+                    // Dated in the distant past so that sync treats Flickr's copy as the newer one.
+                    try writePhotos(db, [result.photo], updatedAt: Date(timeIntervalSince1970: 0), requestedAt: nil)
+                    sqlite3_reset(stmt)
+                    try stepDone(db, stmt)
                 }
+                sqlite3_reset(delFTS); bindText(delFTS, 1, result.photo.id); try stepDone(db, delFTS)
+                sqlite3_reset(insFTS); bindText(insFTS, 1, result.photo.id); try stepDone(db, insFTS)
             }
         }
     }
@@ -1889,17 +2191,24 @@ public actor LibraryIndex {
     }
 
     /// Persists reverse-geocoded place names (city/region/country) for photo IDs.
-    public func updatePlaces(_ placesByPhotoID: [String: PlaceInfo]) throws {
+    /// - Parameter coordinates: where each photo was when its place was looked up. A photo that has
+    ///   moved since keeps what it has, so it never ends up with the name of its old location.
+    public func updatePlaces(
+        _ placesByPhotoID: [String: PlaceInfo],
+        lookedUpAt coordinates: [String: GeoCoordinate]? = nil
+    ) throws {
         guard !placesByPhotoID.isEmpty else { return }
         let db = try connection()
         try transaction(db) {
             let stmt = try prepare(db, """
                 UPDATE photos
                 SET place_name = ?, place_city = ?, place_region = ?, place_country = ?
-                WHERE id = ?;
+                WHERE id = ? AND (?6 IS NULL OR (ABS(latitude - ?6) < 0.00001 AND ABS(longitude - ?7) < 0.00001));
             """)
             defer { sqlite3_finalize(stmt) }
             for (photoID, place) in placesByPhotoID {
+                let coordinate = coordinates?[photoID]
+                if coordinates != nil, coordinate == nil { continue }
                 sqlite3_reset(stmt)
                 sqlite3_clear_bindings(stmt)
                 bindText(stmt, 1, place.name)
@@ -1907,6 +2216,8 @@ public actor LibraryIndex {
                 bindText(stmt, 3, place.region)
                 bindText(stmt, 4, place.country)
                 bindText(stmt, 5, photoID)
+                bindOptionalDouble(stmt, 6, coordinate?.latitude)
+                bindOptionalDouble(stmt, 7, coordinate?.longitude)
                 try stepDone(db, stmt)
             }
         }
@@ -2606,7 +2917,8 @@ public actor LibraryIndex {
         is_public, is_friend, is_family, tags_json,
         views, faves, comments, license, media,
         date_taken, date_uploaded, latitude, longitude,
-        original_secret, original_format, original_width, original_height, urls_json
+        original_secret, original_format, original_width, original_height, urls_json,
+        date_taken_granularity
     """
 
     private static let prefixedPhotoColumns = """
@@ -2614,10 +2926,11 @@ public actor LibraryIndex {
         p.is_public, p.is_friend, p.is_family, p.tags_json,
         p.views, p.faves, p.comments, p.license, p.media,
         p.date_taken, p.date_uploaded, p.latitude, p.longitude,
-        p.original_secret, p.original_format, p.original_width, p.original_height, p.urls_json
+        p.original_secret, p.original_format, p.original_width, p.original_height, p.urls_json,
+        p.date_taken_granularity
     """
 
-    private static let photoColumnCount: Int32 = 25
+    private static let photoColumnCount: Int32 = 26
 
     private func refreshFTS(_ db: OpaquePointer, photoID: String) throws {
         let delFTS = try prepare(db, Self.deleteFTSSQL)
@@ -2653,6 +2966,7 @@ public actor LibraryIndex {
             license: columnText(stmt, 14),
             media: columnText(stmt, 15),
             dateTaken: columnOptionalDouble(stmt, 16).map { Date(timeIntervalSince1970: $0) },
+            dateTakenGranularity: Int(sqlite3_column_int64(stmt, 25)),
             dateUploaded: columnOptionalDouble(stmt, 17).map { Date(timeIntervalSince1970: $0) },
             latitude: columnOptionalDouble(stmt, 18),
             longitude: columnOptionalDouble(stmt, 19),
@@ -2673,7 +2987,8 @@ public actor LibraryIndex {
             videoCount: Int(sqlite3_column_int64(stmt, base + 4)),
             primaryPhotoID: columnText(stmt, base + 5),
             secret: columnText(stmt, base + 6),
-            server: columnText(stmt, base + 7)
+            server: columnText(stmt, base + 7),
+            dateUpdated: columnOptionalDouble(stmt, base + 8).map { Date(timeIntervalSince1970: $0) }
         )
     }
 
@@ -2883,25 +3198,32 @@ public actor LibraryIndex {
         return (camera, lens ?? "", focal, aperture, iso)
     }
 
-    private func allPhotoIDs(_ db: OpaquePointer) throws -> [String] {
+    func allPhotoIDs() throws -> Set<String> {
+        let db = try connection()
         let stmt = try prepare(db, "SELECT id FROM photos;")
         defer { sqlite3_finalize(stmt) }
-        var ids: [String] = []
+        var ids = Set<String>()
         while try stepOptionalRow(db, stmt) {
-            ids.append(columnText(stmt, 0))
+            ids.insert(columnText(stmt, 0))
         }
         return ids
     }
 
     // MARK: - Low-level SQLite wrappers
 
+    private func failure(_ db: OpaquePointer, _ code: Int32, message: String? = nil) -> LibraryIndexError {
+        let error = LibraryIndexError.sqlite(code: code, message: message ?? String(cString: sqlite3_errmsg(db)))
+        if error.isDamage, fileURL != nil { isDamaged = true }
+        return error
+    }
+
     private func exec(_ db: OpaquePointer, _ sql: String) throws {
         var errMsg: UnsafeMutablePointer<CChar>?
         let rc = sqlite3_exec(db, sql, nil, nil, &errMsg)
         if rc != SQLITE_OK {
-            let msg = errMsg.map { String(cString: $0) } ?? String(cString: sqlite3_errmsg(db))
+            let msg = errMsg.map { String(cString: $0) }
             sqlite3_free(errMsg)
-            throw LibraryIndexError.sqlite(code: rc, message: msg)
+            throw failure(db, rc, message: msg)
         }
     }
 
@@ -2920,7 +3242,7 @@ public actor LibraryIndex {
         var stmt: OpaquePointer?
         let rc = sqlite3_prepare_v2(db, sql, -1, &stmt, nil)
         guard rc == SQLITE_OK, let stmt else {
-            throw LibraryIndexError.sqlite(code: rc, message: String(cString: sqlite3_errmsg(db)))
+            throw failure(db, rc)
         }
         return stmt
     }
@@ -2928,7 +3250,7 @@ public actor LibraryIndex {
     private func stepDone(_ db: OpaquePointer, _ stmt: OpaquePointer) throws {
         let rc = sqlite3_step(stmt)
         guard rc == SQLITE_DONE else {
-            throw LibraryIndexError.sqlite(code: rc, message: String(cString: sqlite3_errmsg(db)))
+            throw failure(db, rc)
         }
     }
 
@@ -2938,7 +3260,7 @@ public actor LibraryIndex {
         let rc = sqlite3_step(stmt)
         if rc == SQLITE_ROW { return true }
         if rc == SQLITE_DONE { return false }
-        throw LibraryIndexError.sqlite(code: rc, message: String(cString: sqlite3_errmsg(db)))
+        throw failure(db, rc)
     }
 
     private func querySingleInt(_ db: OpaquePointer, _ sql: String) throws -> Int64 {

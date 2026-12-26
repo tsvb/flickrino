@@ -81,6 +81,7 @@ struct BackupRunTests {
         let model = makeModel(server)
         // The state after the first page of a first sync.
         try await model.libraryIndex.upsertPhotos([Photo(id: "1", title: "P1")])
+        try await model.libraryIndex.setMetaValue(FakeFlickr.userID, for: "user_id")
         await model.refreshIndexStats()
         #expect(model.isLocalIndexReady && !model.isLocalIndexComplete)
 
