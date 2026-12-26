@@ -18,6 +18,8 @@ public struct Photo: Identifiable, Hashable, Sendable {
     public var license: String
     public var media: String
     public var dateTaken: Date?
+    /// How exact `dateTaken` is, in Flickr's terms: 0 to the second, 4 month, 6 year, 8 "circa".
+    public var dateTakenGranularity: Int
     public var dateUploaded: Date?
     public var latitude: Double?
     public var longitude: Double?
@@ -46,6 +48,7 @@ public struct Photo: Identifiable, Hashable, Sendable {
         license: String = "",
         media: String = "photo",
         dateTaken: Date? = nil,
+        dateTakenGranularity: Int = 0,
         dateUploaded: Date? = nil,
         latitude: Double? = nil,
         longitude: Double? = nil,
@@ -72,6 +75,7 @@ public struct Photo: Identifiable, Hashable, Sendable {
         self.license = license
         self.media = media
         self.dateTaken = dateTaken
+        self.dateTakenGranularity = dateTakenGranularity
         self.dateUploaded = dateUploaded
         self.latitude = latitude
         self.longitude = longitude
@@ -103,6 +107,7 @@ public struct Photo: Identifiable, Hashable, Sendable {
         license = json["license"].string ?? ""
         media = json["media"].string ?? "photo"
         dateTaken = Photo.parseDateTaken(json["datetaken"].string)
+        dateTakenGranularity = json["datetakengranularity"].int ?? 0
         dateUploaded = json["dateupload"].double.flatMap { $0.isFinite ? Date(timeIntervalSince1970: $0) : nil }
 
         // Flickr signals "no location" by returning both latitude and longitude as 0.
@@ -142,7 +147,8 @@ public struct Photo: Identifiable, Hashable, Sendable {
         description = json["description"].content ?? ""
 
         let vis = json["visibility"]
-        isPublic = vis["ispublic"].bool ?? json["ispublic"].bool ?? true
+        // Never call a photo public on Flickr's silence.
+        isPublic = vis["ispublic"].bool ?? json["ispublic"].bool ?? false
         isFriend = vis["isfriend"].bool ?? json["isfriend"].bool ?? false
         isFamily = vis["isfamily"].bool ?? json["isfamily"].bool ?? false
 
@@ -159,6 +165,7 @@ public struct Photo: Identifiable, Hashable, Sendable {
         license = json["license"].string ?? ""
         media = json["media"].string ?? "photo"
         dateTaken = Photo.parseDateTaken(json["dates"]["taken"].string)
+        dateTakenGranularity = json["dates"]["takengranularity"].int ?? 0
         dateUploaded = json["dates"]["posted"].double.flatMap { $0.isFinite ? Date(timeIntervalSince1970: $0) : nil }
 
         let loc = json["location"]
@@ -746,6 +753,8 @@ public struct Album: Identifiable, Hashable, Sendable {
     public var primaryPhotoID: String
     public var secret: String
     public var server: String
+    /// When the album last changed on Flickr.
+    public var dateUpdated: Date?
 
     public init(
         id: String,
@@ -755,7 +764,8 @@ public struct Album: Identifiable, Hashable, Sendable {
         videoCount: Int = 0,
         primaryPhotoID: String = "",
         secret: String = "",
-        server: String = ""
+        server: String = "",
+        dateUpdated: Date? = nil
     ) {
         self.id = id
         self.title = title
@@ -765,6 +775,7 @@ public struct Album: Identifiable, Hashable, Sendable {
         self.primaryPhotoID = primaryPhotoID
         self.secret = secret
         self.server = server
+        self.dateUpdated = dateUpdated
     }
 
     public init(json: JSONValue) {
@@ -776,6 +787,7 @@ public struct Album: Identifiable, Hashable, Sendable {
         primaryPhotoID = json["primary"].string ?? ""
         secret = json["secret"].string ?? ""
         server = json["server"].string ?? ""
+        dateUpdated = json["date_update"].double.flatMap { $0.isFinite ? Date(timeIntervalSince1970: $0) : nil }
     }
 
     public var coverURL: URL? {
@@ -854,6 +866,8 @@ public struct PhotoPage: Sendable {
     public var page: Int
     public var pages: Int
     public var total: Int
+    /// Flickr's clock when it answered, if the reply said.
+    public var serverDate: Date?
 
     public var hasMore: Bool { page < pages }
 }

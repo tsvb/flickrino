@@ -70,13 +70,23 @@ public struct FlickrClient: Sendable {
         _ parameters: [String: String] = [:],
         httpMethod: String = "GET"
     ) async throws -> JSONValue {
+        try await callWithDate(method, parameters, httpMethod: httpMethod).json
+    }
+
+    /// Like `call`, plus the time on Flickr's own clock when it answered.
+    func callWithDate(
+        _ method: String,
+        _ parameters: [String: String] = [:],
+        httpMethod: String = "GET"
+    ) async throws -> (json: JSONValue, serverDate: Date?) {
         var params = parameters
         params["method"] = method
         params["format"] = "json"
         params["nojsoncallback"] = "1"
 
         let upperMethod = httpMethod.uppercased()
-        let maxAttempts = upperMethod == "GET" ? 3 : 1
+        let isRead = upperMethod == "GET"
+        let maxAttempts = 3
         var lastError: Error?
 
         for attempt in 0..<maxAttempts {
@@ -109,7 +119,7 @@ public struct FlickrClient: Sendable {
                     maxBytes: 16 * 1024 * 1024
                 )
             } catch let urlError as URLError
-                where Self.retryableURLErrorCodes.contains(urlError.code) && attempt + 1 < maxAttempts {
+                where isRead && Self.retryableURLErrorCodes.contains(urlError.code) && attempt + 1 < maxAttempts {
                 lastError = urlError
                 try await Task.sleep(for: RetryPolicy.backoffDelay(attempt: attempt))
                 continue
@@ -119,7 +129,9 @@ public struct FlickrClient: Sendable {
                 throw FlickrError.malformedResponse("no HTTP response")
             }
 
-            let isRetryable = http.statusCode == 429 || (500...504).contains(http.statusCode)
+            // Flickr turns a 429 away before doing anything. After any other failure a change may
+            // already have been made, so sending it again could make it twice.
+            let isRetryable = http.statusCode == 429 || (isRead && (500...504).contains(http.statusCode))
             if isRetryable, attempt + 1 < maxAttempts {
                 let safeBody = HardenedSession.redactSensitiveText(String(decoding: data, as: UTF8.self))
                 lastError = FlickrError.http(status: http.statusCode, body: safeBody)
@@ -138,15 +150,33 @@ public struct FlickrClient: Sendable {
                 throw FlickrError.malformedResponse(safeExcerpt)
             }
             guard stat == "ok" else {
-                throw FlickrError.api(
+                let error = FlickrError.api(
                     code: json["code"].int ?? -1,
                     message: json["message"].string ?? "unknown"
                 )
+                if isRead, json["code"].int == Self.serviceUnavailableCode, attempt + 1 < maxAttempts {
+                    lastError = error
+                    try await Task.sleep(for: RetryPolicy.delay(for: http, attempt: attempt))
+                    continue
+                }
+                throw error
             }
-            return json
+            return (json, Self.serverDate(from: http))
         }
 
         throw lastError ?? FlickrError.malformedResponse("request failed")
+    }
+
+    private static let serviceUnavailableCode = 105
+
+    /// Reads the HTTP `Date` header (RFC 9110 §5.6.7).
+    static func serverDate(from response: HTTPURLResponse) -> Date? {
+        guard let raw = response.value(forHTTPHeaderField: "Date") else { return nil }
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = .gmt
+        formatter.dateFormat = "EEE, dd MMM yyyy HH:mm:ss zzz"
+        return formatter.date(from: raw)
     }
 
     /// Builds a `URLRequest` sending `oauth_*` parameters in the RFC 5849 §3.5.1

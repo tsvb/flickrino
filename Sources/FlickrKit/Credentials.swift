@@ -3,17 +3,23 @@ import Security
 
 /// The API key + shared secret from https://www.flickr.com/services/apps/create/
 public struct FlickrAppCredentials: Codable, Sendable, Equatable {
-    public var key: String
-    public var secret: String
-
-    public init(key: String, secret: String) {
-        self.key = key
-        self.secret = secret
+    // Pasting often brings along a space or line break, which would make every signature wrong.
+    public var key: String {
+        didSet { key = Self.trimmed(key) }
+    }
+    public var secret: String {
+        didSet { secret = Self.trimmed(secret) }
     }
 
-    public var isFilled: Bool {
-        !key.trimmingCharacters(in: .whitespaces).isEmpty
-            && !secret.trimmingCharacters(in: .whitespaces).isEmpty
+    public init(key: String, secret: String) {
+        self.key = Self.trimmed(key)
+        self.secret = Self.trimmed(secret)
+    }
+
+    public var isFilled: Bool { !key.isEmpty && !secret.isEmpty }
+
+    private static func trimmed(_ value: String) -> String {
+        value.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 }
 

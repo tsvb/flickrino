@@ -2,9 +2,11 @@ import Foundation
 
 public extension FlickrClient {
     /// Fetches every album for the signed-in account, paginating past Flickr's 500-per-page cap.
+    /// Throws unless the list is whole, because albums missing from it are removed from this Mac.
     func albums() async throws -> [Album] {
         let token = try requireToken()
         var all: [Album] = []
+        var expected = 0
         var page = 1
         var totalPages = 1
 
@@ -17,12 +19,25 @@ public extension FlickrClient {
                 "page": String(page),
             ])
             let container = json["photosets"]
-            let pageAlbums = container["photoset"].array.map(Album.init)
+            let total = container["total"].int
+            var pageAlbums: [Album] = []
+            if case let .array(entries) = container["photoset"] {
+                pageAlbums = entries.map(Album.init).filter { !$0.id.isEmpty }
+            } else if total != 0 {
+                throw FlickrError.malformedResponse("album list is missing")
+            }
             all.append(contentsOf: pageAlbums)
+            expected = max(expected, total ?? 0)
             totalPages = min(max(container["pages"].int ?? 1, 1), 200)
-            if pageAlbums.isEmpty { break }
+            if pageAlbums.isEmpty, page < totalPages {
+                throw FlickrError.malformedResponse("album list is incomplete")
+            }
             page += 1
         } while page <= totalPages
+
+        guard Set(all.map(\.id)).count >= expected else {
+            throw FlickrError.malformedResponse("album list is incomplete")
+        }
 
         return all
     }

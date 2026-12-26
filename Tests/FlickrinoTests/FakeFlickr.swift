@@ -8,7 +8,7 @@ import Testing
 ///
 /// It answers the REST API, the upload endpoint, and image downloads. Any request can be made to fail
 /// to hang, or to lose its reply by key: the API method, "upload", or "download", optionally narrowed to one page, photo,
-/// or upload title ("flickr.people.getPhotos:2", "download:7", "upload:Beach").
+/// album, or upload title ("flickr.people.getPhotos:2", "download:7", "upload:Beach").
 final class FakeFlickr: Sendable {
     static let userID = "42@N00"
 
@@ -107,11 +107,12 @@ final class FakeFlickr: Sendable {
         var components = URLComponents()
         components.percentEncodedQuery = body.isEmpty ? url.query : String(decoding: body, as: UTF8.self)
         let parameters = Dictionary((components.queryItems ?? []).map { ($0.name, $0.value ?? "") }) { first, _ in first }
-        let detail = parameters["photo_id"] ?? parameters["page"] ?? ""
+        let detail = parameters["photo_id"] ?? parameters["photoset_id"] ?? parameters["page"] ?? ""
         return answer(parameters["method"] ?? "", detail: detail) { state in
             self.call(parameters, state: &state)
         } failure: {
-            Self.failure(105, "Service currently unavailable")
+            // Not 105, which the app waits out and retries.
+            Self.failure(0, "Service currently unavailable")
         }
     }
 
@@ -141,7 +142,8 @@ final class FakeFlickr: Sendable {
             let ids = state.photos.keys.sorted { $0.localizedStandardCompare($1) == .orderedAscending }
             return Self.json(["stat": "ok", "photos": Self.page(ids, parameters, state)])
         case "flickr.photos.recentlyUpdated":
-            return Self.json(["stat": "ok", "photos": Self.page(state.recent, parameters, state)])
+            let ids = state.recent.filter { state.photos[$0] != nil }
+            return Self.json(["stat": "ok", "photos": Self.page(ids, parameters, state)])
         case "flickr.photosets.getList":
             let albums = state.albums.map {
                 [

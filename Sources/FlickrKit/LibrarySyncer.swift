@@ -16,7 +16,7 @@ public extension FlickrClient {
             "per_page": String(perPage),
             "page": String(page),
         ])
-        return Self.page(from: json["photos"])
+        return try Self.page(from: json["photos"])
     }
 
     /// One page of the account's photo IDs without `extras`, plus Flickr's own count of the library.
