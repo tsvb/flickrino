@@ -604,10 +604,15 @@ extension AppModel {
             label: "Setting the capture date…",
             edit: { photo, client -> Date? in
                 try await client.setDates(photoID: photo.id, dateTaken: date, dateTakenGranularity: 0)
-                try? await index.updatePhotoDates(photoID: photo.id, dateTaken: date)
+                try? await index.updatePhotoDates(photoID: photo.id, dateTaken: date, dateTakenGranularity: 0)
                 return date
             },
-            apply: { self.applyInMemoryBatch($0) { $0.dateTaken = $1 } },
+            apply: {
+                self.applyInMemoryBatch($0) {
+                    $0.dateTaken = $1
+                    $0.dateTakenGranularity = 0
+                }
+            },
             summary: { _ in "Capture date saved" }
         )
     }
@@ -632,19 +637,23 @@ extension AppModel {
                 let live = try await client.photo(for: photo.id)
                 let key = "shift|\(photo.id)|\(shift.summary)"
                 if let date = live.dateTaken, unconfirmed.arrived(key, live: text(date)) {
-                    try? await index.updatePhotoDates(photoID: photo.id, dateTaken: date)
+                    try? await index.updatePhotoDates(
+                        photoID: photo.id, dateTaken: date, dateTakenGranularity: live.dateTakenGranularity
+                    )
                     return date
                 }
                 guard let newDate = BulkMetadata.dateShiftPlan(for: [live], shift: shift).first?.newDate,
                       let target = text(newDate) else {
                     return nil
                 }
+                // An approximate date ("May 1998") stays approximate.
+                let granularity = live.dateTakenGranularity
                 try await unconfirmed.send(key, target: target) {
-                    try await client.setDates(photoID: photo.id, dateTaken: newDate, dateTakenGranularity: 0)
+                    try await client.setDates(photoID: photo.id, dateTaken: newDate, dateTakenGranularity: granularity)
                 } readBack: {
                     text(try await client.photo(for: photo.id).dateTaken)
                 }
-                try? await index.updatePhotoDates(photoID: photo.id, dateTaken: newDate)
+                try? await index.updatePhotoDates(photoID: photo.id, dateTaken: newDate, dateTakenGranularity: granularity)
                 return newDate
             },
             apply: { self.applyInMemoryBatch($0) { $0.dateTaken = $1 } },

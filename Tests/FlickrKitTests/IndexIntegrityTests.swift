@@ -42,6 +42,19 @@ struct IndexIntegrityTests {
         )
     }
 
+    @Test("A reply requested before a photo was deleted doesn't bring it back")
+    func deletedPhotoStaysGone() async throws {
+        let index = LibraryIndex(inMemory: true)
+        let requestedAt = Date()
+        try await index.upsertPhotos([Photo(id: "1"), Photo(id: "2")])
+        try await index.deletePhotos(["1"])
+
+        try await index.upsertPhotos([Photo(id: "1"), Photo(id: "2")], requestedAt: requestedAt)
+        #expect(try await index.allPhotoIDs() == ["2"])
+        try await index.upsertPhotos([Photo(id: "1")], requestedAt: Date())
+        #expect(try await index.allPhotoIDs() == ["1", "2"])
+    }
+
     // MARK: Damage
 
     @Test("A file that is not a database is set aside, replaced, and reported once, even after a relaunch")

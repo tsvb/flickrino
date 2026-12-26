@@ -219,6 +219,8 @@ public actor LibraryIndex {
     // These count the app's own changes, so sync can tell and ask again.
     private(set) var albumListRevision = 0
     private var membershipRevisions: [String: Int] = [:]
+    /// When photos were deleted, so that a reply requested earlier can't bring them back.
+    private var deletionTimes: [String: Date] = [:]
 
     /// Directory containing the backing SQLite file, or `nil` for in-memory databases.
     internal nonisolated var databaseDirectoryURL: URL? {
@@ -1174,6 +1176,7 @@ public actor LibraryIndex {
         defer { sqlite3_finalize(insertFTS) }
 
         for photo in photos {
+            if let requestedAt, let deletedAt = deletionTimes[photo.id], deletedAt >= requestedAt { continue }
             sqlite3_reset(fingerprinted)
             bindText(fingerprinted, 1, photo.id)
             var hasNewImage = false
@@ -1276,6 +1279,8 @@ public actor LibraryIndex {
 
     public func deletePhotos(_ ids: [String]) throws {
         guard !ids.isEmpty else { return }
+        let now = Date()
+        for id in ids { deletionTimes[id] = now }
         let db = try connection()
         try transaction(db) {
             // Delete from photos_fts BEFORE deleting from photos so `SELECT rowid FROM photos WHERE id = ?` resolves.

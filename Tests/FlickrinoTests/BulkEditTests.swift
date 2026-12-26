@@ -57,6 +57,7 @@ struct BulkEditTests {
     func dateShiftCanBeRepeated() async throws {
         let (model, server) = try await makeModel(["1": .init(), "2": .init(), "3": .init()]) {
             $0.photos["3"]?.dateTaken = "2024-06-01 08:00:00"
+            $0.photos["3"]?.dateGranularity = 4
             $0.failing = ["flickr.photos.setDates:2"]
         }
         model.selection = ["1", "2", "3"]
@@ -73,6 +74,7 @@ struct BulkEditTests {
         #expect(server["2"]?.dateTaken == "2024-05-01 11:00:00")
         // Shifted from the date on Flickr, not from the older local copy.
         #expect(server["3"]?.dateTaken == "2024-06-01 09:00:00")
+        #expect(server["3"]?.dateGranularity == 4)
         #expect(model.photos.first { $0.id == "3" }?.dateTaken == (try date("2024-06-01T09:00:00")))
     }
 
