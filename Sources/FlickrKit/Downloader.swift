@@ -47,13 +47,22 @@ struct DownloadSource: Sendable, Equatable {
             return DownloadSource(url: url, isVideoStream: true, isReduced: size == .original && !isOriginal)
         }
 
-        if let direct = photo.url(size: size), URLValidator.isValidFlickrMediaURL(direct) {
-            return DownloadSource(url: direct, isVideoStream: false)
+        let direct = switch size {
+        case .original, .thumbnail: photo.url(size: size)
+        case .large, .medium, .small: photo.listedURL(size: size) ?? photo.originalIfNoLarger(than: size)
         }
+        if let direct { return DownloadSource(url: direct, isVideoStream: false) }
 
         // `getSizes` is the reliable path to originals: the constructed URL needs an
-        // original secret that `extras` only sometimes provides.
-        let stills = try await client.sizeEntries(for: photo.id).compactMap { entry -> (label: String, url: URL)? in
+        // original secret that `extras` only sometimes provides. It also tells which smaller sizes exist.
+        let entries: [PhotoSizeInfo]
+        do {
+            entries = try await client.sizeEntries(for: photo.id)
+        } catch {
+            guard !(error is CancellationError), let guess = photo.url(size: size) else { throw error }
+            return DownloadSource(url: guess, isVideoStream: false)
+        }
+        let stills = entries.compactMap { entry -> (label: String, url: URL)? in
             guard entry.media.lowercased() != "video",
                   let url = URL(string: entry.source),
                   URLValidator.isValidFlickrMediaURL(url) else { return nil }
@@ -62,8 +71,8 @@ struct DownloadSource: Sendable, Equatable {
         let preferred: [String]
         switch size {
         case .original: preferred = ["Original", "Large 2048", "Large 1600", "Large"]
-        case .large: preferred = ["Large", "Large 1600", "Medium 800", "Medium"]
-        case .medium: preferred = ["Medium 640", "Medium", "Small 320"]
+        case .large: preferred = ["Large", "Original", "Large 1600", "Medium 800", "Medium 640", "Medium"]
+        case .medium: preferred = ["Medium 640", "Original", "Medium 800", "Medium", "Small 320"]
         case .small: preferred = ["Small 320", "Small", "Thumbnail"]
         case .thumbnail: preferred = ["Large Square", "Square", "Thumbnail"]
         }

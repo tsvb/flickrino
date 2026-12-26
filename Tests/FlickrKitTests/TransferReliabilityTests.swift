@@ -381,6 +381,44 @@ struct TransferReliabilityTests {
         }
     }
 
+    @Test("A photo too small for the size asked for is shown and backed up at its best size")
+    func smallPhotos() async throws {
+        let base = "https://live.staticflickr.com/1"
+        let listed = ["q": "\(base)/1_s_q.jpg", "z": "\(base)/1_s_z.jpg", "o": "\(base)/1_x_o.jpg"]
+        var photo = Photo(
+            id: "1", secret: "s", server: "1", title: "Lake", originalWidth: 800, originalHeight: 600, urls: listed
+        )
+        #expect(photo.url(size: .large)?.lastPathComponent == "1_x_o.jpg")
+        #expect(photo.url(size: .medium)?.lastPathComponent == "1_s_z.jpg")
+        photo.originalWidth = 1_100
+        #expect(photo.url(size: .large)?.lastPathComponent == "1_s_z.jpg")
+        #expect(Photo(id: "1", secret: "s", server: "1").url(size: .large)?.lastPathComponent == "1_s_b.jpg")
+
+        let requests = Mutex<[String]>([])
+        let headers = jpegHeaders
+        let client = TransferMockProtocol.makeClient { url in
+            guard !url.absoluteString.contains("getSizes") else {
+                requests.withLock { $0.append("getSizes") }
+                let sizes = ["Medium": "1_s.jpg", "Medium 640": "1_s_z.jpg", "Original": "1_x_o.jpg"].map {
+                    #"{"label":"\#($0.key)","source":"\#(base)/\#($0.value)","width":10,"height":10}"#
+                }
+                return (url, 200, ["Content-Type": "application/json"], Data(#"{"stat":"ok","sizes":{"size":[\#(sizes.joined(separator: ","))]}}"#.utf8))
+            }
+            requests.withLock { $0.append(url.lastPathComponent) }
+            return (url, 200, headers, Data(url.lastPathComponent.utf8))
+        }
+        for (width, expected) in [(1_100, ["getSizes", "1_x_o.jpg"]), (800, ["1_x_o.jpg"])] {
+            photo.originalWidth = width
+            requests.withLock { $0 = [] }
+            try await withFolder { folder in
+                let plan = [BackupPlanItem(photo: photo, folders: [""], albumNames: [])]
+                #expect(await BackupExporter(client: client).export(plan: plan, into: folder, options: options(.large)) { _ in }.downloaded == 1)
+                #expect(await BackupExporter(client: client).export(plan: plan, into: folder, options: options(.large)) { _ in }.skipped == 1)
+            }
+            #expect(requests.withLock { $0 } == expected)
+        }
+    }
+
     @Test("Only photos and videos count as backed up, not files other apps leave beside them")
     func companionFiles() async throws {
         let requests = Mutex<[String]>.Box([])

@@ -384,12 +384,32 @@ public struct Photo: Identifiable, Hashable, Sendable {
         }
     }
 
-    /// Falls back to constructing a static URL when `extras` didn't include the size.
+    /// The address Flickr's photo lists gave for `size`.
+    func listedURL(size: PhotoSize) -> URL? {
+        guard let known = urls[size.extrasKey], let url = URL(string: known),
+              URLValidator.isValidFlickrMediaURL(url) else { return nil }
+        return url
+    }
+
+    /// The original, if it is no larger than `size`. Flickr makes no enlarged copies.
+    func originalIfNoLarger(than size: PhotoSize) -> URL? {
+        guard let limit = size.longEdge, let originalWidth, let originalHeight,
+              max(originalWidth, originalHeight) <= limit else { return nil }
+        return listedURL(size: .original)
+    }
+
+    /// The best picture up to `size`, or a constructed address if Flickr hasn't said which sizes there are.
     public func url(size: PhotoSize) -> URL? {
-        if let known = urls[size.extrasKey],
-           let url = URL(string: known),
-           URLValidator.isValidFlickrMediaURL(url) {
-            return url
+        if let known = listedURL(size: size) { return known }
+        if let original = originalIfNoLarger(than: size) { return original }
+        // The list leaves out sizes that don't exist, which are those larger than the photo.
+        let smaller: [PhotoSize] = switch size {
+        case .large: [.medium, .small]
+        case .medium: [.small]
+        case .small, .thumbnail, .original: []
+        }
+        for size in smaller {
+            if let known = listedURL(size: size) { return known }
         }
 
         guard NumericGuards.isSafeFlickrPathComponent(server),
@@ -775,6 +795,16 @@ public enum PhotoSize: String, CaseIterable, Sendable {
         case .medium: return "z"
         case .large: return "l"
         case .original: return "o"
+        }
+    }
+
+    /// Pixels on the long edge, for sizes that keep the photo's shape.
+    var longEdge: Int? {
+        switch self {
+        case .thumbnail, .original: return nil
+        case .small: return 320
+        case .medium: return 640
+        case .large: return 1024
         }
     }
 

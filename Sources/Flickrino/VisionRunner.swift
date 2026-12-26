@@ -50,7 +50,14 @@ enum VisionRunner {
 
         do {
             try Task.checkCancellation()
-            let raw = try await ImageStore.shared.data(for: url)
+            let raw: Data
+            do {
+                raw = try await ImageStore.shared.data(for: url)
+            } catch VisionError.imageUnreadable {
+                // A photo that was just uploaded may be too small to have this size.
+                guard let smaller = photo.url(size: .medium), smaller != url else { throw VisionError.imageUnreadable }
+                raw = try await ImageStore.shared.data(for: smaller)
+            }
             try Task.checkCancellation()
 
             let outcome: (VisionAnalysis, Int, Int)
