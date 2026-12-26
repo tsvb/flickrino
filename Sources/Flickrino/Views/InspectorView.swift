@@ -565,7 +565,7 @@ private struct BatchDescriptionSection: View {
                 Spacer()
                 Button("Apply Description") {
                     let targets = model.selectedPhotos
-                    if descriptionMode == .replace, targets.contains(where: { !$0.description.isEmpty }) {
+                    if descriptionMode == .replace, targets.contains(where: losesDescription) {
                         replacementTargets = targets
                         confirmsReplacing = true
                     } else {
@@ -589,8 +589,12 @@ private struct BatchDescriptionSection: View {
         }
     }
 
+    private func losesDescription(_ photo: Photo) -> Bool {
+        !photo.description.isEmpty && photo.description != descriptionText
+    }
+
     private var replacementTitle: String {
-        let count = replacementTargets.count { !$0.description.isEmpty && $0.description != descriptionText }
+        let count = replacementTargets.count(where: losesDescription)
         let photos = "\(count.formatted()) photo\(count == 1 ? "" : "s")"
         return descriptionText.isEmpty ? "Clear descriptions on \(photos)?" : "Replace descriptions on \(photos)?"
     }

@@ -765,7 +765,7 @@ public actor BackupExporter {
     /// Renames a file that its owner edited in the backup folder, before a newer or larger version from
     /// Flickr takes its place. The new name still ends in the photo's ID.
     ///
-    /// A file from 1.0.0, which kept no record, may have been edited too. It is kept as "(earlier)",
+    /// A file from 1.0.0, which kept no record, may have been edited before it was first seen. It is kept as "(earlier)",
     /// unless it's plainly one of Flickr's own copies or the user asked to download everything again.
     private nonisolated static func setAsideIfEdited(
         _ file: URL,
@@ -779,9 +779,10 @@ public actor BackupExporter {
               size != replacementBytes,
               [.whole, .unverifiable].contains(MediaFile.condition(of: file)) else { return }
         let word: String
-        if let recorded, recorded.size != nil {
-            guard size != recorded.bytes else { return }
+        if let recorded, size != recorded.bytes {
             word = "edited"
+        } else if recorded?.size != nil {
+            return
         } else {
             guard run.options.skipExisting, !hasFlickrDimensions(file, of: photo) else { return }
             word = "earlier"

@@ -367,15 +367,18 @@ struct TransferReliabilityTests {
         let client = TransferMockProtocol.makeClient { url in
             (url, 200, headers, url.lastPathComponent.contains("_b_") ? replaced : original)
         }
-        func check(_ existing: Data, secrets: [String], skipExisting: Bool = true, expected: [String: Data]) async throws {
+        func check(
+            _ existing: Data, secrets: [String], skipExisting: Bool = true, thenEdited: Data? = nil, expected: [String: Data]
+        ) async throws {
             try await withFolder { folder in
                 try existing.write(to: folder.appendingPathComponent("Lake_1.jpg"))
-                for secret in secrets {
+                for (run, secret) in secrets.enumerated() {
+                    if run == 1 { try thenEdited?.write(to: folder.appendingPathComponent("Lake_1.jpg")) }
                     var photo = photo("1", secret: secret)
                     photo.originalWidth = 900
                     photo.originalHeight = 600
                     var options = options()
-                    options.skipExisting = skipExisting
+                    options.skipExisting = skipExisting || run == 0 && secrets.count > 1
                     let summary = await BackupExporter(client: client).export(
                         plan: [BackupPlanItem(photo: photo, folders: [""], albumNames: [])], into: folder, options: options
                     ) { _ in }
@@ -394,6 +397,14 @@ struct TransferReliabilityTests {
         // Flickr's own smaller copy, and a request to download everything again, leave nothing behind.
         try await check(flickrCopy, secrets: ["a"], expected: ["Lake_1.jpg": original])
         try await check(retouched, secrets: ["a"], skipExisting: false, expected: ["Lake_1.jpg": original])
+        // Edited after this version first saw it, which is certain even at one of Flickr's sizes.
+        let sized = try jpeg(width: 1024, height: 683), edited = sized + Data([0])
+        for (secret, skips, newest) in [("b", true, replaced), ("a", false, original)] {
+            try await check(
+                retouched, secrets: ["a", secret], skipExisting: skips, thenEdited: edited,
+                expected: ["Lake_1.jpg": newest, "Lake (edited)_1.jpg": edited]
+            )
+        }
     }
 
     @Test("A backup folder that is a link to another place works, with and without album folders")
