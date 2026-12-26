@@ -42,6 +42,17 @@ public struct PhotoFilter: Equatable, Hashable, Codable, Sendable {
         public var label: String { self == .any ? "Any of these tags" : "All of these tags" }
     }
 
+    /// Tags that have to match on their own, whatever other tag groups ask for.
+    public struct TagGroup: Hashable, Codable, Sendable {
+        public var tags: [String]
+        public var mode: TagMode
+
+        public init(tags: [String], mode: TagMode) {
+            self.tags = tags
+            self.mode = mode
+        }
+    }
+
     public enum Media: String, CaseIterable, Codable, Sendable {
         case all, photos, videos
         public var label: String {
@@ -158,7 +169,19 @@ public struct PhotoFilter: Equatable, Hashable, Codable, Sendable {
     public var privacy: Privacy = .any
     public var contentTypes: Set<ContentType> = Self.allContentTypes
 
+    // Optional, so Smart Views saved before these existed still decode.
+
+    /// Tag groups added by refining a Smart View. A photo has to match these as well as `tags`.
+    public var refiningTagGroups: [TagGroup]?
+    /// Set when a refinement rules out everything the Smart View allows, such as photos within videos.
+    public var matchesNothing: Bool?
+
     public init() {}
+
+    /// Every tag group a photo has to match.
+    var tagGroups: [TagGroup] {
+        (tags.isEmpty ? [] : [TagGroup(tags: tags, mode: tagMode)]) + (refiningTagGroups ?? [])
+    }
 
     // MARK: - State
 
@@ -169,19 +192,21 @@ public struct PhotoFilter: Equatable, Hashable, Codable, Sendable {
         var count = 0
         if sort != nil { count += 1 }
         if !text.trimmingCharacters(in: .whitespaces).isEmpty { count += 1 }
-        if !tags.isEmpty { count += 1 }
+        if !tagGroups.isEmpty { count += 1 }
         if takenFrom != nil || takenTo != nil { count += 1 }
         if uploadedFrom != nil || uploadedTo != nil { count += 1 }
         if media != .all { count += 1 }
         if geo != .any { count += 1 }
         if privacy != .any { count += 1 }
         if contentTypes != Self.allContentTypes { count += 1 }
+        if matchesNothing == true { count += 1 }
         return count
     }
 
     public mutating func reset() { self = PhotoFilter() }
 
     /// Combines this base filter (e.g. a saved Smart View) with an additional refinement `overlay`.
+    /// The result only ever matches photos that both of them match.
     public func merged(with overlay: PhotoFilter) -> PhotoFilter {
         var result = self
 
@@ -192,25 +217,23 @@ public struct PhotoFilter: Equatable, Hashable, Codable, Sendable {
         let baseText = text.trimmingCharacters(in: .whitespacesAndNewlines)
         let extraText = overlay.text.trimmingCharacters(in: .whitespacesAndNewlines)
         if !baseText.isEmpty && !extraText.isEmpty {
-            result.text = "\(baseText) \(extraText)"
+            // An unclosed quote would swallow the first refining token.
+            let closing = baseText.count { $0 == "\"" }.isMultiple(of: 2) ? "" : "\""
+            result.text = "\(baseText)\(closing) \(extraText)"
         } else if !extraText.isEmpty {
             result.text = extraText
         } else {
             result.text = baseText
         }
 
-        if !overlay.tags.isEmpty {
-            var seen = Set(result.tags.map { $0.lowercased() })
-            for tag in overlay.tags {
-                if seen.insert(tag.lowercased()).inserted {
-                    result.tags.append(tag)
-                }
-            }
-            if tags.isEmpty {
-                result.tagMode = overlay.tagMode
-            } else if overlay.tagMode == .all {
-                result.tagMode = .all
-            }
+        if tags.isEmpty {
+            result.tags = overlay.tags
+            result.tagMode = overlay.tagMode
+        } else if !overlay.tags.isEmpty {
+            result.refiningTagGroups = (refiningTagGroups ?? []) + [TagGroup(tags: overlay.tags, mode: overlay.tagMode)]
+        }
+        if let overlayGroups = overlay.refiningTagGroups {
+            result.refiningTagGroups = (result.refiningTagGroups ?? []) + overlayGroups
         }
 
         if let overlayFrom = overlay.takenFrom {
@@ -226,14 +249,22 @@ public struct PhotoFilter: Equatable, Hashable, Codable, Sendable {
             result.uploadedTo = result.uploadedTo.map { min($0, overlayUpTo) } ?? overlayUpTo
         }
 
-        if overlay.media != .all { result.media = overlay.media }
-        if overlay.geo != .any { result.geo = overlay.geo }
-        if overlay.privacy != .any { result.privacy = overlay.privacy }
+        var isImpossible = matchesNothing == true || overlay.matchesNothing == true
+        func narrow<Value: Equatable>(_ field: WritableKeyPath<PhotoFilter, Value>, unrestricted: Value) {
+            let refined = overlay[keyPath: field]
+            guard refined != unrestricted else { return }
+            if self[keyPath: field] != unrestricted, self[keyPath: field] != refined { isImpossible = true }
+            result[keyPath: field] = refined
+        }
+        narrow(\.media, unrestricted: .all)
+        narrow(\.geo, unrestricted: .any)
+        narrow(\.privacy, unrestricted: .any)
 
         if overlay.contentTypes != Self.allContentTypes {
-            let intersection = result.contentTypes.intersection(overlay.contentTypes)
-            result.contentTypes = intersection.isEmpty ? overlay.contentTypes : intersection
+            result.contentTypes.formIntersection(overlay.contentTypes)
+            if result.contentTypes.isEmpty { isImpossible = true }
         }
+        if isImpossible { result.matchesNothing = true }
 
         return result
     }
@@ -248,9 +279,11 @@ public struct PhotoFilter: Equatable, Hashable, Codable, Sendable {
         let trimmedText = text.trimmingCharacters(in: .whitespacesAndNewlines)
         if !trimmedText.isEmpty { params["text"] = trimmedText }
 
-        if !tags.isEmpty {
-            params["tags"] = tags.joined(separator: ",")
-            params["tag_mode"] = tagMode.rawValue
+        let groups = tagGroups
+        if !groups.isEmpty {
+            params["tags"] = groups.flatMap(\.tags).joined(separator: ",")
+            // Flickr takes one group. Asking for every tag can miss photos but never shows wrong ones.
+            params["tag_mode"] = groups.count == 1 ? groups[0].mode.rawValue : TagMode.all.rawValue
         }
         if media != .all { params["media"] = media.rawValue }
         if let hasGeo = geo.parameter { params["has_geo"] = hasGeo }
@@ -283,10 +316,15 @@ public struct PhotoFilter: Equatable, Hashable, Codable, Sendable {
     /// Taken dates go as MySQL datetimes; upload dates go as Unix timestamps.
     private func dateParameters() -> [String: String] {
         var params: [String: String] = [:]
-        if let takenFrom { params["min_taken_date"] = Self.formatMySQLDate(takenFrom) }
+        if let takenFrom { params["min_taken_date"] = Self.formatMySQLDate(takenFrom.startOfDay) }
         if let takenTo { params["max_taken_date"] = Self.formatMySQLDate(takenTo.endOfDay) }
-        if let uploadedFrom { params["min_upload_date"] = String(Int(uploadedFrom.timeIntervalSince1970)) }
+        if let uploadedFrom { params["min_upload_date"] = String(Int(uploadedFrom.startOfDay.timeIntervalSince1970)) }
         if let uploadedTo { params["max_upload_date"] = String(Int(uploadedTo.endOfDay.timeIntervalSince1970)) }
+        if matchesNothing == true {
+            // Flickr has no way to say "nothing", so ask for a range that is empty.
+            params["min_upload_date"] = "2"
+            params["max_upload_date"] = "1"
+        }
         return params
     }
 
@@ -339,7 +377,7 @@ public struct PhotoFilter: Equatable, Hashable, Codable, Sendable {
 
         var ignored: [String] = []
         if !text.trimmingCharacters(in: .whitespaces).isEmpty { ignored.append("text search") }
-        if !tags.isEmpty { ignored.append("tags") }
+        if !tagGroups.isEmpty { ignored.append("tags") }
         if geo != .any { ignored.append("location") }
         if contentTypes != Self.allContentTypes { ignored.append("content type") }
 
@@ -357,7 +395,12 @@ public struct PhotoFilter: Equatable, Hashable, Codable, Sendable {
 }
 
 extension Date {
-    /// Date pickers give midnight; an inclusive "to" bound needs the whole day.
+    /// Date pickers keep the time the date was first set, so a "from" bound has to drop it.
+    var startOfDay: Date {
+        PhotoFilter.localGregorianCalendar.startOfDay(for: self)
+    }
+
+    /// An inclusive "to" bound needs the whole day.
     var endOfDay: Date {
         PhotoFilter.localGregorianCalendar.date(bySettingHour: 23, minute: 59, second: 59, of: self) ?? self
     }

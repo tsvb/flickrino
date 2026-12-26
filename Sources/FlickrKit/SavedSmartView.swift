@@ -54,9 +54,9 @@ public struct SavedSmartView: Identifiable, Codable, Hashable, Sendable {
         if !trimmedText.isEmpty {
             parts.append(trimmedText)
         }
-        if !filter.tags.isEmpty {
-            let joiner = filter.tagMode == .all ? " & " : ", "
-            parts.append("tags: \(filter.tags.joined(separator: joiner))")
+        for group in filter.tagGroups {
+            let joiner = group.mode == .all ? " & " : ", "
+            parts.append("tags: \(group.tags.joined(separator: joiner))")
         }
         if filter.takenFrom != nil || filter.takenTo != nil {
             parts.append("capture date")
@@ -104,7 +104,7 @@ public struct SavedSmartView: Identifiable, Codable, Hashable, Sendable {
     /// Picks a matching SF Symbol based on the filter contents.
     public static func suggestedIcon(for filter: PhotoFilter) -> String {
         let parsed = ParsedSearchQuery.parse(filter.text)
-        if parsed.camera != nil || parsed.lens != nil || parsed.iso != nil || parsed.aperture != nil {
+        if !parsed.includeCameras.isEmpty || !parsed.includeLenses.isEmpty || !parsed.iso.isEmpty || !parsed.aperture.isEmpty {
             return "camera"
         }
         if parsed.hasVision == true { return "sparkles" }
@@ -114,7 +114,7 @@ public struct SavedSmartView: Identifiable, Codable, Hashable, Sendable {
         }
         if parsed.media == .videos || filter.media == .videos { return "film" }
         if parsed.isPublic == false || filter.privacy == .privateOnly { return "lock" }
-        if parsed.year != nil || filter.takenFrom != nil || filter.takenTo != nil { return "calendar" }
+        if !parsed.year.isEmpty || filter.takenFrom != nil || filter.takenTo != nil { return "calendar" }
         if !filter.tags.isEmpty || !parsed.includeTags.isEmpty || parsed.hasTags == false { return "tag" }
         return "bookmark"
     }

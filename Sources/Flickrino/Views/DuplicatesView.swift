@@ -193,7 +193,7 @@ struct DuplicatesView: View {
         if isBurst(group) {
             parts.append("These are different photos taken moments apart, not copies of one photo.")
         } else if group.match(keeping: keeper.id)?.isVisuallyVerified != true {
-            parts.append("These photos were matched by title, size, and date only. Check that they show the same picture, or run Visual AI Scan first.")
+            parts.append("These photos were matched by title and size, not by how they look. Check that they show the same picture, or run Visual AI Scan first.")
         }
 
         let lost = DuplicateFinder.uniqueDetails(in: others, missingFrom: keeper)

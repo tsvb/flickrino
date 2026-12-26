@@ -1,18 +1,21 @@
 import Foundation
 
 /// Numeric comparison operator used by structured search tokens (`iso:>=1600`, `year:2020..2024`).
-public enum NumericFilter: Sendable, Equatable {
+public indirect enum NumericFilter: Sendable, Equatable {
     case equal(Double)
     case greaterThan(Double)
     case greaterOrEqual(Double)
     case lessThan(Double)
     case lessOrEqual(Double)
     case range(Double, Double)
+    /// Matches everything the wrapped filter doesn't, including photos whose value is unknown.
+    case not(NumericFilter)
 }
 
 /// Structured representation of a user's search string.
 ///
-/// Supports plain text, quoted phrases, `-exclusions`, and power-user tokens:
+/// Every token narrows the result, so repeating one combines both conditions, and a leading `-`
+/// negates any token. Supports plain text, quoted phrases, `-exclusions`, and power-user tokens:
 /// - `tag:street`, `-tag:wedding`
 /// - `camera:"Nikon Z 7"`, `lens:50mm`, `focal:>=50`, `f:<=2.8`, `iso:>=1600`
 /// - `place:kyoto`, `city:paris`, `country:japan`
@@ -40,18 +43,23 @@ public struct ParsedSearchQuery: Sendable, Equatable {
     public var includeCountries: [String] = []
     public var excludeCountries: [String] = []
 
-    public var camera: String?
-    public var lens: String?
-    public var focalLength: NumericFilter?
-    public var aperture: NumericFilter?
-    public var iso: NumericFilter?
+    public var includeCameras: [String] = []
+    public var excludeCameras: [String] = []
+    public var includeLenses: [String] = []
+    public var excludeLenses: [String] = []
+    public var includeAspects: [Aspect] = []
+    public var excludeAspects: [Aspect] = []
 
-    public var year: NumericFilter?
-    public var views: NumericFilter?
-    public var faves: NumericFilter?
-    public var comments: NumericFilter?
-    public var width: NumericFilter?
-    public var height: NumericFilter?
+    public var focalLength: [NumericFilter] = []
+    public var aperture: [NumericFilter] = []
+    public var iso: [NumericFilter] = []
+
+    public var year: [NumericFilter] = []
+    public var views: [NumericFilter] = []
+    public var faves: [NumericFilter] = []
+    public var comments: [NumericFilter] = []
+    public var width: [NumericFilter] = []
+    public var height: [NumericFilter] = []
 
     public var hasTags: Bool?
     public var hasTitle: Bool?
@@ -62,9 +70,10 @@ public struct ParsedSearchQuery: Sendable, Equatable {
     public var isFamily: Bool?
     public var media: PhotoFilter.Media?
     public var inAlbum: Bool?
-    public var aspect: Aspect?
     public var hasExif: Bool?
     public var hasVision: Bool?
+    /// Set by tokens no photo can satisfy together, such as `is:public is:private`.
+    public var isContradictory = false
 
     public init() {}
 
@@ -112,6 +121,12 @@ public struct ParsedSearchQuery: Sendable, Equatable {
         negated: Bool,
         to query: inout ParsedSearchQuery
     ) -> Bool {
+        func addNumber(_ raw: String, to field: WritableKeyPath<ParsedSearchQuery, [NumericFilter]>) -> Bool {
+            guard let number = parseNumeric(raw) else { return false }
+            query[keyPath: field].append(negated ? .not(number) : number)
+            return true
+        }
+
         switch key {
         case "tag", "tags":
             if negated { query.excludeTags.append(value.lowercased()) }
@@ -139,62 +154,44 @@ public struct ParsedSearchQuery: Sendable, Equatable {
             return true
 
         case "camera", "cam", "body":
-            query.camera = value
+            if negated { query.excludeCameras.append(value) }
+            else { query.includeCameras.append(value) }
             return true
 
         case "lens":
-            query.lens = value
+            if negated { query.excludeLenses.append(value) }
+            else { query.includeLenses.append(value) }
             return true
 
         case "focal", "mm":
-            guard let num = parseNumeric(value.replacingOccurrences(of: "mm", with: "", options: .caseInsensitive)) else {
-                return false
-            }
-            query.focalLength = num
-            return true
+            return addNumber(value.replacingOccurrences(of: "mm", with: "", options: .caseInsensitive), to: \.focalLength)
 
         case "f", "aperture", "fstop":
             let cleaned = value
                 .replacingOccurrences(of: "f/", with: "", options: .caseInsensitive)
                 .replacingOccurrences(of: "f", with: "", options: .caseInsensitive)
-            guard let num = parseNumeric(cleaned) else { return false }
-            query.aperture = num
-            return true
+            return addNumber(cleaned, to: \.aperture)
 
         case "iso":
-            guard let num = parseNumeric(value) else { return false }
-            query.iso = num
-            return true
+            return addNumber(value, to: \.iso)
 
         case "year", "y":
-            guard let num = parseNumeric(value) else { return false }
-            query.year = num
-            return true
+            return addNumber(value, to: \.year)
 
         case "views", "view":
-            guard let num = parseNumeric(value) else { return false }
-            query.views = num
-            return true
+            return addNumber(value, to: \.views)
 
         case "faves", "fave", "favorites", "fav":
-            guard let num = parseNumeric(value) else { return false }
-            query.faves = num
-            return true
+            return addNumber(value, to: \.faves)
 
         case "comments", "comment":
-            guard let num = parseNumeric(value) else { return false }
-            query.comments = num
-            return true
+            return addNumber(value, to: \.comments)
 
         case "width", "w":
-            guard let num = parseNumeric(value) else { return false }
-            query.width = num
-            return true
+            return addNumber(value, to: \.width)
 
         case "height", "h":
-            guard let num = parseNumeric(value) else { return false }
-            query.height = num
-            return true
+            return addNumber(value, to: \.height)
 
         case "is", "has":
             return applyFlag(value.lowercased(), negated: negated, to: &query)
@@ -206,51 +203,60 @@ public struct ParsedSearchQuery: Sendable, Equatable {
 
     private static func applyFlag(_ flag: String, negated: Bool, to query: inout ParsedSearchQuery) -> Bool {
         let truth = !negated
+        func set<Value: Equatable>(_ field: WritableKeyPath<ParsedSearchQuery, Value?>, _ value: Value) {
+            if let existing = query[keyPath: field], existing != value { query.isContradictory = true }
+            query[keyPath: field] = value
+        }
+        func add(_ aspect: Aspect) {
+            if negated { query.excludeAspects.append(aspect) }
+            else { query.includeAspects.append(aspect) }
+        }
+
         switch flag {
         case "untagged", "no-tags", "notags":
-            query.hasTags = !truth
+            set(\.hasTags, !truth)
         case "tagged", "tags", "tag":
-            query.hasTags = truth
+            set(\.hasTags, truth)
         case "untitled", "no-title", "notitle":
-            query.hasTitle = !truth
+            set(\.hasTitle, !truth)
         case "titled", "title":
-            query.hasTitle = truth
+            set(\.hasTitle, truth)
         case "no-description", "nodescription", "undescribed":
-            query.hasDescription = !truth
+            set(\.hasDescription, !truth)
         case "description", "desc", "described":
-            query.hasDescription = truth
+            set(\.hasDescription, truth)
         case "geo", "geotagged", "location":
-            query.hasGeo = truth
+            set(\.hasGeo, truth)
         case "ungeotagged", "no-geo", "nogeo", "no-location":
-            query.hasGeo = !truth
+            set(\.hasGeo, !truth)
         case "public":
-            query.isPublic = truth
+            set(\.isPublic, truth)
         case "private":
-            query.isPublic = !truth
+            set(\.isPublic, !truth)
         case "friends", "friend":
-            query.isFriend = truth
+            set(\.isFriend, truth)
         case "family":
-            query.isFamily = truth
+            set(\.isFamily, truth)
         case "video", "videos":
-            query.media = truth ? .videos : .photos
+            set(\.media, truth ? .videos : .photos)
         case "photo", "photos":
-            query.media = truth ? .photos : .videos
+            set(\.media, truth ? .photos : .videos)
         case "not-in-album", "notinset", "orphan", "unfiled":
-            query.inAlbum = !truth
+            set(\.inAlbum, !truth)
         case "in-album", "inalbum", "filed":
-            query.inAlbum = truth
+            set(\.inAlbum, truth)
         case "portrait", "vertical":
-            query.aspect = .portrait
+            add(.portrait)
         case "landscape", "horizontal":
-            query.aspect = .landscape
+            add(.landscape)
         case "square":
-            query.aspect = .square
+            add(.square)
         case "panorama", "pano":
-            query.aspect = .panorama
+            add(.panorama)
         case "exif":
-            query.hasExif = truth
+            set(\.hasExif, truth)
         case "vision", "analyzed", "ai":
-            query.hasVision = truth
+            set(\.hasVision, truth)
         default:
             return false
         }

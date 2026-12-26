@@ -531,16 +531,14 @@ public enum BulkMetadata {
         adding: [String],
         removing: [String]
     ) -> [String]? {
-        let removeSet = Set(removing.map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() })
-            .filter { !$0.isEmpty }
-
-        var result = existing.filter { !removeSet.contains($0.lowercased()) }
-        var presentLower = Set(result.map { $0.lowercased() })
+        let removeKeys = Set(removing.map(normalizedTag)).subtracting([""])
+        var result = existing.filter { !removeKeys.contains(normalizedTag($0)) }
+        var present = Set(result.map(normalizedTag))
 
         for raw in adding {
             let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-            let lower = trimmed.lowercased()
-            guard !trimmed.isEmpty, !removeSet.contains(lower), presentLower.insert(lower).inserted else {
+            let key = normalizedTag(trimmed)
+            guard !trimmed.isEmpty, !removeKeys.contains(key), present.insert(key).inserted else {
                 continue
             }
             result.append(trimmed)
@@ -550,9 +548,10 @@ public enum BulkMetadata {
     }
 
     /// Flickr's normalized form of a tag: lowercase letters and digits only ("New York" → "newyork").
-    /// Machine tags (`ns:key=value`) keep their punctuation.
-    static func normalizedTag(_ tag: String) -> String {
+    /// Machine tags (`ns:key=value`) keep their punctuation, and so do tags with nothing else ("+++").
+    public static func normalizedTag(_ tag: String) -> String {
         let lower = tag.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            .precomposedStringWithCanonicalMapping
         if lower.contains(":"), lower.contains("=") { return lower }
         let letters = lower.unicodeScalars.filter(CharacterSet.alphanumerics.contains)
         return letters.isEmpty ? lower : String(String.UnicodeScalarView(letters))

@@ -99,9 +99,13 @@ struct TagTaxonomyTests {
         #expect(renamePlan[0].newTags.first == "street photography")
 
         let deletePlan = TagTaxonomy.planDelete(tags: ["newyork", "new-york"], photos: photos)
-        #expect(deletePlan.map(\.photo.id) == ["1", "2"])
-        #expect(deletePlan[0].newTags == ["street", "new york", "night"])
+        // Flickr treats every spelling as the same tag, so all of them go.
+        #expect(deletePlan.map(\.photo.id) == ["1", "2", "3"])
+        #expect(deletePlan[0].newTags == ["street", "night"])
         #expect(deletePlan[1].newTags == ["architecture"])
+
+        let symbols = [Photo(id: "5", tags: ["+++", "!!!"])]
+        #expect(TagTaxonomy.planDelete(tags: ["+++"], photos: symbols).first?.newTags == ["!!!"])
     }
 
     @Test("LibraryIndex.photos(withAnyTag:) matches multi-word and Unicode tags exactly without substring false hits")

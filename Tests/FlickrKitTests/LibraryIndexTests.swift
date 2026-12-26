@@ -50,13 +50,13 @@ struct SearchQueryTests {
         #expect(q.excludeTerms == ["wedding"])
         #expect(q.includeTags == ["street"])
         #expect(q.excludeTags == ["blurry"])
-        #expect(q.camera == "Nikon Z 7")
-        #expect(q.lens == "50mm")
-        #expect(q.iso == .greaterOrEqual(1600))
-        #expect(q.aperture == .lessOrEqual(2.8))
-        #expect(q.year == .range(2022, 2024))
-        #expect(q.views == .greaterThan(100))
-        #expect(q.aspect == .portrait)
+        #expect(q.includeCameras == ["Nikon Z 7"])
+        #expect(q.includeLenses == ["50mm"])
+        #expect(q.iso == [.greaterOrEqual(1600)])
+        #expect(q.aperture == [.lessOrEqual(2.8)])
+        #expect(q.year == [.range(2022, 2024)])
+        #expect(q.views == [.greaterThan(100)])
+        #expect(q.includeAspects == [.portrait])
         #expect(q.hasVision == true)
     }
 
@@ -86,20 +86,20 @@ struct SearchQueryTests {
         #expect(ParsedSearchQuery.parseNumeric("2020..inf") == nil)
 
         let nonFiniteQuery = ParsedSearchQuery.parse("iso:nan views:>=inf year:2020..inf f:<=nan")
-        #expect(nonFiniteQuery.iso == nil)
-        #expect(nonFiniteQuery.views == nil)
-        #expect(nonFiniteQuery.year == nil)
-        #expect(nonFiniteQuery.aperture == nil)
+        #expect(nonFiniteQuery.iso.isEmpty)
+        #expect(nonFiniteQuery.views.isEmpty)
+        #expect(nonFiniteQuery.year.isEmpty)
+        #expect(nonFiniteQuery.aperture.isEmpty)
 
         // 2. NUL bytes are stripped from query terms and values.
         let nulQuery = ParsedSearchQuery.parse("sun\0set tag:str\0eet camera:\"Nik\0on Z\"")
         #expect(nulQuery.includeTerms == ["sunset"])
         #expect(nulQuery.includeTags == ["street"])
-        #expect(nulQuery.camera == "Nikon Z")
+        #expect(nulQuery.includeCameras == ["Nikon Z"])
 
         // 3. Malformed / embedded quotes are normalized cleanly.
         let quoteQuery = ParsedSearchQuery.parse(#"camera:"Nikon "Z" 7" "" "unclosed"#)
-        #expect(quoteQuery.camera == "Nikon Z 7")
+        #expect(quoteQuery.includeCameras == ["Nikon Z 7"])
         #expect(!quoteQuery.includeTerms.contains { $0.contains("\"") })
 
         // 4. Token count is bounded to maxTokenCount (64).
@@ -127,6 +127,148 @@ struct SearchQueryTests {
         let parsed = ParsedSearchQuery.parse(token)
         #expect(parsed.includeCities == ["Paris is:private"])
         #expect(parsed.isPublic == nil)
+    }
+}
+
+@Suite("Search results")
+struct SearchResultTests {
+    private func search(_ index: LibraryIndex, _ text: String, _ configure: (inout PhotoFilter) -> Void = { _ in }) async throws -> Set<String> {
+        var filter = PhotoFilter()
+        filter.text = text
+        configure(&filter)
+        return Set(try await index.search(filter: filter).photos.map(\.id))
+    }
+
+    /// "a" has every value set, "b" has other values, and "none" has no dates, size, or camera data.
+    private func makeIndex() async throws -> LibraryIndex {
+        let index = LibraryIndex(inMemory: true)
+        try await index.upsertPhotos([
+            Photo(id: "a", title: "A", views: 500, faves: 5, comments: 3, dateTaken: Photo.parseDateTaken("2024-05-01 12:00:00"), originalWidth: 3000, originalHeight: 4000),
+            Photo(id: "b", title: "B", views: 10, dateTaken: Photo.parseDateTaken("2020-05-01 12:00:00"), originalWidth: 6000, originalHeight: 2000),
+            Photo(id: "none", title: "None"),
+        ])
+        func exif(_ make: String, _ model: String, _ lens: String, _ focal: String, _ aperture: String, _ iso: String) -> [ExifEntry] {
+            [
+                ExifEntry(tag: "Make", raw: make), ExifEntry(tag: "Model", raw: model), ExifEntry(tag: "LensModel", raw: lens),
+                ExifEntry(tag: "FocalLength", raw: focal), ExifEntry(tag: "FNumber", raw: aperture), ExifEntry(tag: "ISO", raw: iso),
+            ]
+        }
+        try await index.updateExif([
+            "a": exif("NIKON", "Z 8", "NIKKOR 50mm", "50 mm", "2.8", "100"),
+            "b": exif("Canon", "R5", "RF 24mm", "24 mm", "8", "800"),
+        ])
+        return index
+    }
+
+    @Test("A leading minus returns everything the token doesn't match, including unknown values", arguments: [
+        "year:2024", "camera:nikon", "lens:50mm", "iso:100", "iso:<=400", "focal:50", "f:<=2.8", "views:>100",
+        "faves:>0", "comments:>0", "width:3000", "height:3000..5000", "is:portrait",
+    ])
+    func negatedTokens(token: String) async throws {
+        let index = try await makeIndex()
+        #expect(try await search(index, token) == ["a"])
+        #expect(try await search(index, "-\(token)") == ["b", "none"])
+    }
+
+    @Test("Repeating a token narrows the search")
+    func repeatedTokens() async throws {
+        let index = try await makeIndex()
+        #expect(try await search(index, "iso:>=50") == ["a", "b"])
+        #expect(try await search(index, "iso:>=50 iso:<=400") == ["a"])
+        #expect(try await search(index, "year:2024 year:2020").isEmpty)
+        #expect(try await search(index, "camera:nikon camera:canon").isEmpty)
+        #expect(try await search(index, "is:landscape is:panorama") == ["b"])
+        #expect(try await search(index, "is:public is:private").isEmpty)
+        #expect(try await search(index, "is:video") { $0.media = .photos }.isEmpty)
+        #expect(try await search(index, "is:geotagged") { $0.geo = .untagged }.isEmpty)
+    }
+
+    @Test("Refining a Smart View never shows photos outside it")
+    func refiningNarrows() async throws {
+        let index = LibraryIndex(inMemory: true)
+        try await index.upsertPhotos([
+            Photo(id: "1", tags: ["beach", "night"]),
+            Photo(id: "2", tags: ["beach"]),
+            Photo(id: "3", tags: ["night"]),
+            Photo(id: "4", tags: ["lake", "dusk"]),
+        ])
+        var saved = PhotoFilter()
+        saved.tags = ["beach", "lake"]
+        var overlay = PhotoFilter()
+        overlay.tags = ["night", "dusk"]
+        let merged = saved.merged(with: overlay)
+        #expect(Set(try await index.search(filter: merged).photos.map(\.id)) == ["1", "4"])
+
+        // Saving the refined view keeps both groups.
+        let reloaded = try JSONDecoder().decode(PhotoFilter.self, from: JSONEncoder().encode(merged))
+        #expect(reloaded == merged)
+        #expect(merged.searchParameters()["tag_mode"] == "all")
+
+        var videos = PhotoFilter()
+        videos.media = .videos
+        var photosOnly = PhotoFilter()
+        photosOnly.media = .photos
+        #expect(try await index.search(filter: videos.merged(with: photosOnly)).total == 0)
+        #expect(try await index.search(filter: photosOnly.merged(with: photosOnly)).total == 4)
+    }
+
+    @Test("Smart Views saved by 1.0.0 still decode")
+    func decodesOldSmartViews() throws {
+        let json = """
+        [{"id":"7B1A4B36-3C1B-4A53-9A40-0C4F0F6C5B11","name":"Trips","icon":"map","createdAt":760000000,"filter":{
+          "sort":"date-taken-desc","text":"year:2024","tags":["travel"],"tagMode":"any","media":"all","geo":"tagged",
+          "privacy":"any","contentTypes":["0","1","2","3"]}}]
+        """
+        let views = try JSONDecoder().decode([SavedSmartView].self, from: Data(json.utf8))
+        #expect(views.first?.filter.tags == ["travel"])
+        #expect(views.first?.filter.geo == .tagged)
+    }
+
+    @Test("Multi-word tags match the form Flickr reports")
+    func normalizedTags() async throws {
+        let index = LibraryIndex(inMemory: true)
+        try await index.upsertPhotos([
+            Photo(id: "synced", tags: ["newyork"]),
+            Photo(id: "typed", tags: ["New York"]),
+            Photo(id: "symbols", tags: ["+++"]),
+        ])
+        #expect(try await search(index, #"tag:"new york""#) == ["synced", "typed"])
+        #expect(try await search(index, "tag:newyork") == ["synced", "typed"])
+        #expect(try await search(index, #"-tag:"New York""#) == ["symbols"])
+        #expect(try await search(index, "") { $0.tags = ["new-york", "absent"] } == ["synced", "typed"])
+        #expect(try await search(index, "tag:+++") == ["symbols"])
+        #expect(try await index.photos(withAnyTag: ["New York"]).count == 2)
+    }
+
+    @Test("Names with accented capitals are found whatever case is typed")
+    func unicodeCase() async throws {
+        let index = LibraryIndex(inMemory: true)
+        try await index.upsertPhotos([Photo(id: "1", title: "One", latitude: 38.5, longitude: -7.9), Photo(id: "2", title: "Two")])
+        try await index.updatePlaces(["1": PlaceInfo(name: "Praça", city: "Évora", country: "Österreich")])
+        try await index.replaceAlbums([Album(id: "s", title: "École 2024", photoCount: 1)])
+        try await index.replaceAlbumMembership(albumID: "s", photoIDs: ["1"])
+        for token in ["album:école", "album:École", "city:évora", "city:ÉVORA", "country:österreich", "place:Évora"] {
+            #expect(try await search(index, token) == ["1"], "\(token)")
+            #expect(try await search(index, "-\(token)") == ["2"], "\(token)")
+        }
+    }
+
+    @Test("An upload date range starts at midnight, not at the time it was picked")
+    func uploadedFromCoversTheDay() async throws {
+        let calendar = Calendar.current
+        let midnight = calendar.startOfDay(for: Date(timeIntervalSince1970: 1_750_000_000))
+        let index = LibraryIndex(inMemory: true)
+        try await index.upsertPhotos([
+            Photo(id: "early", dateUploaded: midnight.addingTimeInterval(3_600)),
+            Photo(id: "before", dateUploaded: midnight.addingTimeInterval(-3_600)),
+        ])
+        var filter = PhotoFilter()
+        filter.uploadedFrom = midnight.addingTimeInterval(15 * 3_600)
+        filter.takenFrom = filter.uploadedFrom
+        #expect(filter.searchParameters()["min_upload_date"] == String(Int(midnight.timeIntervalSince1970)))
+        #expect(filter.searchParameters()["min_taken_date"]?.hasSuffix("00:00:00") == true)
+        filter.takenFrom = nil
+        #expect(try await index.search(filter: filter).photos.map(\.id) == ["early"])
     }
 }
 
@@ -314,7 +456,7 @@ struct LibraryIndexTests {
     func explainQueryPlans() async throws {
         let index = LibraryIndex(inMemory: true)
         try await index.upsertPhotos(samplePhotos())
-        #expect(try await index.schemaVersionValue() == 5)
+        #expect(try await index.schemaVersionValue() == 6)
 
         // 1. FTS5 search joins on INTEGER PRIMARY KEY (rowid=?) instead of scanning photo_id
         var ftsFilter = PhotoFilter()
@@ -465,7 +607,7 @@ struct LibraryIndexTests {
 
         // Open with LibraryIndex -> triggers transactional v3 -> v4 migration.
         let index = LibraryIndex(fileURL: dbURL)
-        #expect(try await index.schemaVersionValue() == 5)
+        #expect(try await index.schemaVersionValue() == 6)
 
         // 1. Rebuilt rowid FTS5 finds both migrated photos with prefix & diacritic matching
         var f = PhotoFilter()
@@ -477,6 +619,7 @@ struct LibraryIndexTests {
         // 2. Backfilled photo_tags supports exact multi-word, Unicode, and >500 chunked tag lookups
         let nyHits = try await index.photos(withAnyTag: ["new york"])
         #expect(nyHits.map(\.id) == ["legacy-1"])
+        #expect(try await index.photos(withAnyTag: ["newyork"]).map(\.id) == ["legacy-1"])
         let cafeHits = try await index.photos(withAnyTag: ["café"])
         #expect(cafeHits.map(\.id) == ["legacy-1"])
         let largeTagQuery = (0..<600).map { "synthetic_\($0)" } + ["café"]

@@ -264,6 +264,8 @@ struct ParsingTests {
 
         // No-op returns nil so callers skip redundant API calls
         #expect(BulkMetadata.updatedTags(existing: ["street"], adding: ["STREET"], removing: ["absent"]) == nil)
+        #expect(BulkMetadata.updatedTags(existing: ["newyork"], adding: ["New York"], removing: []) == nil)
+        #expect(BulkMetadata.updatedTags(existing: ["newyork", "+++"], adding: [], removing: ["New York", " "]) == ["+++"])
 
         // Description modes
         #expect(BulkMetadata.updatedDescription(existing: "", mode: .fillEmpty, text: "Kyoto") == "Kyoto")

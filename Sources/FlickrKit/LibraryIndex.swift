@@ -168,7 +168,7 @@ public enum LibraryIndexError: LocalizedError {
 /// in Albums and "Not in an album", where Flickr's API drops most filter parameters.
 public actor LibraryIndex {
     private static let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
-    private static let schemaVersion: Int32 = 5
+    private static let schemaVersion: Int32 = 6
     private static let inClauseChunkSize = 500
 
     private static let gmtCalendar: Calendar = {
@@ -244,6 +244,7 @@ public actor LibraryIndex {
             throw LibraryIndexError.sqlite(code: rc, message: message)
         }
         let box = ConnectionBox(handle)
+        try registerFunctions(handle)
         try configureAndMigrate(handle)
         enforceDatabasePermissions()
         connectionBox = box
@@ -256,6 +257,53 @@ public actor LibraryIndex {
         SecureFileIO.enforcePrivateFilePermissions(fileURL)
         SecureFileIO.enforcePrivateFilePermissions(URL(fileURLWithPath: basePath + "-wal"))
         SecureFileIO.enforcePrivateFilePermissions(URL(fileURLWithPath: basePath + "-shm"))
+    }
+
+    /// Lowercases for `LIKE`, which only ignores case in ASCII ("École" vs. "école").
+    private static func foldCase(_ value: String) -> String {
+        value.lowercased().precomposedStringWithCanonicalMapping
+    }
+
+    private func registerFunctions(_ db: OpaquePointer) throws {
+        let flags = SQLITE_UTF8 | SQLITE_DETERMINISTIC | SQLITE_INNOCUOUS
+        try check(db, sqlite3_create_function_v2(db, "fold_case", 1, flags, nil, { context, _, arguments in
+            LibraryIndex.returnMapped(context, arguments, LibraryIndex.foldCase) { bytes in
+                bytes.allSatisfy { $0 < 0x80 }
+            }
+        }, nil, nil, nil))
+        try check(db, sqlite3_create_function_v2(db, "normalized_tag", 1, flags, nil, { context, _, arguments in
+            LibraryIndex.returnMapped(context, arguments, BulkMetadata.normalizedTag) { _ in false }
+        }, nil, nil, nil))
+    }
+
+    private func check(_ db: OpaquePointer, _ rc: Int32) throws {
+        guard rc == SQLITE_OK else {
+            throw LibraryIndexError.sqlite(code: rc, message: String(cString: sqlite3_errmsg(db)))
+        }
+    }
+
+    /// Returns `transform` of an SQL function's text argument, or the argument itself when `isUnchanged`.
+    private static func returnMapped(
+        _ context: OpaquePointer?,
+        _ arguments: UnsafeMutablePointer<OpaquePointer?>?,
+        _ transform: (String) -> String,
+        isUnchanged: (UnsafeBufferPointer<UInt8>) -> Bool
+    ) {
+        guard let value = arguments?[0], let text = sqlite3_value_text(value) else {
+            sqlite3_result_null(context)
+            return
+        }
+        let bytes = UnsafeBufferPointer(start: text, count: Int(sqlite3_value_bytes(value)))
+        if isUnchanged(bytes) {
+            sqlite3_result_value(context, value)
+            return
+        }
+        var mapped = transform(String(decoding: bytes, as: UTF8.self))
+        mapped.withUTF8 { buffer in
+            buffer.withMemoryRebound(to: CChar.self) {
+                sqlite3_result_text(context, $0.baseAddress, Int32(clamping: $0.count), transient)
+            }
+        }
     }
 
     private func configureAndMigrate(_ db: OpaquePointer) throws {
@@ -518,6 +566,17 @@ public actor LibraryIndex {
                 """)
             }
         }
+
+        // Tags are compared in Flickr's normalized form: "New York" typed here comes back as "newyork".
+        if currentVersion < 6 {
+            try transaction(db) {
+                try exec(db, """
+                    UPDATE OR REPLACE photo_tags SET tag_lower = normalized_tag(tag_raw)
+                    WHERE tag_lower != normalized_tag(tag_raw);
+                    PRAGMA user_version = 6;
+                """)
+            }
+        }
     }
 
     // MARK: - Metadata & Stats
@@ -717,7 +776,7 @@ public actor LibraryIndex {
                         guard !trimmed.isEmpty else { continue }
                         sqlite3_reset(insTag)
                         sqlite3_clear_bindings(insTag)
-                        bindText(insTag, 1, trimmed.lowercased())
+                        bindText(insTag, 1, BulkMetadata.normalizedTag(trimmed))
                         bindText(insTag, 2, trimmed)
                         bindText(insTag, 3, photoID)
                         try stepDone(db, insTag)
@@ -1013,7 +1072,7 @@ public actor LibraryIndex {
                     guard !trimmed.isEmpty else { continue }
                     sqlite3_reset(insertTag)
                     sqlite3_clear_bindings(insertTag)
-                    bindText(insertTag, 1, trimmed.lowercased())
+                    bindText(insertTag, 1, BulkMetadata.normalizedTag(trimmed))
                     bindText(insertTag, 2, trimmed)
                     bindText(insertTag, 3, photo.id)
                     try stepDone(db, insertTag)
@@ -1649,15 +1708,13 @@ public actor LibraryIndex {
     }
 
     /// Returns every photo in SQLite carrying at least one tag in `tags` using the indexed `photo_tags`
-    /// table (exact case-insensitive match supporting multi-word and Unicode tags in `O(log N)`).
+    /// table (exact match on Flickr's normalized form, so "New York" finds "newyork", in `O(log N)`).
     public func photos(withAnyTag tags: [String], limit: Int = .max) throws -> [Photo] {
         let safeLimit = max(0, limit)
         guard safeLimit > 0 else { return [] }
 
         let targetLower = Array(Set(
-            tags
-                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
-                .filter { !$0.isEmpty }
+            tags.map(BulkMetadata.normalizedTag).filter { !$0.isEmpty }
         )).sorted()
         guard !targetLower.isEmpty else { return [] }
 
@@ -1809,6 +1866,26 @@ public actor LibraryIndex {
         }
         return try search(scope: .all, filter: noGeoFilter, limit: limit, offset: 0, includeTotal: false).photos
             .filter { !$0.hasLocation }
+    }
+
+    /// Every photo without a location captured in `range`, compared as zone-less wall-clock time.
+    public func ungeotaggedPhotos(takenIn range: ClosedRange<Date>) throws -> [Photo] {
+        let db = try connection()
+        let stmt = try prepare(db, """
+            SELECT \(Self.photoColumns)
+            FROM photos
+            WHERE has_geo = 0 AND date_taken BETWEEN ? AND ?
+            ORDER BY date_taken DESC, id DESC;
+        """)
+        defer { sqlite3_finalize(stmt) }
+        sqlite3_bind_double(stmt, 1, range.lowerBound.timeIntervalSince1970)
+        sqlite3_bind_double(stmt, 2, range.upperBound.timeIntervalSince1970)
+        let decoder = JSONDecoder()
+        var results: [Photo] = []
+        while try stepOptionalRow(db, stmt) {
+            results.append(decodePhoto(from: stmt, decoder: decoder))
+        }
+        return results
     }
 
     /// Persists reverse-geocoded place names (city/region/country) for photo IDs.
@@ -2184,128 +2261,99 @@ public actor LibraryIndex {
             }
         }
 
-        // 4. Tags from FilterBar (supports `-excluded` tags) + `tag:` tokens from search box via indexed `photo_tags`
-        var filterIncludeTags: [String] = []
-        var filterExcludeTags: [String] = []
-        for rawTag in filter.tags {
-            let trimmed = rawTag.trimmingCharacters(in: .whitespacesAndNewlines)
-            if trimmed.hasPrefix("-"), trimmed.count > 1 {
-                let name = String(trimmed.dropFirst()).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-                if !name.isEmpty { filterExcludeTags.append(name) }
-            } else if !trimmed.isEmpty {
-                filterIncludeTags.append(trimmed.lowercased())
-            }
-        }
+        if parsed.isContradictory || filter.matchesNothing == true { clauses.append("0") }
 
-        if !filterIncludeTags.isEmpty {
-            let uniqueInclude = Self.deduplicatedPreservingOrder(filterIncludeTags)
-            if filter.tagMode == .all {
-                for tag in uniqueInclude {
-                    clauses.append("p.id IN (SELECT photo_id FROM photo_tags WHERE tag_lower = ?)")
-                    bindings.append(.text(tag))
-                }
-            } else {
-                let chunkClauses = Self.chunked(uniqueInclude, size: Self.inClauseChunkSize).map { chunk -> String in
-                    let placeholders = Self.placeholders(count: chunk.count)
-                    for tag in chunk { bindings.append(.text(tag)) }
-                    return "p.id IN (SELECT photo_id FROM photo_tags WHERE tag_lower IN (\(placeholders)))"
-                }
-                if chunkClauses.count == 1 {
-                    clauses.append(chunkClauses[0])
-                } else {
-                    clauses.append("(" + chunkClauses.joined(separator: " OR ") + ")")
+        // 4. Tag groups from the FilterBar and Smart Views (support `-excluded` tags) + `tag:` tokens
+        // from the search box, via indexed `photo_tags`
+        var requiredTags = parsed.includeTags.map(BulkMetadata.normalizedTag)
+        var excludedTags = parsed.excludeTags.map(BulkMetadata.normalizedTag)
+        for group in filter.tagGroups {
+            var included: [String] = []
+            for rawTag in group.tags {
+                let trimmed = rawTag.trimmingCharacters(in: .whitespacesAndNewlines)
+                if trimmed.hasPrefix("-"), trimmed.count > 1 {
+                    excludedTags.append(BulkMetadata.normalizedTag(String(trimmed.dropFirst())))
+                } else if !trimmed.isEmpty {
+                    included.append(BulkMetadata.normalizedTag(trimmed))
                 }
             }
+            if group.mode == .all || included.count <= 1 {
+                requiredTags += included
+                continue
+            }
+            let chunkClauses = Self.chunked(Self.deduplicatedPreservingOrder(included), size: Self.inClauseChunkSize).map { chunk -> String in
+                let placeholders = Self.placeholders(count: chunk.count)
+                for tag in chunk { bindings.append(.text(tag)) }
+                return "p.id IN (SELECT photo_id FROM photo_tags WHERE tag_lower IN (\(placeholders)))"
+            }
+            clauses.append("(" + chunkClauses.joined(separator: " OR ") + ")")
         }
 
-        for tag in Self.deduplicatedPreservingOrder(parsed.includeTags.map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }.filter { !$0.isEmpty }) {
+        for tag in Self.deduplicatedPreservingOrder(requiredTags) where !tag.isEmpty {
             clauses.append("p.id IN (SELECT photo_id FROM photo_tags WHERE tag_lower = ?)")
             bindings.append(.text(tag))
         }
-
-        let allExcludeTags = Self.deduplicatedPreservingOrder(
-            (filterExcludeTags + parsed.excludeTags)
-                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
-                .filter { !$0.isEmpty }
-        )
-        for chunk in Self.chunked(allExcludeTags, size: Self.inClauseChunkSize) {
+        for chunk in Self.chunked(Self.deduplicatedPreservingOrder(excludedTags.filter { !$0.isEmpty }), size: Self.inClauseChunkSize) {
             let placeholders = Self.placeholders(count: chunk.count)
             clauses.append("NOT EXISTS (SELECT 1 FROM photo_tags pt WHERE pt.photo_id = p.id AND pt.tag_lower IN (\(placeholders)))")
             for tag in chunk { bindings.append(.text(tag)) }
         }
 
-        // 5. Album tokens (`album:"Japan"`, `-album:Archive`)
-        for albumName in parsed.includeAlbums {
-            clauses.append("""
-                EXISTS (
-                    SELECT 1 FROM album_photos ap_inc
-                    INNER JOIN albums a_inc ON a_inc.id = ap_inc.album_id
-                    WHERE ap_inc.photo_id = p.id AND LOWER(a_inc.title) LIKE ? ESCAPE '\\'
-                )
-            """)
-            bindings.append(.text("%\(Self.escapeLike(albumName.lowercased()))%"))
+        // 5. Name tokens (`album:"Japan"`, `place:kyoto`, `city:paris`, `country:japan`, `camera:`, `lens:`)
+        func addNameClauses(including: [String], excluding: [String], sql: String, placeholderCount: Int = 1) {
+            for (names, prefix) in [(including, ""), (excluding, "NOT ")] {
+                for name in names {
+                    clauses.append("\(prefix)(\(sql))")
+                    let pattern = SQLBinding.text("%\(Self.escapeLike(Self.foldCase(name)))%")
+                    bindings.append(contentsOf: repeatElement(pattern, count: placeholderCount))
+                }
+            }
         }
-        for albumName in parsed.excludeAlbums {
-            clauses.append("""
-                NOT EXISTS (
-                    SELECT 1 FROM album_photos ap_exc
-                    INNER JOIN albums a_exc ON a_exc.id = ap_exc.album_id
-                    WHERE ap_exc.photo_id = p.id AND LOWER(a_exc.title) LIKE ? ESCAPE '\\'
-                )
-            """)
-            bindings.append(.text("%\(Self.escapeLike(albumName.lowercased()))%"))
+        func matches(_ columns: String...) -> String {
+            columns.map { "fold_case(\($0)) LIKE ? ESCAPE '\\'" }.joined(separator: " OR ")
         }
-
-        // 5b. Place tokens (`place:kyoto`, `city:paris`, `country:japan`)
-        for place in parsed.includePlaces {
-            let pattern = "%\(Self.escapeLike(place.lowercased()))%"
-            clauses.append("(LOWER(p.place_name) LIKE ? ESCAPE '\\' OR LOWER(p.place_city) LIKE ? ESCAPE '\\' OR LOWER(p.place_region) LIKE ? ESCAPE '\\' OR LOWER(p.place_country) LIKE ? ESCAPE '\\')")
-            bindings.append(contentsOf: [.text(pattern), .text(pattern), .text(pattern), .text(pattern)])
-        }
-        for place in parsed.excludePlaces {
-            let pattern = "%\(Self.escapeLike(place.lowercased()))%"
-            clauses.append("NOT (LOWER(p.place_name) LIKE ? ESCAPE '\\' OR LOWER(p.place_city) LIKE ? ESCAPE '\\' OR LOWER(p.place_region) LIKE ? ESCAPE '\\' OR LOWER(p.place_country) LIKE ? ESCAPE '\\')")
-            bindings.append(contentsOf: [.text(pattern), .text(pattern), .text(pattern), .text(pattern)])
-        }
-        for city in parsed.includeCities {
-            let pattern = "%\(Self.escapeLike(city.lowercased()))%"
-            clauses.append("(LOWER(p.place_city) LIKE ? ESCAPE '\\' OR LOWER(p.place_name) LIKE ? ESCAPE '\\')")
-            bindings.append(contentsOf: [.text(pattern), .text(pattern)])
-        }
-        for city in parsed.excludeCities {
-            let pattern = "%\(Self.escapeLike(city.lowercased()))%"
-            clauses.append("NOT (LOWER(p.place_city) LIKE ? ESCAPE '\\' OR LOWER(p.place_name) LIKE ? ESCAPE '\\')")
-            bindings.append(contentsOf: [.text(pattern), .text(pattern)])
-        }
-        for country in parsed.includeCountries {
-            let pattern = "%\(Self.escapeLike(country.lowercased()))%"
-            clauses.append("LOWER(p.place_country) LIKE ? ESCAPE '\\'")
-            bindings.append(.text(pattern))
-        }
-        for country in parsed.excludeCountries {
-            let pattern = "%\(Self.escapeLike(country.lowercased()))%"
-            clauses.append("LOWER(p.place_country) NOT LIKE ? ESCAPE '\\'")
-            bindings.append(.text(pattern))
-        }
+        addNameClauses(including: parsed.includeAlbums, excluding: parsed.excludeAlbums, sql: """
+            p.id IN (
+                SELECT ap.photo_id FROM albums a
+                INNER JOIN album_photos ap ON ap.album_id = a.id
+                WHERE \(matches("a.title"))
+            )
+        """)
+        addNameClauses(
+            including: parsed.includePlaces, excluding: parsed.excludePlaces,
+            sql: matches("p.place_name", "p.place_city", "p.place_region", "p.place_country"), placeholderCount: 4
+        )
+        addNameClauses(
+            including: parsed.includeCities, excluding: parsed.excludeCities,
+            sql: matches("p.place_city", "p.place_name"), placeholderCount: 2
+        )
+        addNameClauses(including: parsed.includeCountries, excluding: parsed.excludeCountries, sql: matches("p.place_country"))
+        addNameClauses(
+            including: parsed.includeCameras, excluding: parsed.excludeCameras,
+            sql: "p.exif_has = 1 AND \(matches("p.exif_camera"))"
+        )
+        addNameClauses(
+            including: parsed.includeLenses, excluding: parsed.excludeLenses,
+            sql: "p.exif_has = 1 AND \(matches("p.exif_lens"))"
+        )
 
         // 6. Standard FilterBar facets
-        let effectiveMedia = parsed.media ?? filter.media
-        switch effectiveMedia {
-        case .all: break
-        case .photos: clauses.append("p.media = 'photo'")
-        case .videos: clauses.append("p.media = 'video'")
+        for media in [filter.media, parsed.media] {
+            switch media {
+            case .all, nil: break
+            case .photos: clauses.append("p.media = 'photo'")
+            case .videos: clauses.append("p.media = 'video'")
+            }
         }
 
-        let effectiveGeo: Bool? = parsed.hasGeo ?? {
-            switch filter.geo {
-            case .any: return nil
-            case .tagged: return true
-            case .untagged: return false
-            }
-        }()
-        if let effectiveGeo {
+        let filterGeo: Bool? = switch filter.geo {
+        case .any: nil
+        case .tagged: true
+        case .untagged: false
+        }
+        for hasGeo in Set([filterGeo, parsed.hasGeo].compactMap { $0 }) {
             clauses.append("p.has_geo = ?")
-            bindings.append(.int(effectiveGeo ? 1 : 0))
+            bindings.append(.int(hasGeo ? 1 : 0))
         }
 
         switch filter.privacy {
@@ -2330,7 +2378,7 @@ public actor LibraryIndex {
         }
         if let uploadedFrom = filter.uploadedFrom {
             clauses.append("p.date_uploaded >= ?")
-            bindings.append(.double(uploadedFrom.timeIntervalSince1970))
+            bindings.append(.double(uploadedFrom.startOfDay.timeIntervalSince1970))
         }
         if let uploadedTo = filter.uploadedTo {
             clauses.append("p.date_uploaded <= ?")
@@ -2374,36 +2422,32 @@ public actor LibraryIndex {
             clauses.append("p.vision_has = ?")
             bindings.append(.int(hasVision ? 1 : 0))
         }
-        if let aspect = parsed.aspect {
+        func sql(for aspect: ParsedSearchQuery.Aspect) -> String {
             switch aspect {
-            case .portrait:
-                clauses.append("p.original_width IS NOT NULL AND p.original_height IS NOT NULL AND p.original_height > p.original_width")
-            case .landscape:
-                clauses.append("p.original_width IS NOT NULL AND p.original_height IS NOT NULL AND p.original_width > p.original_height")
-            case .square:
-                clauses.append("p.original_width IS NOT NULL AND p.original_height IS NOT NULL AND ABS(p.original_width - p.original_height) <= MAX(p.original_width, p.original_height) * 0.05")
-            case .panorama:
-                clauses.append("p.original_width IS NOT NULL AND p.original_height IS NOT NULL AND p.original_width >= p.original_height * 2")
+            case .portrait: return "p.original_height > p.original_width"
+            case .landscape: return "p.original_width > p.original_height"
+            case .square: return "ABS(p.original_width - p.original_height) <= MAX(p.original_width, p.original_height) * 0.05"
+            case .panorama: return "p.original_width >= p.original_height * 2"
             }
         }
+        for aspect in parsed.includeAspects { clauses.append(sql(for: aspect)) }
+        for aspect in parsed.excludeAspects { clauses.append(Self.negated(sql(for: aspect))) }
 
-        if let camera = parsed.camera {
-            clauses.append("p.exif_has = 1 AND LOWER(p.exif_camera) LIKE ? ESCAPE '\\'")
-            bindings.append(.text("%\(Self.escapeLike(camera.lowercased()))%"))
+        for (filters, column) in [
+            (parsed.focalLength, "p.exif_focal"),
+            (parsed.aperture, "p.exif_aperture"),
+            (parsed.iso, "p.exif_iso"),
+            (parsed.year, "p.date_taken_year"),
+            (parsed.views, "p.views"),
+            (parsed.faves, "p.faves"),
+            (parsed.comments, "p.comments"),
+            (parsed.width, "p.original_width"),
+            (parsed.height, "p.original_height"),
+        ] {
+            for filter in filters {
+                clauses.append(Self.numericClause(filter, column: column, bindings: &bindings))
+            }
         }
-        if let lens = parsed.lens {
-            clauses.append("p.exif_has = 1 AND LOWER(p.exif_lens) LIKE ? ESCAPE '\\'")
-            bindings.append(.text("%\(Self.escapeLike(lens.lowercased()))%"))
-        }
-        Self.appendNumericClause(parsed.focalLength, column: "p.exif_focal", clauses: &clauses, bindings: &bindings)
-        Self.appendNumericClause(parsed.aperture, column: "p.exif_aperture", clauses: &clauses, bindings: &bindings)
-        Self.appendNumericClause(parsed.iso, column: "p.exif_iso", clauses: &clauses, bindings: &bindings)
-        Self.appendNumericClause(parsed.year, column: "p.date_taken_year", clauses: &clauses, bindings: &bindings)
-        Self.appendNumericClause(parsed.views, column: "p.views", clauses: &clauses, bindings: &bindings)
-        Self.appendNumericClause(parsed.faves, column: "p.faves", clauses: &clauses, bindings: &bindings)
-        Self.appendNumericClause(parsed.comments, column: "p.comments", clauses: &clauses, bindings: &bindings)
-        Self.appendNumericClause(parsed.width, column: "p.original_width", clauses: &clauses, bindings: &bindings)
-        Self.appendNumericClause(parsed.height, column: "p.original_height", clauses: &clauses, bindings: &bindings)
 
         // 8. Ordering (NULLs naturally sort last in DESC; NULLS LAST on ASC allows clean index-friendly plans)
         let orderSQL: String
@@ -2697,33 +2741,27 @@ public actor LibraryIndex {
         return items.filter { seen.insert($0).inserted }
     }
 
-    private static func appendNumericClause(
-        _ filter: NumericFilter?,
-        column: String,
-        clauses: inout [String],
-        bindings: inout [SQLBinding]
-    ) {
-        guard let filter else { return }
+    /// SQL that is true whenever `condition` isn't, including when unknown values make it NULL.
+    private static func negated(_ condition: String) -> String {
+        "NOT COALESCE((\(condition)), 0)"
+    }
+
+    private static func numericClause(_ filter: NumericFilter, column: String, bindings: inout [SQLBinding]) -> String {
+        func compare(_ sqlOperator: String, _ value: Double) -> String {
+            bindings.append(.double(value))
+            return "\(column) \(sqlOperator) ?"
+        }
         switch filter {
-        case let .equal(v):
-            clauses.append("\(column) = ?")
-            bindings.append(.double(v))
-        case let .greaterThan(v):
-            clauses.append("\(column) > ?")
-            bindings.append(.double(v))
-        case let .greaterOrEqual(v):
-            clauses.append("\(column) >= ?")
-            bindings.append(.double(v))
-        case let .lessThan(v):
-            clauses.append("\(column) < ?")
-            bindings.append(.double(v))
-        case let .lessOrEqual(v):
-            clauses.append("\(column) <= ?")
-            bindings.append(.double(v))
+        case let .equal(v): return compare("=", v)
+        case let .greaterThan(v): return compare(">", v)
+        case let .greaterOrEqual(v): return compare(">=", v)
+        case let .lessThan(v): return compare("<", v)
+        case let .lessOrEqual(v): return compare("<=", v)
         case let .range(low, high):
-            clauses.append("\(column) BETWEEN ? AND ?")
-            bindings.append(.double(low))
-            bindings.append(.double(high))
+            bindings.append(contentsOf: [.double(low), .double(high)])
+            return "\(column) BETWEEN ? AND ?"
+        case let .not(inner):
+            return negated(numericClause(inner, column: column, bindings: &bindings))
         }
     }
 
