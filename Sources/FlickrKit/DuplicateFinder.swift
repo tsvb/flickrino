@@ -57,38 +57,167 @@ public enum DuplicateSensitivity: String, CaseIterable, Codable, Sendable, Ident
     }
 }
 
-/// A cluster of exact duplicates, visually identical re-uploads, or near-identical burst frames.
+/// Why two photos were matched. Every photo offered for deletion needs one of these to the kept photo.
+public struct DuplicateLink: Equatable, Sendable {
+    public enum Basis: Equatable, Sendable {
+        case timeTitleAndSize
+        case titleAndSize
+        case appearance
+        /// Separate frames taken this many seconds apart.
+        case burst(seconds: Int)
+    }
+
+    public var basis: Basis
+    /// L2 distance between the two fingerprints (0 = identical), or `nil` when either has none yet.
+    public var distance: Float?
+
+    public init(basis: Basis, distance: Float? = nil) {
+        self.basis = basis
+        self.distance = distance
+    }
+
+    public var kind: DuplicateKind {
+        switch basis {
+        case .timeTitleAndSize, .titleAndSize: return .exactMetadata
+        case .appearance: return .visualDuplicate
+        case .burst: return .burst
+        }
+    }
+
+    /// Higher is weaker evidence that the two photos are the same picture.
+    fileprivate var weakness: Int {
+        switch basis {
+        case .timeTitleAndSize: return 0
+        case .titleAndSize: return 1
+        case .appearance: return 2
+        case .burst: return 3
+        }
+    }
+}
+
+/// A photo to keep plus the copies, or the other burst frames, that match it directly.
 public struct DuplicateGroup: Identifiable, Equatable, Sendable {
+    /// What can be said about a group once a photo to keep is chosen, judged by its weakest match.
+    public struct Match: Equatable, Sendable {
+        public var kind: DuplicateKind
+        public var reason: String
+        public var maxVisualDistance: Float?
+        /// False when some match rests on title, time, or size alone.
+        public var isVisuallyVerified: Bool
+
+        public var similarityPercent: Int? { maxVisualDistance.flatMap(DuplicateGroup.similarityPercent) }
+    }
+
     public var id: String
     public var kind: DuplicateKind
     /// Photos ordered best-recommended-keeper first.
     public var photos: [Photo]
     public var recommendedKeeperID: String
-    /// Smallest L2 visual feature distance observed between any pair in the group (0 = identical).
-    public var minVisualDistance: Float?
+    /// Largest fingerprint distance between the recommended keeper and any other photo (0 = identical).
+    public var maxVisualDistance: Float?
     public var reason: String
+    /// Direct matches between members, by photo ID in both directions.
+    public var links: [String: [String: DuplicateLink]]
 
     public init(
         id: String,
         kind: DuplicateKind,
         photos: [Photo],
         recommendedKeeperID: String,
-        minVisualDistance: Float? = nil,
-        reason: String
+        maxVisualDistance: Float? = nil,
+        reason: String,
+        links: [String: [String: DuplicateLink]] = [:]
     ) {
         self.id = id
         self.kind = kind
         self.photos = photos
         self.recommendedKeeperID = recommendedKeeperID
-        self.minVisualDistance = minVisualDistance
+        self.maxVisualDistance = maxVisualDistance
         self.reason = reason
+        self.links = links
     }
 
-    /// Human-readable similarity percentage derived from normalized L2 distance (`0...sqrt(2)`).
-    public var similarityPercent: Int? {
-        guard let d = minVisualDistance, d.isFinite else { return nil }
+    /// Builds a group around `photos[0]`. Returns `nil` when nothing matches it.
+    init?(keeperFirst photos: [Photo], links: [String: [String: DuplicateLink]]) {
+        guard let keeper = photos.first else { return nil }
+        self.init(
+            id: photos.map(\.id).sorted().joined(separator: "|"),
+            kind: .burst,
+            photos: photos,
+            recommendedKeeperID: keeper.id,
+            reason: "",
+            links: links
+        )
+        guard let match = match(keeping: keeper.id) else { return nil }
+        kind = match.kind
+        reason = match.reason
+        maxVisualDistance = match.maxVisualDistance
+    }
+
+    /// The photos that may be removed when `keeperID` is kept: only those that match it directly.
+    /// A copy of a copy can be a different picture.
+    public func removable(keeping keeperID: String) -> [Photo] {
+        let direct = links[keeperID] ?? [:]
+        return photos.filter { $0.id != keeperID && direct[$0.id] != nil }
+    }
+
+    public func match(keeping keeperID: String) -> Match? {
+        let direct = links[keeperID] ?? [:]
+        let used = photos.compactMap { $0.id == keeperID ? nil : direct[$0.id] }
+        guard let weakest = used.max(by: { $0.weakness < $1.weakness }) else { return nil }
+
+        let distances = used.compactMap(\.distance)
+        let maxDistance = distances.max()
+        let reason: String
+        switch weakest.basis {
+        case .timeTitleAndSize:
+            reason = "Same capture time, title & resolution"
+        case .titleAndSize:
+            reason = "Same title & resolution"
+        case .appearance:
+            let percent = maxDistance.flatMap(Self.similarityPercent) ?? 0
+            reason = used.count == 1 ? "\(percent)% visual match" : "At least \(percent)% visual match"
+        case .burst:
+            let seconds = used.map { link -> Int in
+                if case let .burst(seconds) = link.basis { return seconds }
+                return 0
+            }.max() ?? 0
+            reason = seconds == 0
+                ? "\(used.count + 1) frames taken in the same second"
+                : "\(used.count + 1) frames taken within \(seconds)s of the kept one"
+        }
+        return Match(
+            kind: weakest.kind,
+            reason: reason,
+            maxVisualDistance: maxDistance,
+            isVisuallyVerified: distances.count == used.count
+        )
+    }
+
+    /// The group that is left once `ids` are gone, or `nil` when no two remaining photos match.
+    /// Keeps this group's ID.
+    public func removing(_ ids: Set<String>) -> DuplicateGroup? {
+        let remaining = photos.filter { !ids.contains($0.id) }
+        var rest = self
+        rest.photos = remaining
+        for keeper in remaining {
+            let matches = rest.removable(keeping: keeper.id)
+            if !matches.isEmpty {
+                rest = DuplicateGroup(keeperFirst: [keeper] + matches, links: links) ?? rest
+                rest.id = id
+                return rest
+            }
+        }
+        return nil
+    }
+
+    /// Human-readable similarity percentage of the weakest match to the recommended keeper.
+    public var similarityPercent: Int? { maxVisualDistance.flatMap(Self.similarityPercent) }
+
+    private static func similarityPercent(_ distance: Float) -> Int? {
+        guard distance.isFinite else { return nil }
         // For L2-normalized vectors, cosine similarity = 1 - d^2 / 2.
-        let cosSim = max(0, min(1, 1.0 - (d * d) / 2.0))
+        let cosSim = max(0, min(1, 1.0 - (distance * distance) / 2.0))
         return Int((cosSim * 100.0).rounded())
     }
 }
@@ -305,307 +434,212 @@ public enum DuplicateFinder {
     }
 
     /// Finds exact metadata duplicates, visually identical re-uploads, and near-identical bursts.
+    ///
+    /// Matches are never chained: every photo in a group matches its keeper directly, because the
+    /// rest of the group is what gets offered for permanent deletion.
     public static func findGroups(
-        photos: [Photo],
+        photos allPhotos: [Photo],
         embeddings: [String: [Float]] = [:],
         albumCounts: [String: Int] = [:],
         options: Options = Options()
     ) -> [DuplicateGroup] {
+        // The same photo listed twice must never look like its own duplicate.
+        var indexByID: [String: Int] = [:]
+        indexByID.reserveCapacity(allPhotos.count)
+        var photos: [Photo] = []
+        photos.reserveCapacity(allPhotos.count)
+        for photo in allPhotos where indexByID[photo.id] == nil {
+            indexByID[photo.id] = photos.count
+            photos.append(photo)
+        }
         guard photos.count >= 2 else { return [] }
 
         let count = photos.count
-        var parent = Array(0..<count)
-        func find(_ x: Int) -> Int {
-            var r = x
-            while parent[r] != r { r = parent[r] }
-            var curr = x
-            while parent[curr] != r {
-                let next = parent[curr]
-                parent[curr] = r
-                curr = next
-            }
-            return r
-        }
-        func union(_ a: Int, _ b: Int) {
-            let ra = find(a)
-            let rb = find(b)
-            if ra != rb { parent[rb] = ra }
-        }
-
-        // Track strongest match reason and minimum visual distance per unordered pair.
-        struct PairEvidence {
-            var isExactMetadata = false
-            var isVisualDuplicate = false
-            var isBurst = false
-            var distance: Float?
-            var reason: String
-        }
-        var pairEdges: [(Int, Int, PairEvidence)] = []
-
         let normalizedTitles = photos.map { normalizeTitle($0.title) }
+        let vectors: [[Float]?] = photos.map { photo in
+            guard let vector = embeddings[photo.id], !vector.isEmpty, vector.allSatisfy(\.isFinite) else { return nil }
+            return vector
+        }
+        let burstWindow = options.burstWindowSeconds.isFinite ? max(0, options.burstWindowSeconds) : 0
 
-        // 1. Metadata exact duplicate pass (O(N) bucketed by capture second and normalized title)
         var byTakenSecond: [Int64: [Int]] = [:]
         var byNormalizedTitle: [String: [Int]] = [:]
-
         for i in 0..<count {
-            if let taken = photos[i].dateTaken {
-                let sec = Int64(taken.timeIntervalSince1970.rounded())
-                byTakenSecond[sec, default: []].append(i)
+            if let second = takenSecond(photos[i]) {
+                byTakenSecond[second, default: []].append(i)
             }
-            let title = normalizedTitles[i]
-            if !title.isEmpty {
-                byNormalizedTitle[title, default: []].append(i)
+            if !normalizedTitles[i].isEmpty {
+                byNormalizedTitle[normalizedTitles[i], default: []].append(i)
             }
         }
 
+        // More photos than this in one second means a stamped or stripped clock, not a camera.
         let maxTakenSecondBucket = 100
-        let maxDenseTitleSubBucket = 25
+        let maxTitleBucket = 25
 
+        func classify(_ i: Int, _ j: Int) -> DuplicateLink? {
+            let a = photos[i]
+            let b = photos[j]
+            var distance: Float?
+            if let va = vectors[i], let vb = vectors[j], va.count == vb.count {
+                distance = VisualFeatureExtractor.distance(va, vb)
+            }
+            let looksSame = distance.map { $0 <= options.sensitivity.visualDuplicateMaxDistance }
+            let sameSize = hasMatchingDimensions(a, b)
+            let sameTitle = !normalizedTitles[i].isEmpty
+                && normalizedTitles[i] == normalizedTitles[j]
+                && !isNumberedSeries(a.title, b.title)
+            var secondsApart: Int64?
+            if let ta = takenSecond(a), let tb = takenSecond(b) { secondsApart = abs(ta - tb) }
+
+            if sameTitle, sameSize, looksSame ?? true {
+                if secondsApart == 0 { return DuplicateLink(basis: .timeTitleAndSize, distance: distance) }
+                // Cameras reuse names like IMG_0001, so two known, different dates need a visual match.
+                if secondsApart == nil { return DuplicateLink(basis: .titleAndSize, distance: distance) }
+            }
+
+            // Shots taken seconds apart are different frames, however alike they look.
+            let isNearInTime = secondsApart.map { TimeInterval($0) <= burstWindow } ?? false
+            if looksSame == true, !(isNearInTime && secondsApart != 0) {
+                return DuplicateLink(basis: .appearance, distance: distance)
+            }
+
+            guard options.includeBursts, isNearInTime, let secondsApart else { return nil }
+            let link = DuplicateLink(basis: .burst(seconds: Int(secondsApart)), distance: distance)
+            if let distance {
+                return distance <= options.sensitivity.burstVisualMaxDistance ? link : nil
+            }
+            // Without fingerprints, only group very tight bursts from what looks like one camera.
+            guard secondsApart <= 2, sameSize || (secondsApart == 0 && sameTitle) else { return nil }
+            if secondsApart == 0, let second = takenSecond(a),
+               byTakenSecond[second, default: []].count > maxTakenSecondBucket {
+                return nil
+            }
+            return link
+        }
+
+        // Every way of proposing a pair goes through `classify`, so a pair gets the same verdict from all of them.
+        var links: [UInt64: DuplicateLink] = [:]
+        func consider(_ x: Int, _ y: Int) {
+            let i = min(x, y)
+            let j = max(x, y)
+            let key = UInt64(i) << 32 | UInt64(j)
+            guard links[key] == nil, let link = classify(i, j) else { return }
+            links[key] = link
+        }
+        func considerAllPairs(in indices: [Int]) {
+            for a in 0..<indices.count {
+                for b in (a + 1)..<max(a + 1, indices.count) {
+                    consider(indices[a], indices[b])
+                }
+            }
+        }
+
+        // 1. Metadata passes, bucketed by capture second and by title to stay close to O(N)
         for (_, indices) in byTakenSecond where indices.count >= 2 {
-            if indices.count > maxTakenSecondBucket {
-                // Dense timestamp bucket (e.g. bulk-imported/stripped clock): sub-bucket by normalized title
-                // to catch true duplicates without O(K^2) fan-out.
-                var subByTitle: [String: [Int]] = [:]
-                for idx in indices {
-                    let t = normalizedTitles[idx]
-                    if !t.isEmpty {
-                        subByTitle[t, default: []].append(idx)
-                    }
-                }
-                for (_, subIndices) in subByTitle where subIndices.count >= 2 && subIndices.count <= maxDenseTitleSubBucket {
-                    for aIdx in 0..<subIndices.count {
-                        for bIdx in (aIdx + 1)..<subIndices.count {
-                            let i = subIndices[aIdx]
-                            let j = subIndices[bIdx]
-                            if find(i) == find(j) { continue }
-                            let p1 = photos[i]
-                            let p2 = photos[j]
-                            let sameDims = hasMatchingDimensions(p1, p2)
-                            let embDist = embeddingDistance(p1.id, p2.id, in: embeddings)
-                            if let d = embDist, d > 0.72 { continue }
-                            union(i, j)
-                            pairEdges.append((i, j, PairEvidence(
-                                isExactMetadata: true,
-                                distance: embDist,
-                                reason: sameDims
-                                    ? "Identical capture time, title & resolution"
-                                    : "Identical capture time & title"
-                            )))
-                        }
-                    }
-                }
-                continue
-            }
-
-            let skipMerged = indices.count > 24
-            for aIdx in 0..<indices.count {
-                for bIdx in (aIdx + 1)..<indices.count {
-                    let i = indices[aIdx]
-                    let j = indices[bIdx]
-                    if skipMerged && find(i) == find(j) { continue }
-                    let p1 = photos[i]
-                    let p2 = photos[j]
-
-                    let sameDims = hasMatchingDimensions(p1, p2)
-                    let sameTitle = !normalizedTitles[i].isEmpty && normalizedTitles[i] == normalizedTitles[j]
-                    let embDist = embeddingDistance(p1.id, p2.id, in: embeddings)
-
-                    // If embeddings exist and strongly disagree (> 0.72), same-second shots from two
-                    // different cameras or rapid panning aren't duplicates.
-                    if let d = embDist, d > 0.72 { continue }
-
-                    if sameDims || sameTitle {
-                        union(i, j)
-                        let detail: String
-                        if sameTitle && sameDims {
-                            detail = "Identical capture time, title & resolution"
-                        } else if sameDims {
-                            detail = "Identical capture time & resolution"
-                        } else {
-                            detail = "Identical capture time & title"
-                        }
-                        pairEdges.append((i, j, PairEvidence(
-                            isExactMetadata: true,
-                            distance: embDist,
-                            reason: detail
-                        )))
-                    }
+            if indices.count <= maxTakenSecondBucket {
+                considerAllPairs(in: indices)
+            } else {
+                for (_, sameTitle) in Dictionary(grouping: indices, by: { normalizedTitles[$0] })
+                    where sameTitle.count >= 2 && sameTitle.count <= maxTitleBucket {
+                    considerAllPairs(in: sameTitle)
                 }
             }
         }
-
-        // Same non-generic normalized title + identical dimensions (catches re-uploads whose dates shifted or stripped)
-        for (_, indices) in byNormalizedTitle where indices.count >= 2 && indices.count <= 25 {
-            for aIdx in 0..<indices.count {
-                for bIdx in (aIdx + 1)..<indices.count {
-                    let i = indices[aIdx]
-                    let j = indices[bIdx]
-                    let p1 = photos[i]
-                    let p2 = photos[j]
-                    guard hasMatchingDimensions(p1, p2) else { continue }
-                    let embDist = embeddingDistance(p1.id, p2.id, in: embeddings)
-                    if let d = embDist, d > options.sensitivity.visualDuplicateMaxDistance + 0.12 {
-                        continue
-                    }
-                    union(i, j)
-                    pairEdges.append((i, j, PairEvidence(
-                        isExactMetadata: true,
-                        distance: embDist,
-                        reason: "Identical title & resolution"
-                    )))
-                }
-            }
+        for (_, indices) in byNormalizedTitle where indices.count >= 2 && indices.count <= maxTitleBucket {
+            considerAllPairs(in: indices)
         }
 
-        // 2. Burst pass (tight chronological window, visually verified when embeddings are present)
-        if options.includeBursts && options.burstWindowSeconds.isFinite && options.burstWindowSeconds > 0 {
-            let datedIndices = (0..<count)
+        // 2. Burst pass (tight chronological window)
+        if options.includeBursts && burstWindow > 0 {
+            let dated = (0..<count)
                 .filter { photos[$0].dateTaken != nil }
                 .sorted { photos[$0].dateTaken! < photos[$1].dateTaken! }
-
             let maxBurstFanOut = 32
-            for idx in 0..<datedIndices.count {
-                let i = datedIndices[idx]
-                let t1 = photos[i].dateTaken!
-                var nextIdx = idx + 1
-                let maxNext = min(datedIndices.count, idx + 1 + maxBurstFanOut)
-                while nextIdx < maxNext {
-                    let j = datedIndices[nextIdx]
-                    let t2 = photos[j].dateTaken!
-                    let dt = t2.timeIntervalSince(t1)
-                    if dt > options.burstWindowSeconds { break }
-
-                    let embDist = embeddingDistance(photos[i].id, photos[j].id, in: embeddings)
-                    if let d = embDist {
-                        if d <= options.sensitivity.visualDuplicateMaxDistance {
-                            union(i, j)
-                            pairEdges.append((i, j, PairEvidence(
-                                isVisualDuplicate: true,
-                                isBurst: true,
-                                distance: d,
-                                reason: "Near-identical frames within \(Int(max(1, dt.rounded())))s"
-                            )))
-                        } else if d <= options.sensitivity.burstVisualMaxDistance {
-                            union(i, j)
-                            pairEdges.append((i, j, PairEvidence(
-                                isBurst: true,
-                                distance: d,
-                                reason: "Burst sequence within \(Int(max(1, dt.rounded())))s"
-                            )))
-                        }
-                    } else if dt <= min(2.0, options.burstWindowSeconds) && hasMatchingDimensions(photos[i], photos[j]) {
-                        // Without visual embeddings yet, only group very tight bursts (<= 2s) of identical dimensions.
-                        union(i, j)
-                        pairEdges.append((i, j, PairEvidence(
-                            isBurst: true,
-                            distance: nil,
-                            reason: "Rapid burst within \(Int(max(1, dt.rounded())))s"
-                        )))
-                    }
-                    nextIdx += 1
+            for position in dated.indices {
+                let start = photos[dated[position]].dateTaken!
+                for next in dated[(position + 1)...].prefix(maxBurstFanOut) {
+                    guard photos[next].dateTaken!.timeIntervalSince(start) <= burstWindow else { break }
+                    consider(dated[position], next)
                 }
             }
         }
 
-        // 3. Visual similarity pass across all embedded photos (catches re-uploads with different names/dates/resolutions)
+        // 3. Visual pass across all fingerprints (catches re-uploads with different names, dates, or resolutions)
         var embeddedByDim: [Int: [Int]] = [:]
-        for idx in 0..<count {
-            if let vec = embeddings[photos[idx].id], !vec.isEmpty, vec.allSatisfy(\.isFinite) {
-                embeddedByDim[vec.count, default: []].append(idx)
-            }
+        for index in 0..<count {
+            if let vector = vectors[index] { embeddedByDim[vector.count, default: []].append(index) }
         }
-        let dupThreshold = options.sensitivity.visualDuplicateMaxDistance
-
-        for (dim, groupIndices) in embeddedByDim.sorted(by: { $0.key < $1.key }) where groupIndices.count >= 2 {
-            let visualHits: [(Int, Int, Float)]
-            if groupIndices.count < 64 {
-                var hits: [(Int, Int, Float)] = []
-                let vecs = groupIndices.map { embeddings[photos[$0].id]! }
-                for a in 0..<groupIndices.count {
-                    let va = vecs[a]
-                    for b in (a + 1)..<groupIndices.count {
-                        let dist = VisualFeatureExtractor.distance(va, vecs[b])
-                        if dist <= dupThreshold {
-                            hits.append((groupIndices[a], groupIndices[b], dist))
-                        }
-                    }
-                }
-                visualHits = hits
+        for (dim, indices) in embeddedByDim where indices.count >= 2 {
+            if indices.count < 64 {
+                considerAllPairs(in: indices)
             } else {
-                visualHits = findVisualPairsBLAS(
-                    photoIndices: groupIndices,
+                for (i, j, _) in findVisualPairsBLAS(
+                    photoIndices: indices,
                     dim: dim,
                     photos: photos,
                     embeddings: embeddings,
-                    dupThreshold: dupThreshold
-                )
-            }
-
-            for (i, j, dist) in visualHits {
-                union(i, j)
-                let pct = Int((max(0, min(1, 1.0 - (dist * dist) / 2.0)) * 100).rounded())
-                pairEdges.append((i, j, PairEvidence(
-                    isVisualDuplicate: true,
-                    distance: dist,
-                    reason: "Visually identical (\(pct)% match)"
-                )))
+                    dupThreshold: options.sensitivity.visualDuplicateMaxDistance
+                ) {
+                    consider(i, j)
+                }
             }
         }
 
-        // 4. Assemble connected components and rank the recommended keeper in each group.
-        var components: [Int: [Int]] = [:]
-        for i in 0..<count {
-            components[find(i), default: []].append(i)
-        }
-
-        var edgesByRoot: [Int: [PairEvidence]] = [:]
-        for (i, _, ev) in pairEdges {
-            edgesByRoot[find(i), default: []].append(ev)
-        }
-
-        var groups: [DuplicateGroup] = []
-        for (root, memberIndices) in components where memberIndices.count >= 2 {
-            let members = memberIndices.map { photos[$0] }
-            let ranked = rankKeepers(members, albumCounts: albumCounts)
-            guard let keeper = ranked.first else { continue }
-
-            let evs = edgesByRoot[root] ?? []
-            let hasExact = evs.contains(where: \.isExactMetadata)
-            let hasVisualDup = evs.contains(where: \.isVisualDuplicate)
-            let minDist = evs.compactMap(\.distance).min()
-
-            let kind: DuplicateKind
-            if hasExact {
-                kind = .exactMetadata
-            } else if hasVisualDup {
-                kind = .visualDuplicate
+        // 4. Build groups around the best photos first, taking only direct matches of each.
+        var duplicateNeighbors: [Int: [Int]] = [:]
+        var burstNeighbors: [Int: [Int]] = [:]
+        for (key, link) in links {
+            let i = Int(key >> 32)
+            let j = Int(key & 0xFFFF_FFFF)
+            if link.kind == .burst {
+                burstNeighbors[i, default: []].append(j)
+                burstNeighbors[j, default: []].append(i)
             } else {
-                kind = .burst
+                duplicateNeighbors[i, default: []].append(j)
+                duplicateNeighbors[j, default: []].append(i)
             }
-
-            let reason: String
-            if let exactReason = evs.first(where: \.isExactMetadata)?.reason {
-                reason = exactReason
-            } else if let minDist, kind == .visualDuplicate {
-                let pct = Int((max(0, min(1, 1.0 - (minDist * minDist) / 2.0)) * 100).rounded())
-                reason = "\(pct)% visual similarity across \(ranked.count) photos"
-            } else if let burstReason = evs.first(where: \.isBurst)?.reason {
-                reason = "\(ranked.count)-shot \(burstReason.lowercased())"
-            } else {
-                reason = "\(ranked.count) similar photos"
-            }
-
-            let stableID = ranked.map(\.id).sorted().joined(separator: "|")
-            groups.append(DuplicateGroup(
-                id: stableID,
-                kind: kind,
-                photos: ranked,
-                recommendedKeeperID: keeper.id,
-                minVisualDistance: minDist,
-                reason: reason
-            ))
         }
+
+        let linked = Set(duplicateNeighbors.keys).union(burstNeighbors.keys)
+        let ranked = rankKeepers(linked.map { photos[$0] }, albumCounts: albumCounts).map { indexByID[$0.id]! }
+        var rank = [Int](repeating: .max, count: count)
+        for (position, index) in ranked.enumerated() { rank[index] = position }
+
+        // Large enough for any real set of copies, small enough to review.
+        let maxGroupSize = 200
+
+        func collectGroups(from neighbors: [Int: [Int]], unavailable: inout Set<Int>) -> [DuplicateGroup] {
+            var groups: [DuplicateGroup] = []
+            for keeper in ranked where !unavailable.contains(keeper) {
+                let matches = (neighbors[keeper] ?? [])
+                    .filter { !unavailable.contains($0) }
+                    .sorted { rank[$0] < rank[$1] }
+                    .prefix(maxGroupSize - 1)
+                guard !matches.isEmpty else { continue }
+                let members = [keeper] + matches
+                unavailable.formUnion(members)
+
+                let memberSet = Set(members)
+                var memberLinks: [String: [String: DuplicateLink]] = [:]
+                for member in members {
+                    for other in neighbors[member] ?? [] where memberSet.contains(other) {
+                        let key = UInt64(min(member, other)) << 32 | UInt64(max(member, other))
+                        memberLinks[photos[member].id, default: [:]][photos[other].id] = links[key]
+                    }
+                }
+                if let group = DuplicateGroup(keeperFirst: members.map { photos[$0] }, links: memberLinks) {
+                    groups.append(group)
+                }
+            }
+            return groups
+        }
+
+        var grouped = Set<Int>()
+        let duplicateGroups = collectGroups(from: duplicateNeighbors, unavailable: &grouped)
+        // The best copy stands in for its duplicates in a burst, so no photo is offered for deletion twice.
+        for group in duplicateGroups { grouped.remove(indexByID[group.recommendedKeeperID]!) }
+        var groups = duplicateGroups + collectGroups(from: burstNeighbors, unavailable: &grouped)
 
         // Sort groups: exact duplicates first, then visual matches, then bursts; larger groups first.
         groups.sort { lhs, rhs in
@@ -620,6 +654,30 @@ public enum DuplicateFinder {
         }
 
         return groups
+    }
+
+    /// What deleting `copies` would lose for good, because only tags and albums can be merged.
+    public struct UniqueDetails: Equatable, Sendable {
+        public var titles = 0
+        public var descriptions = 0
+        public var locations = 0
+    }
+
+    public static func uniqueDetails(in copies: [Photo], missingFrom keeper: Photo) -> UniqueDetails {
+        func text(_ value: String) -> String { value.trimmingCharacters(in: .whitespacesAndNewlines) }
+        var details = UniqueDetails()
+        for copy in copies {
+            if text(keeper.title).isEmpty, !text(copy.title).isEmpty { details.titles += 1 }
+            if !text(copy.description).isEmpty, text(copy.description) != text(keeper.description) {
+                details.descriptions += 1
+            }
+            if copy.hasLocation, !keeper.hasLocation { details.locations += 1 }
+        }
+        return details
+    }
+
+    private static func takenSecond(_ photo: Photo) -> Int64? {
+        photo.dateTaken.map { Int64($0.timeIntervalSince1970.rounded()) }
     }
 
     /// Tiled parallel `cblas_sgemm` visual similarity search over a contiguous `N × D` row-major matrix.
@@ -788,17 +846,11 @@ public enum DuplicateFinder {
     /// Normalizes a photo title or filename stem for duplicate comparison, ignoring common
     /// extensions and copy suffixes like `" (1)"` or `"_copy"` in linear time without regex backtracking.
     public static func normalizeTitle(_ raw: String) -> String {
-        let lower = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let lower = lowercasedStem(raw)
         guard !lower.isEmpty, lower != "untitled" else { return "" }
 
-        var sub: Substring = lower[...]
-        for ext in knownTitleExtensions where sub.hasSuffix(ext) {
-            sub = sub.dropLast(ext.count)
-            break
-        }
-
         // Linear-time trailing-suffix strip equivalent to `(\s*\(\d+\)|\s*[-_ ]copy(\s*\d+)?)$`.
-        sub = stripTrailingCopySuffix(sub)
+        var sub = stripTrailingCopySuffix(lower)
 
         while let first = sub.first, first.isWhitespace {
             sub = sub.dropFirst()
@@ -807,6 +859,22 @@ public enum DuplicateFinder {
             sub = sub.dropLast()
         }
         return sub.count >= 3 ? String(sub) : ""
+    }
+
+    private static func lowercasedStem(_ raw: String) -> Substring {
+        let lower = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()[...]
+        let ext = knownTitleExtensions.first { lower.hasSuffix($0) }
+        return lower.dropLast(ext?.count ?? 0)
+    }
+
+    /// True for titles like "Wedding (1)" and "Wedding (2)". Batch renaming numbers different photos
+    /// this way, so only a photo without a suffix can be the original of one with it.
+    private static func isNumberedSeries(_ a: String, _ b: String) -> Bool {
+        let stemA = lowercasedStem(a)
+        let stemB = lowercasedStem(b)
+        return stemA != stemB
+            && stripTrailingCopySuffix(stemA) != stemA
+            && stripTrailingCopySuffix(stemB) != stemB
     }
 
     private static func stripTrailingCopySuffix(_ sub: Substring) -> Substring {
@@ -900,18 +968,6 @@ public enum DuplicateFinder {
         return w1 == w2 && h1 == h2
     }
 
-    private static func embeddingDistance(_ id1: String, _ id2: String, in embeddings: [String: [Float]]) -> Float? {
-        guard let v1 = embeddings[id1],
-              let v2 = embeddings[id2],
-              !v1.isEmpty,
-              v1.count == v2.count,
-              v1.allSatisfy(\.isFinite),
-              v2.allSatisfy(\.isFinite)
-        else { return nil }
-        let d = VisualFeatureExtractor.distance(v1, v2)
-        return d.isFinite ? d : nil
-    }
-
     private static func kindPriority(_ kind: DuplicateKind) -> Int {
         switch kind {
         case .exactMetadata: return 0
@@ -995,30 +1051,25 @@ public enum UploadDuplicateChecker {
                 return (lw == rw && lh == rh) || (lw == rh && lh == rw)
             }()
 
-            if sameTime && (sameTitle || sameDims) {
-                let reason = sameTitle && sameDims
-                    ? "Matches capture time, title & resolution"
-                    : (sameTitle ? "Matches capture time & title" : "Matches capture time & resolution")
-                hits.append(UploadDuplicateMatch(photo: photo, reason: reason, isHighConfidence: true))
-            } else if sameTime {
-                hits.append(UploadDuplicateMatch(
-                    photo: photo,
-                    reason: "Same capture timestamp",
-                    isHighConfidence: true
-                ))
-            } else if sameTitle && sameDims {
-                hits.append(UploadDuplicateMatch(
-                    photo: photo,
-                    reason: "Same title & resolution",
-                    isHighConfidence: true
-                ))
-            } else if sameTitle {
-                hits.append(UploadDuplicateMatch(
-                    photo: photo,
-                    reason: "Same title already in library",
-                    isHighConfidence: false
-                ))
+            let datesDiffer = fingerprint.dateTaken != nil && photo.dateTaken != nil && !sameTime
+
+            // Capture time alone says nothing: burst frames and other cameras share it.
+            let match: (reason: String, isHighConfidence: Bool)
+            switch (sameTime, sameTitle, sameDims) {
+            case (true, true, true): match = ("Matches capture time, title & resolution", true)
+            case (true, true, false): match = ("Matches capture time & title", true)
+            case (true, false, true): match = ("Same capture time & resolution, different title", false)
+            case (false, true, true) where datesDiffer:
+                match = ("Same title & resolution, different capture time", false)
+            case (false, true, true): match = ("Same title & resolution", true)
+            case (false, true, false): match = ("Same title already in library", false)
+            case (_, false, _): continue
             }
+            hits.append(UploadDuplicateMatch(
+                photo: photo,
+                reason: match.reason,
+                isHighConfidence: match.isHighConfidence
+            ))
         }
 
         hits.sort { lhs, rhs in

@@ -176,17 +176,21 @@ struct DuplicateFinderTests {
             options: DuplicateFinder.Options(sensitivity: .balanced, burstWindowSeconds: 5.0, includeBursts: true)
         )
 
-        #expect(groups.count == 2)
+        #expect(groups.count == 3)
         let exactGroup = try #require(groups.first(where: { $0.kind == .exactMetadata }))
-        #expect(Set(exactGroup.photos.map(\.id)) == ["p1a", "p1b", "p1c"])
+        #expect(Set(exactGroup.photos.map(\.id)) == ["p1a", "p1b"])
         #expect(exactGroup.recommendedKeeperID == "p1b")
+
+        // The next frame is a different picture: it only shares a burst with the best copy.
+        let burstGroup = try #require(groups.first(where: { $0.kind == .burst }))
+        #expect(burstGroup.photos.map(\.id) == ["p1b", "p1c"])
 
         let visualGroup = try #require(groups.first(where: { $0.kind == .visualDuplicate }))
         #expect(Set(visualGroup.photos.map(\.id)) == ["p2-hi", "p2-lo"])
         #expect(visualGroup.recommendedKeeperID == "p2-hi")
         #expect((visualGroup.similarityPercent ?? 0) >= 95)
 
-        // Disabling bursts keeps p1c out of the exact duplicate group
+        // Disabling bursts leaves p1c out entirely
         let noBursts = DuplicateFinder.findGroups(
             photos: photos,
             embeddings: embeddings,
@@ -195,11 +199,157 @@ struct DuplicateFinderTests {
         )
         let exactOnly = try #require(noBursts.first(where: { $0.kind == .exactMetadata }))
         #expect(Set(exactOnly.photos.map(\.id)) == ["p1a", "p1b"])
+        #expect(!noBursts.contains { $0.photos.contains { $0.id == "p1c" } })
 
         // Title normalization strips extensions and copy suffixes
         #expect(DuplicateFinder.normalizeTitle("IMG_1001.JPG") == "img_1001")
         #expect(DuplicateFinder.normalizeTitle("IMG_1001 (2)") == "img_1001")
         #expect(DuplicateFinder.normalizeTitle("IMG_1001_copy") == "img_1001")
+    }
+
+    // MARK: - Only direct matches may be offered for deletion
+
+    /// A unit vector `degrees` away from the x-axis. 20° apart is a distance of 0.35, 40° is 0.68.
+    private func vector(_ degrees: Double) -> [Float] {
+        [Float(cos(degrees * .pi / 180)), Float(sin(degrees * .pi / 180))]
+    }
+
+    private func photo(
+        _ id: String,
+        _ title: String,
+        taken: String? = nil,
+        views: Int = 0,
+        width: Int = 6000,
+        height: Int = 4000
+    ) -> Photo {
+        Photo(id: id, title: title, views: views, dateTaken: Photo.parseDateTaken(taken), originalWidth: width, originalHeight: height)
+    }
+
+    @Test("A copy of a copy is not offered for deletion unless it matches the kept photo itself")
+    func matchesAreNotChained() throws {
+        let photos = [
+            photo("a", "Alpha", taken: "2020-01-01 10:00:00", views: 100),
+            photo("b", "Beta", taken: "2021-01-01 10:00:00", views: 40),
+            photo("c", "Gamma", taken: "2022-01-01 10:00:00"),
+        ]
+        let embeddings = ["a": vector(0), "b": vector(20), "c": vector(40)]
+
+        let groups = DuplicateFinder.findGroups(photos: photos, embeddings: embeddings)
+        #expect(groups.map { $0.photos.map(\.id) } == [["a", "b"]])
+    }
+
+    @Test("Choosing another photo to keep re-checks which copies match it")
+    func changingTheKeeperRechecksMatches() throws {
+        let photos = [
+            photo("a", "Alpha", taken: "2020-01-01 10:00:00", views: 40),
+            photo("b", "Beta", taken: "2021-01-01 10:00:00", views: 100),
+            photo("c", "Gamma", taken: "2022-01-01 10:00:00"),
+        ]
+        let embeddings = ["a": vector(0), "b": vector(10), "c": vector(30)]
+        let group = try #require(DuplicateFinder.findGroups(photos: photos, embeddings: embeddings).first)
+
+        #expect(group.recommendedKeeperID == "b")
+        #expect(group.removable(keeping: "b").map(\.id) == ["a", "c"])
+        #expect(group.removable(keeping: "a").map(\.id) == ["b"])
+        #expect(group.removable(keeping: "missing").isEmpty)
+
+        // The percentage describes the weakest match, not the strongest.
+        #expect(group.similarityPercent == 94)
+        #expect(group.match(keeping: "a")?.similarityPercent == 98)
+
+        #expect(group.removing(["a"])?.photos.map(\.id) == ["b", "c"])
+        #expect(group.removing(["b"]) == nil)
+    }
+
+    @Test("Different frames from the same second are a burst, not exact duplicates")
+    func sameSecondFramesAreABurst() throws {
+        let frames = [
+            photo("1", "IMG_0101", taken: "2024-05-01 12:00:00"),
+            photo("2", "IMG_0102", taken: "2024-05-01 12:00:00"),
+        ]
+        #expect(DuplicateFinder.findGroups(photos: frames).map(\.kind) == [.burst])
+
+        // The same title cannot override fingerprints that disagree.
+        let titled = [
+            photo("1", "Regatta", taken: "2024-05-01 12:00:00"),
+            photo("2", "Regatta", taken: "2024-05-01 12:00:00"),
+        ]
+        #expect(DuplicateFinder.findGroups(photos: titled).map(\.kind) == [.exactMetadata])
+        let apart = ["1": vector(0), "2": vector(35)]
+        #expect(DuplicateFinder.findGroups(photos: titled, embeddings: apart).map(\.kind) == [.burst])
+    }
+
+    @Test("Frames seconds apart stay a burst even when they look alike")
+    func alikeFramesStayABurst() {
+        let frames = [
+            photo("1", "Finish line", taken: "2024-05-01 12:00:00"),
+            photo("2", "Finish line", taken: "2024-05-01 12:00:03"),
+        ]
+        let embeddings = ["1": vector(0), "2": vector(2)]
+        #expect(DuplicateFinder.findGroups(photos: frames, embeddings: embeddings).map(\.kind) == [.burst])
+        let options = DuplicateFinder.Options(includeBursts: false)
+        #expect(DuplicateFinder.findGroups(photos: frames, embeddings: embeddings, options: options).isEmpty)
+    }
+
+    @Test("Reused camera file names with different capture dates need a visual match")
+    func reusedFileNames() {
+        let photos = [
+            photo("old", "IMG_0001", taken: "2015-03-01 09:00:00"),
+            photo("new", "IMG_0001", taken: "2023-08-01 18:00:00"),
+        ]
+        #expect(DuplicateFinder.findGroups(photos: photos).isEmpty)
+        #expect(DuplicateFinder.findGroups(photos: photos, embeddings: ["old": vector(0), "new": vector(30)]).isEmpty)
+        let alike = DuplicateFinder.findGroups(photos: photos, embeddings: ["old": vector(0), "new": vector(5)])
+        #expect(alike.map(\.kind) == [.visualDuplicate])
+
+        let undated = [photo("1", "Scan 7"), photo("2", "Scan 7", taken: "2023-08-01 18:00:00")]
+        let groups = DuplicateFinder.findGroups(photos: undated)
+        #expect(groups.map(\.kind) == [.exactMetadata])
+        #expect(groups.first?.match(keeping: "1")?.isVisuallyVerified == false)
+    }
+
+    @Test("Batch-numbered titles are different photos, and a photo is never its own duplicate")
+    func numberedSeriesAndRepeatedPhotos() {
+        let series = [photo("1", "Wedding (1)"), photo("2", "Wedding (2)")]
+        #expect(DuplicateFinder.findGroups(photos: series).isEmpty)
+
+        let once = photo("1", "Lake", taken: "2024-05-01 12:00:00")
+        #expect(DuplicateFinder.findGroups(photos: [once, once]).isEmpty)
+    }
+
+    @Test("Photos stamped with one bulk date are not a burst")
+    func bulkStampedDatesAreNotABurst() {
+        let photos = (0..<150).map { photo("\($0)", "Slide \($0)", taken: "1985-01-01 00:00:00") }
+        #expect(DuplicateFinder.findGroups(photos: photos).isEmpty)
+    }
+
+    @Test("Details that only the deleted copies have are counted")
+    func uniqueDetails() {
+        let keeper = Photo(id: "1", title: "Lake", description: "Morning")
+        let copies = [
+            Photo(id: "2", title: "Lake", description: "Morning"),
+            Photo(id: "3", description: "With Grandma", latitude: 45, longitude: 7),
+        ]
+        let details = DuplicateFinder.uniqueDetails(in: copies, missingFrom: keeper)
+        #expect(details.descriptions == 1 && details.locations == 1 && details.titles == 0)
+    }
+
+    @Test("The upload check needs more than a shared capture time to call a file a duplicate")
+    func uploadMatchNeedsMoreThanTime() {
+        let file = LocalUploadFingerprint(
+            url: URL(fileURLWithPath: "/tmp/IMG_0002.jpg"),
+            titleStem: "IMG_0002",
+            dateTaken: Photo.parseDateTaken("2024-05-01 12:00:00"),
+            pixelWidth: 6000,
+            pixelHeight: 4000
+        )
+        func match(_ photo: Photo) -> Bool? {
+            UploadDuplicateChecker.match(fingerprint: file, against: [photo]).first?.isHighConfidence
+        }
+        #expect(match(photo("1", "Other camera", taken: "2024-05-01 12:00:01", width: 4000, height: 3000)) == nil)
+        #expect(match(photo("1", "IMG_0001", taken: "2024-05-01 12:00:01")) == false)
+        #expect(match(photo("1", "IMG_0002", taken: "2019-05-01 12:00:00")) == false)
+        #expect(match(photo("1", "IMG_0002", taken: "2024-05-01 12:00:00")) == true)
     }
 
     // MARK: - SQLite v3 Embeddings & Pre-Upload Duplicate Detection
@@ -316,7 +466,7 @@ struct DuplicateFinderTests {
             kind: .visualDuplicate,
             photos: [],
             recommendedKeeperID: "",
-            minVisualDistance: .nan,
+            maxVisualDistance: .nan,
             reason: ""
         )
         #expect(badGroup.similarityPercent == nil)

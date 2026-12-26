@@ -58,6 +58,7 @@ struct TagManagerView: View {
     @State private var variantLookup: [String: TagVariantGroup] = [:]
     @State private var singleUseCount = 0
     @State private var tagCountsByName: [String: TagCount] = [:]
+    @State private var tagCountsByNormalizedName: [String: TagCount] = [:]
     @State private var displayedTags: [TagCount] = []
 
     // Debounced merge plan preview state
@@ -247,6 +248,7 @@ struct TagManagerView: View {
                             .foregroundStyle(.secondary)
                     }
                     .buttonStyle(.plain)
+                    .accessibilityLabel("Clear search")
                 }
             }
             .padding(.horizontal, 8)
@@ -456,6 +458,7 @@ struct TagManagerView: View {
                                             .font(.system(size: 8, weight: .bold))
                                     }
                                     .buttonStyle(.plain)
+                                    .accessibilityLabel("Deselect \(item.tag)")
                                 }
                                 .font(.callout)
                                 .padding(.horizontal, 8)
@@ -535,7 +538,7 @@ struct TagManagerView: View {
         let trimmedTarget = canonicalInput.trimmingCharacters(in: .whitespacesAndNewlines)
         let isSingle = sources.count == 1
         let existingTarget = tagCountsByName[trimmedTarget]
-            ?? model.tagCounts.first { $0.tag.caseInsensitiveCompare(trimmedTarget) == .orderedSame }
+            ?? tagCountsByNormalizedName[BulkMetadata.normalizedTag(trimmedTarget)]
         let isNoOpSingle = isSingle && !trimmedTarget.isEmpty && sources[0] == trimmedTarget
         let visibleCanonicalChoices = Array(selectedItems.prefix(Self.maxDisplayedTagChips))
         let canonicalOverflow = max(0, selectedItems.count - visibleCanonicalChoices.count)
@@ -621,7 +624,7 @@ struct TagManagerView: View {
                         .foregroundStyle(.secondary)
                 } else {
                     let mergeNote: String = {
-                        if isSingle, let existingTarget, existingTarget.tag.caseInsensitiveCompare(sources[0]) != .orderedSame {
+                        if isSingle, let existingTarget, BulkMetadata.normalizedTag(existingTarget.tag) != BulkMetadata.normalizedTag(sources[0]) {
                             return " (will merge into existing tag \u{201C}\(existingTarget.tag)\u{201D} with \(existingTarget.count) photos)"
                         }
                         return ""
@@ -736,12 +739,16 @@ struct TagManagerView: View {
         var singles = 0
         var byName: [String: TagCount] = [:]
         byName.reserveCapacity(model.tagCounts.count)
+        var byNormalizedName: [String: TagCount] = [:]
+        byNormalizedName.reserveCapacity(model.tagCounts.count)
         for item in model.tagCounts {
             if item.count == 1 { singles += 1 }
             byName[item.tag] = item
+            byNormalizedName[BulkMetadata.normalizedTag(item.tag)] = item
         }
         singleUseCount = singles
         tagCountsByName = byName
+        tagCountsByNormalizedName = byNormalizedName
     }
 
     private func rebuildVariantCaches() {

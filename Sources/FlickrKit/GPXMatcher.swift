@@ -509,15 +509,23 @@ public enum GPXMatcher {
         )
     }
 
-    /// Scans integer UTC offsets (-12h...+14h) and returns the offset (in seconds) that matches the
-    /// most photos against `track`, breaking ties in favor of `preferredOffsetSeconds`, then UTC.
+    public struct CameraOffsetSuggestion: Equatable, Sendable {
+        public let offsetSeconds: TimeInterval
+        /// Another offset matches just as many photos, so someone has to check this one.
+        public let isAmbiguous: Bool
+    }
+
+    /// Scans integer UTC offsets (-12h...+14h) for the one that matches the most photos against `track`.
+    /// `preferredOffsetSeconds` wins when it matches as many as the best. It defaults to this Mac's
+    /// offset on the day of the track, which can differ from today's because of daylight saving time.
     public static func suggestCameraUTCOffset(
         for photos: [Photo],
         track: GPXTrack,
-        preferredOffsetSeconds: TimeInterval = TimeInterval(TimeZone.current.secondsFromGMT()),
+        preferredOffsetSeconds: TimeInterval? = nil,
         maxGapSeconds: TimeInterval = 1800
-    ) -> TimeInterval? {
+    ) -> CameraOffsetSuggestion? {
         let pts = track.points
+        let preferredOffsetSeconds = preferredOffsetSeconds ?? localUTCOffset(on: track)
         guard !pts.isEmpty, maxGapSeconds.isFinite, preferredOffsetSeconds.isFinite else { return nil }
 
         let trackTimes = pts.map { $0.timestamp.timeIntervalSince1970 }
@@ -546,10 +554,7 @@ public enum GPXMatcher {
         }
         guard !photoTimes.isEmpty else { return nil }
 
-        var bestOffset: TimeInterval?
-        var bestCount = 0
-        var bestTotalDelta = Double.greatestFiniteMagnitude
-
+        var results: [(offset: TimeInterval, count: Int, totalDelta: TimeInterval)] = []
         for offset in candidates {
             var count = 0
             var totalDelta = 0.0
@@ -561,28 +566,21 @@ public enum GPXMatcher {
                     totalDelta += delta
                 }
             }
-
-            guard count > 0 else { continue }
-
-            if count > bestCount {
-                bestCount = count
-                bestTotalDelta = totalDelta
-                bestOffset = offset
-            } else if count == bestCount {
-                if totalDelta + 1.0 < bestTotalDelta {
-                    bestTotalDelta = totalDelta
-                    bestOffset = offset
-                } else if abs(totalDelta - bestTotalDelta) <= 1.0, let currentBest = bestOffset {
-                    let currentDist = abs(currentBest - preferredOffsetSeconds)
-                    let candDist = abs(offset - preferredOffsetSeconds)
-                    if candDist < currentDist {
-                        bestOffset = offset
-                    }
-                }
-            }
+            results.append((offset, count, totalDelta))
         }
 
-        return bestOffset
+        guard let bestCount = results.map(\.count).max(), bestCount > 0 else { return nil }
+        let best = results.filter { $0.count == bestCount }
+        // Distances to the nearest track point are mostly noise, so they only decide without the preferred offset.
+        guard let choice = best.first(where: { $0.offset == preferredOffsetSeconds })
+            ?? best.min(by: { $0.totalDelta < $1.totalDelta })
+        else { return nil }
+        return CameraOffsetSuggestion(offsetSeconds: choice.offset, isAmbiguous: best.count > 1)
+    }
+
+    /// This Mac's UTC offset, in seconds, on the day `track` was recorded.
+    public static func localUTCOffset(on track: GPXTrack, timeZone: TimeZone = .current) -> TimeInterval {
+        TimeInterval(timeZone.secondsFromGMT(for: track.startDate ?? Date()))
     }
 
     private static func nearestMatchDelta(

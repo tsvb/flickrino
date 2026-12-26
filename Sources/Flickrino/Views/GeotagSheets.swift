@@ -62,6 +62,7 @@ struct LocationPickerSheet: View {
                                 .foregroundStyle(.secondary)
                         }
                         .buttonStyle(.plain)
+                        .accessibilityLabel("Clear search")
                     }
                 }
                 .padding(.horizontal, 8)
@@ -310,7 +311,8 @@ struct GPXImportSheet: View {
     @Environment(AppModel.self) private var model
     @Environment(\.dismiss) private var dismiss
 
-    let targetPhotos: [Photo]
+    /// `nil` matches every photo without a location that was taken around the track's dates.
+    let targetPhotos: [Photo]?
 
     private struct MatchParams: Equatable {
         let trackPointCount: Int
@@ -329,12 +331,13 @@ struct GPXImportSheet: View {
     private static let allowedGPXExtensions: Set<String> = ["gpx", "xml"]
 
     @State private var track: GPXTrack?
+    @State private var photosToMatch: [Photo] = []
     @State private var fileName: String?
     @State private var parseError: String?
     @State private var isParsingGPX = false
     @State private var isMatching = false
     @State private var cameraOffsetMinutes: Int = TimeZone.current.secondsFromGMT() / 60
-    @State private var suggestedOffsetNote: String?
+    @State private var suggestedOffset: GPXMatcher.CameraOffsetSuggestion?
     @State private var maxGapMinutes: Int = 30
     @State private var overwriteExisting = false
     @State private var showFileImporter = false
@@ -363,7 +366,7 @@ struct GPXImportSheet: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Match GPX Track")
                         .font(.title2.bold())
-                    Text("Auto-geotag \(targetPhotos.count.formatted()) photo\(targetPhotos.count == 1 ? "" : "s") by matching capture timestamps against a GPX log.")
+                    Text(introduction)
                         .font(.callout)
                         .foregroundStyle(.secondary)
                 }
@@ -452,6 +455,7 @@ struct GPXImportSheet: View {
             Text(gpxApplyConfirmationMessage)
         }
         .onChange(of: cameraOffsetMinutes) {
+            if cameraOffsetMinutes != suggestedOffset.map(Self.minutes) { suggestedOffset = nil }
             scheduleRematch()
         }
         .onChange(of: maxGapMinutes) {
@@ -466,6 +470,13 @@ struct GPXImportSheet: View {
             matchTask?.cancel()
             matchTask = nil
         }
+    }
+
+    private var introduction: String {
+        guard let targetPhotos else {
+            return "Geotag photos without a location by matching when they were taken against a GPX track."
+        }
+        return "Geotag \(targetPhotos.count.formatted()) photo\(targetPhotos.count == 1 ? "" : "s") by matching when they were taken against a GPX track."
     }
 
     private var gpxApplyConfirmationTitle: String {
@@ -542,13 +553,19 @@ struct GPXImportSheet: View {
                 }
             }
             Spacer()
-            if let note = suggestedOffsetNote {
-                Text(note)
+            if let suggestedOffset {
+                let color = suggestedOffset.isAmbiguous ? Color.orange : Color.accentColor
+                Text(suggestedOffset.isAmbiguous
+                    ? "Check the time zone"
+                    : "Auto-matched \(Self.formatOffset(minutes: Self.minutes(suggestedOffset)))")
                     .font(.caption)
-                    .foregroundStyle(Color.accentColor)
+                    .foregroundStyle(color)
                     .padding(.horizontal, 8)
                     .padding(.vertical, 3)
-                    .background(Color.accentColor.opacity(0.12), in: Capsule())
+                    .background(color.opacity(0.12), in: Capsule())
+                    .help(suggestedOffset.isAmbiguous
+                        ? "Several time zones match these photos equally well. Choose the one the camera was set to."
+                        : "This time zone matches the most photos")
             }
         }
         .padding(10)
@@ -558,7 +575,7 @@ struct GPXImportSheet: View {
     private var controlsSection: some View {
         HStack(spacing: 16) {
             Picker("Camera timezone", selection: $cameraOffsetMinutes) {
-                ForEach(Self.timezoneOffsetOptions, id: \.self) { mins in
+                ForEach(timezoneOffsetOptions, id: \.self) { mins in
                     Text(Self.formatOffset(minutes: mins)).tag(mins)
                 }
             }
@@ -574,7 +591,9 @@ struct GPXImportSheet: View {
             }
             .frame(width: 170)
 
-            Toggle("Overwrite existing GPS", isOn: $overwriteExisting)
+            if targetPhotos != nil {
+                Toggle("Overwrite existing GPS", isOn: $overwriteExisting)
+            }
         }
         .controlSize(.small)
     }
@@ -612,7 +631,9 @@ struct GPXImportSheet: View {
                 ContentUnavailableView(
                     "No Photos Matched",
                     systemImage: "clock.badge.questionmark",
-                    description: Text("Try adjusting the camera timezone offset or increasing the max gap tolerance.")
+                    description: Text(photosToMatch.isEmpty
+                        ? "No photos without a location were taken around this track\u{2019}s dates. To replace existing locations, select those photos first."
+                        : "Try adjusting the camera timezone offset or increasing the max gap tolerance.")
                 )
                 .frame(height: 150)
             } else {
@@ -666,8 +687,6 @@ struct GPXImportSheet: View {
         parseToken = token
         isParsingGPX = true
 
-        let photosSnapshot = targetPhotos
-        let initialOffsetMinutes = cameraOffsetMinutes
         let gapMinutes = maxGapMinutes
         let overwrite = overwriteExisting
 
@@ -680,9 +699,6 @@ struct GPXImportSheet: View {
 
             let outcome: Result<(
                 track: GPXTrack,
-                resolvedOffsetMinutes: Int,
-                suggestedNote: String?,
-                summary: GPXMatchSummary,
                 polylineCoords: [(lat: Double, lon: Double)],
                 bounds: (centerLat: Double, centerLon: Double, latDelta: Double, lonDelta: Double)?
             ), Error> = await Task.detached(priority: .userInitiated) {
@@ -701,31 +717,6 @@ struct GPXImportSheet: View {
                     try Task.checkCancellation()
 
                     let parsed = try GPXParser.parse(url: url)
-                    try Task.checkCancellation()
-
-                    let resolvedOffset: Int
-                    let note: String?
-                    if let suggested = GPXMatcher.suggestCameraUTCOffset(
-                        for: photosSnapshot,
-                        track: parsed,
-                        maxGapSeconds: TimeInterval(gapMinutes * 60)
-                    ) {
-                        let mins = Int((suggested / 60.0).rounded())
-                        resolvedOffset = mins
-                        note = "Auto-matched \(Self.formatOffset(minutes: mins))"
-                    } else {
-                        resolvedOffset = initialOffsetMinutes
-                        note = nil
-                    }
-                    try Task.checkCancellation()
-
-                    let computedSummary = GPXMatcher.match(
-                        photos: photosSnapshot,
-                        track: parsed,
-                        cameraUTCOffsetSeconds: TimeInterval(resolvedOffset * 60),
-                        maxGapSeconds: TimeInterval(gapMinutes * 60),
-                        overwriteExisting: overwrite
-                    )
                     try Task.checkCancellation()
 
                     let pts = parsed.points
@@ -761,7 +752,7 @@ struct GPXImportSheet: View {
                         )
                     }
 
-                    return .success((parsed, resolvedOffset, note, computedSummary, polyline, bounds))
+                    return .success((parsed, polyline, bounds))
                 } catch {
                     return .failure(error)
                 }
@@ -771,18 +762,45 @@ struct GPXImportSheet: View {
 
             switch outcome {
             case let .success(result):
+                let parsed = result.track
+                let photos: [Photo]
+                if let targetPhotos {
+                    photos = targetPhotos
+                } else {
+                    photos = await model.ungeotaggedPhotos(around: parsed)
+                }
+                let matched = await Task.detached(priority: .userInitiated) {
+                    let suggestion = GPXMatcher.suggestCameraUTCOffset(
+                        for: photos,
+                        track: parsed,
+                        maxGapSeconds: TimeInterval(gapMinutes * 60)
+                    )
+                    let offset = suggestion.map(Self.minutes)
+                        ?? Int((GPXMatcher.localUTCOffset(on: parsed) / 60).rounded())
+                    let summary = GPXMatcher.match(
+                        photos: photos,
+                        track: parsed,
+                        cameraUTCOffsetSeconds: TimeInterval(offset * 60),
+                        maxGapSeconds: TimeInterval(gapMinutes * 60),
+                        overwriteExisting: overwrite
+                    )
+                    return (suggestion: suggestion, offsetMinutes: offset, summary: summary)
+                }.value
+                guard !Task.isCancelled, parseToken == token else { return }
+
                 let params = MatchParams(
-                    trackPointCount: result.track.points.count,
-                    cameraOffsetMinutes: result.resolvedOffsetMinutes,
+                    trackPointCount: parsed.points.count,
+                    cameraOffsetMinutes: matched.offsetMinutes,
                     maxGapMinutes: gapMinutes,
                     overwriteExisting: overwrite
                 )
                 lastMatchedParams = params
-                track = result.track
+                track = parsed
+                photosToMatch = photos
                 fileName = url.lastPathComponent
-                cameraOffsetMinutes = result.resolvedOffsetMinutes
-                suggestedOffsetNote = result.suggestedNote
-                summary = result.summary
+                cameraOffsetMinutes = matched.offsetMinutes
+                suggestedOffset = matched.suggestion
+                summary = matched.summary
                 trackPolylineCoords = result.polylineCoords.map {
                     CLLocationCoordinate2D(latitude: $0.lat, longitude: $0.lon)
                 }
@@ -820,7 +838,7 @@ struct GPXImportSheet: View {
         matchToken = token
         isMatching = true
 
-        let photosSnapshot = targetPhotos
+        let photosSnapshot = photosToMatch
         matchTask = Task {
             defer {
                 if matchToken == token {
@@ -848,18 +866,25 @@ struct GPXImportSheet: View {
         return date.formatted(style)
     }
 
-    private static let timezoneOffsetOptions: [Int] = {
-        var mins: [Int] = []
-        for h in -12...14 {
-            mins.append(h * 60)
-            if h == 5 || h == 9 || h == -3 {
-                mins.append(h * 60 + (h >= 0 ? 30 : -30))
-            }
+    /// Every whole hour plus the offsets real time zones use, such as UTC+05:45, in winter and summer.
+    private static let knownOffsets: Set<Int> = {
+        let now = Date()
+        let halfYearLater = now.addingTimeInterval(182 * 86_400)
+        var offsets = Set((-12...14).map { $0 * 60 })
+        for zone in TimeZone.knownTimeZoneIdentifiers.compactMap(TimeZone.init(identifier:)) {
+            offsets.insert(zone.secondsFromGMT(for: now) / 60)
+            offsets.insert(zone.secondsFromGMT(for: halfYearLater) / 60)
         }
-        let current = TimeZone.current.secondsFromGMT() / 60
-        if !mins.contains(current) { mins.append(current) }
-        return mins.sorted()
+        return offsets
     }()
+
+    private var timezoneOffsetOptions: [Int] {
+        Self.knownOffsets.union([cameraOffsetMinutes]).sorted()
+    }
+
+    nonisolated private static func minutes(_ suggestion: GPXMatcher.CameraOffsetSuggestion) -> Int {
+        Int((suggestion.offsetSeconds / 60).rounded())
+    }
 
     nonisolated private static func formatOffset(minutes: Int) -> String {
         if minutes == 0 { return "UTC±00:00" }

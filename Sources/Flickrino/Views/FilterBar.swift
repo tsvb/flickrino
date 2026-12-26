@@ -350,6 +350,7 @@ private struct FilterBarSyncIndicator: View {
                 }
                 .buttonStyle(.plain)
                 .help("Search syntax and power-user filters")
+                .accessibilityLabel("Search help")
                 .popover(isPresented: $showSearchHelp, arrowEdge: .bottom) {
                     SearchHelpPopover()
                         .environment(model)
@@ -545,7 +546,7 @@ private struct TagFilterPopover: View {
                         } label: {
                             HStack(spacing: 3) {
                                 Text(tag)
-                                Image(systemName: "xmark").font(.system(size: 8))
+                                Image(systemName: "xmark").font(.system(size: 8)).accessibilityLabel("Remove")
                             }
                             .font(.caption)
                             .padding(.horizontal, 7)
@@ -668,6 +669,7 @@ private struct SaveSmartViewPopover: View {
                             )
                     }
                     .buttonStyle(.plain)
+                    .accessibilityAddTraits(icon == symbol ? .isSelected : [])
                 }
             }
 

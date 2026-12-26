@@ -159,7 +159,7 @@ struct GeoAndGPXTests {
             track: track,
             preferredOffsetSeconds: -5 * 3600
         )
-        #expect(suggested == TimeInterval(9 * 3600))
+        #expect(suggested == .init(offsetSeconds: 9 * 3600, isAmbiguous: false))
 
         let summary = GPXMatcher.match(
             photos: photos,
@@ -358,6 +358,39 @@ struct GeoAndGPXTests {
             track: track,
             preferredOffsetSeconds: 0
         )
-        #expect(suggested == TimeInterval(14 * 3600))
+        #expect(suggested == .init(offsetSeconds: 14 * 3600, isAmbiguous: false))
+    }
+
+    @Test("When several time zones match equally well, this Mac's zone is suggested and marked as uncertain")
+    func ambiguousCameraOffset() throws {
+        // One point every 10 minutes for 12 hours, and a photo that fits hours of offsets.
+        let start = try #require(GPXParser.parseISO8601("2024-07-15T06:00:00Z"))
+        let track = GPXTrack(name: "Day out", points: (0...72).map {
+            GPXTrackPoint(latitude: 47, longitude: 8 + Double($0) / 1000, timestamp: start.addingTimeInterval(Double($0) * 600))
+        })
+        let photos = [Photo(id: "1", dateTaken: Photo.parseDateTaken("2024-07-15 14:04:00"))]
+        let suggested = GPXMatcher.suggestCameraUTCOffset(for: photos, track: track, preferredOffsetSeconds: 2 * 3600)
+        #expect(suggested == .init(offsetSeconds: 2 * 3600, isAmbiguous: true))
+
+        // Zurich is UTC+2 in July whatever the season is now.
+        let zurich = try #require(TimeZone(identifier: "Europe/Zurich"))
+        #expect(GPXMatcher.localUTCOffset(on: track, timeZone: zurich) == 2 * 3600)
+        #expect(GPXMatcher.suggestCameraUTCOffset(for: [Photo(id: "2")], track: track) == nil)
+    }
+
+    @Test("Ungeotagged photos around a track are found however many newer ones there are")
+    func ungeotaggedPhotosInRange() async throws {
+        let index = LibraryIndex(inMemory: true)
+        var photos = (0..<500).map {
+            Photo(id: "new-\($0)", dateTaken: Photo.parseDateTaken("2024-06-15 12:00:00"))
+        }
+        photos.append(Photo(id: "trip", dateTaken: Photo.parseDateTaken("2015-06-15 12:00:00")))
+        photos.append(Photo(id: "placed", dateTaken: Photo.parseDateTaken("2015-06-15 13:00:00"), latitude: 1, longitude: 2))
+        photos.append(Photo(id: "undated"))
+        try await index.upsertPhotos(photos)
+
+        let start = try #require(Photo.parseDateTaken("2015-06-14 00:00:00"))
+        let found = try await index.ungeotaggedPhotos(takenIn: start...start.addingTimeInterval(3 * 86_400))
+        #expect(found.map(\.id) == ["trip"])
     }
 }

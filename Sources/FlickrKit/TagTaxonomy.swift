@@ -350,7 +350,7 @@ public enum TagTaxonomy {
     }
 
     /// Plans a global rename or merge of `sourceTags` into `canonicalTag` across `photos`.
-    /// Preserves tag order, deduplicates case-insensitively, and skips unchanged photos.
+    /// Preserves tag order, compares tags in Flickr's normalized form, and skips unchanged photos.
     public static func planMerge(
         sourceTags: [String],
         into canonicalTag: String,
@@ -359,46 +359,29 @@ public enum TagTaxonomy {
         let trimmedCanonical = canonicalTag.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedCanonical.isEmpty else { return [] }
 
-        let sourceLower = Set(
-            sourceTags
-                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
-                .filter { !$0.isEmpty }
-        )
-        guard !sourceLower.isEmpty else { return [] }
+        let sourceKeys = Set(sourceTags.map(BulkMetadata.normalizedTag)).subtracting([""])
+        guard !sourceKeys.isEmpty else { return [] }
 
-        let canonicalLower = trimmedCanonical.lowercased()
+        let canonicalKey = BulkMetadata.normalizedTag(trimmedCanonical)
         var plan: [TagMutationPlanItem] = []
 
         for photo in photos {
             var next: [String] = []
-            var seenLower = Set<String>()
+            var seenKeys = Set<String>()
             var touched = false
 
             for existing in photo.tags {
-                let lower = existing.lowercased()
-                if sourceLower.contains(lower) {
-                    if existing != trimmedCanonical {
-                        touched = true
-                    }
-                    if seenLower.insert(canonicalLower).inserted {
+                let key = BulkMetadata.normalizedTag(existing)
+                if sourceKeys.contains(key) || key == canonicalKey {
+                    if existing != trimmedCanonical { touched = true }
+                    if seenKeys.insert(canonicalKey).inserted {
                         next.append(trimmedCanonical)
                     } else {
                         // A duplicate variant collapsed into an already-present canonical tag
                         touched = true
                     }
-                } else if lower == canonicalLower {
-                    if existing != trimmedCanonical {
-                        touched = true
-                    }
-                    if seenLower.insert(canonicalLower).inserted {
-                        next.append(trimmedCanonical)
-                    } else {
-                        touched = true
-                    }
-                } else {
-                    if seenLower.insert(lower).inserted {
-                        next.append(existing)
-                    }
+                } else if seenKeys.insert(key).inserted {
+                    next.append(existing)
                 }
             }
 
@@ -424,15 +407,11 @@ public enum TagTaxonomy {
         tags: [String],
         photos: [Photo]
     ) -> [TagMutationPlanItem] {
-        let removeLower = Set(
-            tags
-                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
-                .filter { !$0.isEmpty }
-        )
-        guard !removeLower.isEmpty else { return [] }
+        let removeKeys = Set(tags.map(BulkMetadata.normalizedTag)).subtracting([""])
+        guard !removeKeys.isEmpty else { return [] }
 
         return photos.compactMap { photo in
-            let remaining = photo.tags.filter { !removeLower.contains($0.lowercased()) }
+            let remaining = photo.tags.filter { !removeKeys.contains(BulkMetadata.normalizedTag($0)) }
             guard remaining != photo.tags else { return nil }
             return TagMutationPlanItem(photo: photo, newTags: remaining)
         }

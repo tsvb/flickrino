@@ -265,7 +265,8 @@ struct WorkflowMapSmartViewTests {
 
         let combined = saved.applying(to: overlay)
         #expect(combined.text == "camera:nikon year:2024 is:untagged paris")
-        #expect(combined.tags == ["travel", "night"])
+        #expect(combined.tags == ["travel"])
+        #expect(combined.refiningTagGroups == [PhotoFilter.TagGroup(tags: ["night", "travel"], mode: .any)])
         #expect(combined.geo == .tagged)
         #expect(combined.media == .photos)
         #expect(combined.sort == .dateTakenDesc)
