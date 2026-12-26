@@ -134,6 +134,11 @@ struct AnalyticsView: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text(scopeDescription)
                         .font(.headline)
+                    if activeScope == .library && !model.isLocalIndexComplete {
+                        Label("Your library is still being indexed, so these numbers are incomplete.", systemImage: "info.circle")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
                     if model.isLocalIndexReady {
                         Text("Click any highlighted tile, bar, or tag to jump straight to those photos.")
                             .font(.caption)
@@ -217,7 +222,9 @@ struct AnalyticsView: View {
                 tile("Median ISO", "\(median)")
             }
             if let range = analysis.dateRange {
-                tile("Span", "\(range.earliest.formatted(.dateTime.year()))–\(range.latest.formatted(.dateTime.year()))")
+                // Capture dates have no time zone and are stored as GMT.
+                let year = Date.FormatStyle(timeZone: .gmt).year()
+                tile("Span", "\(range.earliest.formatted(year))–\(range.latest.formatted(year))")
             }
         }
     }
