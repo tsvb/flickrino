@@ -530,6 +530,24 @@ extension AppModel {
 
     // MARK: Capture Dates
 
+    /// Sets one photo's capture date to exactly what the user picked.
+    func setCaptureDate(_ date: Date, for photo: Photo) async {
+        guard canWrite else { return }
+        let index = libraryIndex
+        await runBulkEdit(
+            [photo],
+            id: { $0.id },
+            label: "Setting the capture date…",
+            edit: { photo, client -> Date? in
+                try await client.setDates(photoID: photo.id, dateTaken: date, dateTakenGranularity: 0)
+                try? await index.updatePhotoDates(photoID: photo.id, dateTaken: date)
+                return date
+            },
+            apply: { self.applyInMemoryBatch($0) { $0.dateTaken = $1 } },
+            summary: { _ in "Capture date saved" }
+        )
+    }
+
     /// Shifts the capture date that is on Flickr now, not the local copy, which may be out of date.
     func bulkShiftCaptureDate(_ shift: BulkMetadata.DateShift, for targets: [Photo]) async {
         guard canWrite else { return }

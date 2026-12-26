@@ -1529,11 +1529,9 @@ private struct SinglePhotoDateShiftPopover: View {
                 Button("Cancel") { isPresented = false }
                     .keyboardShortcut(.cancelAction)
                 Button("Save Date") {
-                    let shift = computedShift
+                    let date = targetDate
                     isPresented = false
-                    Task {
-                        await model.bulkShiftCaptureDate(shift, for: [photo])
-                    }
+                    Task { await model.setCaptureDate(date, for: photo) }
                 }
                 .buttonStyle(.borderedProminent)
                 .disabled(computedShift.isZero)

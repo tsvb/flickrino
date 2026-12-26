@@ -80,7 +80,21 @@ struct VisionAutoApplyOptions: Equatable, Sendable {
 @Observable
 final class VisionQueue {
     var items: [VisionQueueItem] = []
-    var isRunning = false
+    var isRunning = false {
+        didSet {
+            guard isRunning != oldValue else { return }
+            if isRunning {
+                // A long run shouldn't stall because the Mac went to sleep.
+                sleepAssertion = ProcessInfo.processInfo.beginActivity(
+                    options: .userInitiated,
+                    reason: "Analyzing photos"
+                )
+            } else if let assertion = sleepAssertion {
+                ProcessInfo.processInfo.endActivity(assertion)
+                sleepAssertion = nil
+            }
+        }
+    }
     var isPaused = false
     var autoApply = VisionAutoApplyOptions()
     var skipAlreadyAnalyzed = true
@@ -108,6 +122,7 @@ final class VisionQueue {
     /// Internal non-observable bookkeeping for O(1) lookup, cancellation, and pause/resume.
     @ObservationIgnored private var indexByID: [String: Int] = [:]
     @ObservationIgnored private var activePhotoIDs: [String] = []
+    @ObservationIgnored private var sleepAssertion: (any NSObjectProtocol)?
     @ObservationIgnored private var nextQueuedSearchCursor = 0
     @ObservationIgnored private var completedDurations: [Double] = []
     @ObservationIgnored private var currentConcurrency = 1
