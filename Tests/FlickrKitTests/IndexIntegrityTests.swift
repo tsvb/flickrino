@@ -1,5 +1,6 @@
 import Foundation
 import SQLite3
+import Synchronization
 import Testing
 @testable import FlickrKit
 
@@ -7,6 +8,8 @@ import Testing
 func damagePhotosTable(at url: URL) throws {
     var db: OpaquePointer?
     #expect(sqlite3_open(url.path, &db) == SQLITE_OK)
+    // In case the index still has the file open: this moves everything into it, so that the damage is seen.
+    sqlite3_exec(db, "PRAGMA wal_checkpoint(TRUNCATE);", nil, nil, nil)
     var statement: OpaquePointer?
     #expect(sqlite3_prepare_v2(db, "SELECT rootpage FROM sqlite_master WHERE name = 'photos';", -1, &statement, nil) == SQLITE_OK)
     #expect(sqlite3_step(statement) == SQLITE_ROW)
@@ -88,6 +91,57 @@ struct IndexIntegrityTests {
             await #expect(throws: LibraryIndexError.self) { try await index.stats() }
             #expect(try await index.stats().photoCount == 0)
             #expect(try await index.takeDamagedCopyURL() != nil)
+        }
+    }
+
+    @Test("AI results outside the damaged part are carried over, for the same account only")
+    func salvagesAnalyses() async throws {
+        try await withDatabase { url in
+            let photos = (100..<400).map { Photo(id: String($0), secret: "marker\($0)", description: String(repeating: "x", count: 400)) }
+            do {
+                let index = LibraryIndex(fileURL: url)
+                try await index.upsertPhotos(photos)
+                try await index.saveVisionResults(photos.map(analysis))
+                try await index.setMetaValue("me", for: "user_id")
+                try await index.setMetaValue("100", for: "last_full_sync")
+            }
+            var bytes = try Data(contentsOf: url)
+            let size = Int(bytes[16]) << 8 | Int(bytes[17])
+            let page = try #require(bytes.range(of: Data("marker250".utf8))).lowerBound / size
+            bytes.replaceSubrange(page * size..<(page + 1) * size, with: Data(repeating: 0xFF, count: size))
+            try bytes.write(to: url)
+
+            let index = LibraryIndex(fileURL: url)
+            await #expect(throws: LibraryIndexError.self) { try await index.loadVisionResults() }
+            let kept = try await index.loadVisionResults()
+            #expect(kept["100"]?.analysis?.summary == "Paid for" && kept["399"] != nil)
+            #expect(kept["250"] == nil && kept.count > 250)
+            #expect(try await index.metaValue(for: LibraryIndex.salvagedUserKey) == "me")
+            #expect(try await !index.stats().isPopulated)
+        }
+    }
+
+    @Test("What is true of one file isn't recorded in the file that replaces it")
+    func recordsOnlyInSameFile() async throws {
+        try await withDatabase { url in
+            let index = LibraryIndex(fileURL: url)
+            try await index.upsertPhotos([Photo(id: "1")])
+            let revision = await index.fileRevision
+            try await index.setMetaValue("1", for: "last_full_sync", ifFileIs: revision)
+            #expect(try await index.stats().lastFullSync != nil)
+
+            let reports = Mutex(0)
+            await index.setDamageHandler { reports.withLock { $0 += 1 } }
+            try damagePhotosTable(at: url)
+            await #expect(throws: LibraryIndexError.self) { try await index.stats() }
+            #expect(reports.withLock { $0 } == 1)
+            do {
+                try await index.setMetaValue("1", for: "last_full_sync", ifFileIs: revision)
+                Issue.record("Recorded in the new file")
+            } catch let error as LibraryIndexError {
+                #expect(error.isDamage)
+            }
+            #expect(try await index.stats().lastFullSync == nil)
         }
     }
 
@@ -250,6 +304,7 @@ struct IndexIntegrityTests {
                 try await index.replaceAlbumMembership(albumID: "a", photoIDs: ["1"])
                 try await index.saveEmbeddings(["1": .init(revision: 2, vector: [1, 0])])
                 try await index.setMetaValue("100", for: "last_full_sync")
+                try await index.setMetaValue("me", for: "user_id")
             }
             var db: OpaquePointer?
             #expect(sqlite3_open(url.path, &db) == SQLITE_OK)
@@ -269,7 +324,8 @@ struct IndexIntegrityTests {
             #expect(try await index.photoIDs(inAlbum: "a") == ["1"])
             #expect(try await index.loadEmbeddings().isEmpty)
             let stats = try await index.stats()
-            #expect(stats.lastFullSync != nil && stats.staleAlbumCount == 0)
+            // Read again in full, to learn how exact each capture date is.
+            #expect(stats.isPopulated && stats.lastFullSync == nil && stats.staleAlbumCount == 0)
             #expect(try await index.takeDamagedCopyURL() == nil)
         }
     }

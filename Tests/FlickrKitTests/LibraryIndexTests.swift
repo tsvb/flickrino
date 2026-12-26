@@ -510,6 +510,15 @@ struct LibraryIndexTests {
         #expect(descIDs.last == "p_nodate")
     }
 
+    @Test("An emoji in a search doesn't hide what the words match")
+    func searchesWithEmoji() async throws {
+        let index = LibraryIndex(inMemory: true)
+        try await index.upsertPhotos([Photo(id: "1", title: "Trip \u{2764}\u{FE0F}"), Photo(id: "2", title: "Home")])
+        var filter = PhotoFilter()
+        filter.text = "\u{2764}\u{FE0F} trip"
+        #expect(try await index.search(scope: .all, filter: filter).photos.map(\.id) == ["1"])
+    }
+
     @Test("Migrates an existing schema v3 database on disk to v4, backfilling FTS5 rowid, photo_tags, title_norm, and exif_checked")
     func migratesV3DatabaseToV4() async throws {
         let tempDir = FileManager.default.temporaryDirectory
@@ -600,6 +609,7 @@ struct LibraryIndexTests {
             VALUES ('legacy-2', 'No Exif Shot', '', '["canal"]', 'canal', 1, 0);
             INSERT INTO photos_fts (photo_id, title, description, tags, exif_camera, exif_lens, vision_text)
             VALUES ('legacy-1', 'IMG_2048.JPG', 'Sunset on the canal', 'New York Café', 'Nikon Z 7', '', '');
+            UPDATE photos SET vision_has = 1, vision_summary = 'Paid for' WHERE id = 'legacy-1';
             PRAGMA user_version = 3;
         """
         #expect(sqlite3_exec(db, v3SQL, nil, nil, nil) == SQLITE_OK)
@@ -608,6 +618,8 @@ struct LibraryIndexTests {
         // Open with LibraryIndex -> triggers transactional v3 -> v4 migration.
         let index = LibraryIndex(fileURL: dbURL)
         #expect(try await index.schemaVersionValue() == 7)
+
+        #expect(try await index.loadVisionResults().mapValues { $0.analysis?.summary } == ["legacy-1": "Paid for"])
 
         // 1. Rebuilt rowid FTS5 finds both migrated photos with prefix & diacritic matching
         var f = PhotoFilter()

@@ -21,7 +21,7 @@ struct FilterBar: View {
                     mediaMenu
                     geoMenu
                     privacyMenu
-                    if !model.isLocalIndexReady {
+                    if !model.usesLocalIndex(for: model.source) {
                         contentTypeMenu
                     }
 

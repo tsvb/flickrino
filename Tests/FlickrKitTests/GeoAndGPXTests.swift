@@ -150,6 +150,7 @@ struct GeoAndGPXTests {
             Photo(id: "mid", dateTaken: Photo.parseDateTaken("2024-06-15 10:10:00")),
             Photo(id: "already-geo", dateTaken: Photo.parseDateTaken("2024-06-15 10:05:00"), latitude: 1.0, longitude: 2.0),
             Photo(id: "undated", dateTaken: nil),
+            Photo(id: "sometime in June", dateTaken: Photo.parseDateTaken("2024-06-15 10:10:00"), dateTakenGranularity: 4),
             Photo(id: "late", dateTaken: Photo.parseDateTaken("2024-06-15 16:00:00")),
         ]
 
@@ -170,7 +171,7 @@ struct GeoAndGPXTests {
         )
         #expect(summary.matches.count == 1)
         #expect(summary.skippedAlreadyGeotagged == 1)
-        #expect(summary.skippedNoDate == 1)
+        #expect(summary.skippedNoDate == 2)
         #expect(summary.unmatchedOutOfRange == 1)
 
         let match = try #require(summary.matches.first)

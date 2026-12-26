@@ -403,21 +403,29 @@ extension AppModel {
         )
     }
 
+    /// Photos to change library-wide, or `nil` after reporting why the index can't name all of them.
+    private func everyPhoto(withAnyTag tags: [String]) async -> [Photo]? {
+        // What is shown may be older than the index: another task could have found it damaged.
+        await refreshIndexStats()
+        guard isLocalIndexComplete else {
+            report("Tags can be changed library-wide once indexing finishes.", kind: .info)
+            return nil
+        }
+        do {
+            return try await libraryIndex.photos(withAnyTag: tags)
+        } catch {
+            report(error)
+            return nil
+        }
+    }
+
     /// Renames a single tag or merges multiple variant tags into one canonical tag across
     /// every affected photo in Flickr and the local SQLite index.
     func globalMergeTags(sources: [String], into canonical: String) async {
         guard canWrite else { return }
         let target = canonical.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !target.isEmpty, !sources.isEmpty else { return }
-        guard isLocalIndexComplete else {
-            report("Tags can be changed library-wide once indexing finishes.", kind: .info)
-            return
-        }
-        let affected = TagTaxonomy.planMerge(
-            sourceTags: sources,
-            into: target,
-            photos: await photosWithAnyTag(sources)
-        ).map(\.photo)
+        guard !target.isEmpty, !sources.isEmpty, let photos = await everyPhoto(withAnyTag: sources) else { return }
+        let affected = TagTaxonomy.planMerge(sourceTags: sources, into: target, photos: photos).map(\.photo)
         guard !affected.isEmpty else {
             report("No photos needed tag updates.")
             return
@@ -442,12 +450,8 @@ extension AppModel {
 
     /// Deletes one or more tags globally across every photo carrying them.
     func globalDeleteTags(_ tags: [String]) async {
-        guard canWrite, !tags.isEmpty else { return }
-        guard isLocalIndexComplete else {
-            report("Tags can be changed library-wide once indexing finishes.", kind: .info)
-            return
-        }
-        let affected = TagTaxonomy.planDelete(tags: tags, photos: await photosWithAnyTag(tags)).map(\.photo)
+        guard canWrite, !tags.isEmpty, let photos = await everyPhoto(withAnyTag: tags) else { return }
+        let affected = TagTaxonomy.planDelete(tags: tags, photos: photos).map(\.photo)
         guard !affected.isEmpty else {
             report("No photos carry the selected tag\(tags.count == 1 ? "" : "s").")
             return

@@ -279,6 +279,59 @@ struct SyncCompletenessTests {
         #expect(try await index.takeDamagedCopyURL() != nil)
     }
 
+    @Test("A sync during which something else finds the index damaged starts over")
+    func damagedDuringSync() async throws {
+        let folder = FileManager.default.temporaryDirectory
+            .appendingPathComponent("flickrino-sync-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let url = folder.appendingPathComponent("library.sqlite")
+        let account = PagedAccount((1...8).map(String.init))
+        let index = LibraryIndex(fileURL: url)
+        let isFirst = Mutex(true)
+
+        let stats = try await LibrarySyncer.sync(client: account.client, index: index, onPageIndexed: {
+            guard isFirst.withLock({ value in defer { value = false }; return value }) else { return }
+            try? damagePhotosTable(at: url)
+            while await index.fileRevision == 0 { _ = try? await index.stats() }
+        }) { _ in }
+
+        #expect(await index.fileRevision == 1)
+        #expect(stats.lastFullSync != nil)
+        #expect(try await ids(in: index) == Set((1...8).map(String.init)))
+    }
+
+    @Test("Many missing photos are removed together only if the listing is whole", arguments: [0, 1])
+    func removesManyPhotos(miscount: Int) async throws {
+        let account = PagedAccount((1...80).map(String.init))
+        account.change { $0.pageSize = 500 }
+        let index = LibraryIndex(inMemory: true)
+        try await account.sync(index)
+        account.change { $0.photos = ["1", "2", "3"]; $0.miscount = miscount }
+
+        let requests = try await account.sync(index).requests
+        let lookups = requests.count { $0.hasPrefix("photos.getInfo") }
+        #expect(lookups > 0 && lookups <= 50)
+        #expect(try await index.photoCount() == (miscount == 0 ? 3 : 80 - lookups))
+    }
+
+    @Test("When one of many missing photos turns out to exist, only those checked are removed")
+    func keepsUncheckedPhotos() async throws {
+        let account = PagedAccount((1...80).map(String.init))
+        account.change { $0.pageSize = 500 }
+        let index = LibraryIndex(inMemory: true)
+        try await account.sync(index)
+        account.change {
+            $0.photos = ["1", "2", "3"]
+            // Comes back on flickr.com right after it was missing from the list.
+            $0.afterReply = { key, state in
+                if key.hasPrefix("photos.getInfo"), !state.photos.contains("80") { state.photos += (4...80).map(String.init) }
+            }
+        }
+        try await account.sync(index)
+        #expect(try await index.photoCount() >= 79)
+    }
+
     @Test("A blank page of recent changes fails the sync, and the next one starts from the same point")
     func blankUpdatesPage() async throws {
         let account = PagedAccount(["1", "2", "3"])

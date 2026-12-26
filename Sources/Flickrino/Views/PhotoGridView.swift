@@ -152,7 +152,7 @@ struct PhotoGridView: View {
         if model.filter.isActive {
             return Text("No photos matched these filters.")
         }
-        if model.syncStatus.isSyncingIndex, !model.isLocalIndexReady {
+        if model.syncStatus.isSyncingIndex, !model.usesLocalIndex(for: model.source) {
             return Text("Your library is still being read from Flickr. Photos appear here once that finishes.")
         }
         switch model.source {
@@ -163,7 +163,7 @@ struct PhotoGridView: View {
 
     private var shootRefreshKey: String {
         guard model.source == .notInAlbum, showSuggestedShoots else { return "off" }
-        if model.isLocalIndexReady {
+        if model.usesLocalIndex(for: model.source) {
             return "local-\(model.totalPhotos)-\(shootGapHours)-\(model.indexStats.placeIndexedCount)"
         }
         return "remote-\(model.photos.count)-\(model.totalPhotos)-\(shootGapHours)"

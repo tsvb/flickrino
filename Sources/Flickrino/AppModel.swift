@@ -334,6 +334,15 @@ final class AppModel {
         isLocalIndexReady && indexStats.lastFullSync != nil
     }
 
+    /// Whether a view can be read from the index. Those built on album contents have to wait for the
+    /// first full sync, which reads the albums last: until then, filed photos would pass for unfiled.
+    func usesLocalIndex(for source: PhotoSource) -> Bool {
+        switch source {
+        case .album, .notInAlbum: return isLocalIndexComplete
+        default: return isLocalIndexReady
+        }
+    }
+
     // MARK: Per-photo detail
 
     var exifEntries: [ExifEntry] = []
@@ -379,6 +388,7 @@ final class AppModel {
 
     @ObservationIgnored private var credentialLoadTask: Task<Void, Never>?
     @ObservationIgnored private var keychainSaveTask: Task<Void, Never>?
+    @ObservationIgnored private var didRefillDamagedIndex = false
     @ObservationIgnored private var googleRefreshTask: Task<GoogleOAuthToken, Error>?
     @ObservationIgnored private var appleVisionStatusTask: Task<Void, Never>?
     @ObservationIgnored private var visionSettingsSaveTask: Task<Void, Never>?
@@ -427,6 +437,11 @@ final class AppModel {
         self.savedSmartViews = []
 
         refreshAppleVisionStatus()
+        Task { [weak self] in
+            await libraryIndex.setDamageHandler {
+                Task { @MainActor in await self?.refillDamagedIndex() }
+            }
+        }
     }
 
     // MARK: - Index Lookups & Memory Management
@@ -954,12 +969,12 @@ final class AppModel {
 
     /// Filters this view cannot honor. Empty once the local SQLite index is populated!
     var ignoredFilters: [String] {
-        isLocalIndexReady ? [] : filter.unsupported(by: currentMethod)
+        usesLocalIndex(for: source) ? [] : effectiveFilter(for: source, base: filter).unsupported(by: currentMethod)
     }
 
     /// True only when falling back to partial Flickr pages that can't be sorted server-side.
     var sortIsClientSide: Bool {
-        !isLocalIndexReady && !filter.sortIsServerSide(for: currentMethod)
+        !usesLocalIndex(for: source) && !filter.sortIsServerSide(for: currentMethod)
     }
 
     func webURL(for photo: Photo) -> URL? {
@@ -1348,7 +1363,7 @@ final class AppModel {
             placeCounts = places
         }
         guard account == accountGeneration else { return }
-        if preservingPosition, !source.isWorkspace, isLocalIndexReady {
+        if preservingPosition, !source.isWorkspace, usesLocalIndex(for: source) {
             await loadPhotosLocally(reset: true, minimumCount: photos.count)
         } else {
             await loadPhotos(reset: true)
@@ -1411,7 +1426,7 @@ final class AppModel {
                 }
                 if let damagedCopy = try? await self.libraryIndex.takeDamagedCopyURL() {
                     self.report(
-                        "The library index on this Mac was damaged, so it was rebuilt from Flickr. AI results saved only on this Mac could not be carried over. The damaged file was kept as \(damagedCopy.lastPathComponent).",
+                        "The library index on this Mac was damaged, so it was rebuilt from Flickr. AI results that could still be read were kept. The damaged file was set aside as \(damagedCopy.lastPathComponent).",
                         kind: .failure
                     )
                 } else if stats.staleAlbumCount > 0 {
@@ -1440,6 +1455,15 @@ final class AppModel {
                 }
             }
         }
+    }
+
+    /// Damage found outside a sync leaves an empty index. Tries once per launch, in case the disk itself
+    /// is the problem.
+    private func refillDamagedIndex() async {
+        guard isConnected, !isSyncingIndex, !didRefillDamagedIndex else { return }
+        didRefillDamagedIndex = true
+        await refreshIndexStats()
+        startIndexSync()
     }
 
     /// Refetches every photo and album, then prunes what is gone. It deliberately does not clear the
@@ -1513,7 +1537,7 @@ final class AppModel {
     /// `is:untagged`, `is:no-description`, or `-is:analyzed`) directly from SQLite — no chunk cap.
     func photosInScope(_ targetSource: PhotoSource, extraToken: String? = nil) async -> [Photo] {
         let querySource = targetSource.isWorkspace ? lastLibrarySource : targetSource
-        if isLocalIndexReady {
+        if usesLocalIndex(for: querySource) {
             var q = effectiveFilter(for: querySource, base: PhotoFilter())
             if let extraToken, !extraToken.isEmpty {
                 q.text = q.text.isEmpty ? extraToken : "\(extraToken) \(q.text)"
@@ -2053,7 +2077,7 @@ final class AppModel {
 
     /// Live debounced search as the user types in the toolbar search box.
     func searchTextChanged() {
-        guard isLocalIndexReady else { return }
+        guard usesLocalIndex(for: source.isWorkspace ? lastLibrarySource : source) else { return }
         searchDebounceTask?.cancel()
         searchDebounceTask = Task {
             try? await Task.sleep(for: .milliseconds(110))
@@ -2072,7 +2096,7 @@ final class AppModel {
     func loadPhotos(reset: Bool) async {
         guard !source.isWorkspace else { return }
         let account = accountGeneration
-        if isLocalIndexReady {
+        if usesLocalIndex(for: source) {
             await loadPhotosLocally(reset: reset)
         } else {
             await loadPhotosFromFlickr(reset: reset)
@@ -2329,7 +2353,7 @@ final class AppModel {
     /// Loads every photo in the current view from the local SQLite index
     /// so Analytics covers the entire view without requiring manual scrolling.
     func allPhotosInCurrentView() async -> [Photo] {
-        guard isLocalIndexReady else { return photos }
+        guard usesLocalIndex(for: source) else { return photos }
         let effectiveFilter = effectiveFilter(for: source, base: filter)
         if let result = try? await libraryIndex.search(
             scope: source.indexScope,
@@ -2344,7 +2368,7 @@ final class AppModel {
 
     /// Finds untagged photos in the current view for one-click AI Vision batching.
     func untaggedPhotosInCurrentView(limit: Int = 25) async -> [Photo] {
-        if isLocalIndexReady {
+        if usesLocalIndex(for: source) {
             var untaggedFilter = effectiveFilter(for: source, base: filter)
             untaggedFilter.text = untaggedFilter.text.isEmpty
                 ? "is:untagged"
@@ -2976,7 +3000,7 @@ final class AppModel {
     /// Computes suggested auto-grouped shoots for unfiled photos in "Not in an album".
     func suggestedUnfiledShoots(options: ShootClusterer.Options = ShootClusterer.Options()) async -> [PhotoShoot] {
         let unfiled: [Photo]
-        if isLocalIndexReady {
+        if usesLocalIndex(for: .notInAlbum) {
             unfiled = await photosInScope(.notInAlbum)
         } else {
             unfiled = photos
@@ -3081,6 +3105,8 @@ final class AppModel {
             return BackupExporter.buildPlan(photos: selectedPhotos, organizeIntoAlbumFolders: false)
         }
 
+        // What is shown may be older than the index: another task could have found it damaged.
+        await refreshIndexStats()
         if isLocalIndexComplete {
             let photos = try await libraryIndex.search(
                 scope: fullLibrary ? .all : .album(album?.id ?? ""),

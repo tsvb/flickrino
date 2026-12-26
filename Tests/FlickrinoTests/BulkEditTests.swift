@@ -53,6 +53,18 @@ struct BulkEditTests {
 
     // MARK: Partial Results
 
+    @Test("A photo that is still being changed can't be changed a second time")
+    func overlappingEdits() async throws {
+        let (model, server) = try await makeModel(["1": .init(), "2": .init()])
+        model.photosBeingEdited = ["1"]
+        await model.bulkSetVisibility(.privateOnly, for: model.photos)
+        #expect(server["1"]?.isPublic == true && server["2"]?.isPublic == true)
+
+        model.photosBeingEdited = []
+        await model.bulkSetVisibility(.privateOnly, for: model.photos)
+        #expect(server["1"]?.isPublic == false && server["2"]?.isPublic == false)
+    }
+
     @Test("A date shift that fails for one photo leaves only that one selected, so repeating it is safe")
     func dateShiftCanBeRepeated() async throws {
         let (model, server) = try await makeModel(["1": .init(), "2": .init(), "3": .init()]) {

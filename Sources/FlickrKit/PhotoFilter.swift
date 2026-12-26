@@ -276,8 +276,11 @@ public struct PhotoFilter: Equatable, Hashable, Codable, Sendable {
         var params = dateParameters()
         if let sort { params["sort"] = sort.rawValue }
 
-        let trimmedText = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !trimmedText.isEmpty { params["text"] = trimmedText }
+        // Tokens such as `is:untagged` mean nothing to Flickr, which would look for them as words.
+        let query = ParsedSearchQuery.parse(text)
+        let plainText = query.plainText
+        if !plainText.isEmpty { params["text"] = plainText }
+        if query.isContradictory { params.merge(Self.emptyDateRange) { $1 } }
 
         let groups = tagGroups
         if !groups.isEmpty {
@@ -322,11 +325,12 @@ public struct PhotoFilter: Equatable, Hashable, Codable, Sendable {
         if let uploadedTo { params["max_upload_date"] = String(Int(uploadedTo.endOfDay.timeIntervalSince1970)) }
         if matchesNothing == true {
             // Flickr has no way to say "nothing", so ask for a range that is empty.
-            params["min_upload_date"] = "2"
-            params["max_upload_date"] = "1"
+            params.merge(Self.emptyDateRange) { $1 }
         }
         return params
     }
+
+    private static let emptyDateRange = ["min_upload_date": "2", "max_upload_date": "1"]
 
     /// Thread-safe MySQL datetime formatter (`yyyy-MM-dd HH:mm:ss`) in the given timezone.
     static func formatMySQLDate(_ date: Date, timeZone: TimeZone = .current) -> String {
@@ -373,9 +377,12 @@ public struct PhotoFilter: Equatable, Hashable, Codable, Sendable {
     /// Names the filters the given method silently ignores, so the UI can say so
     /// instead of quietly returning the wrong thing.
     public func unsupported(by method: Method) -> [String] {
-        guard method != .search else { return [] }
-
         var ignored: [String] = []
+        if ParsedSearchQuery.parse(text).hasTokens, method == .search {
+            ignored.append("search terms like \u{201C}is:\u{201D} and \u{201C}camera:\u{201D}")
+        }
+        guard method != .search else { return ignored }
+
         if !text.trimmingCharacters(in: .whitespaces).isEmpty { ignored.append("text search") }
         if !tagGroups.isEmpty { ignored.append("tags") }
         if geo != .any { ignored.append("location") }

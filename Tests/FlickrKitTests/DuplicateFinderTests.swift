@@ -352,6 +352,36 @@ struct DuplicateFinderTests {
         #expect(match(photo("1", "IMG_0002", taken: "2024-05-01 12:00:00")) == true)
     }
 
+    @Test("Dates known only to the year or day don't count as the same moment")
+    func approximateDates() throws {
+        func scan(_ id: String, _ title: String, _ date: String, _ granularity: Int) -> Photo {
+            Photo(
+                id: id, title: title, dateTaken: Photo.parseDateTaken(date), dateTakenGranularity: granularity,
+                originalWidth: 3000, originalHeight: 2000
+            )
+        }
+        func groups(_ a: Photo, _ b: Photo) -> [DuplicateGroup] {
+            DuplicateFinder.findGroups(photos: [a, b], embeddings: [:])
+        }
+        // Different pictures from one year look like a burst if their stand-in dates are taken literally.
+        #expect(!groups(scan("1", "Boat", "1965-06-01 10:00:00", 0), scan("2", "Garden", "1965-06-01 10:00:00", 0)).isEmpty)
+        #expect(groups(scan("1", "Boat", "1965-01-01 00:00:00", 6), scan("2", "Garden", "1965-01-01 00:00:00", 6)).isEmpty)
+        #expect(groups(scan("1", "Boat", "1965-06-01 00:00:00", 0), scan("2", "Garden", "1965-06-01 00:00:00", 0)).isEmpty)
+
+        // The same title still means something, unless the years rule it out.
+        #expect(groups(scan("1", "Boat", "1965-01-01 00:00:00", 6), scan("2", "Boat", "1965-07-03 09:30:00", 0)).count == 1)
+        #expect(groups(scan("1", "Boat", "1965-01-01 00:00:00", 6), scan("2", "Boat", "1970-01-01 00:00:00", 6)).isEmpty)
+
+        let file = LocalUploadFingerprint(
+            url: URL(fileURLWithPath: "/tmp/Boat.jpg"), titleStem: "Boat",
+            dateTaken: Photo.parseDateTaken("1970-05-01 12:00:00"), pixelWidth: 3000, pixelHeight: 2000
+        )
+        let match = UploadDuplicateChecker.match(fingerprint: file, against: [scan("1", "Boat", "1965-01-01 00:00:00", 6)])
+        #expect(match.map(\.isHighConfidence) == [false])
+        let sameYear = UploadDuplicateChecker.match(fingerprint: file, against: [scan("1", "Boat", "1970-01-01 00:00:00", 6)])
+        #expect(sameYear.map(\.isHighConfidence) == [true])
+    }
+
     // MARK: - SQLite v3 Embeddings & Pre-Upload Duplicate Detection
 
     @Test("LibraryIndex persists embeddings, cleans up on delete, and detects pre-upload duplicates via EXIF & title")

@@ -80,10 +80,13 @@ struct AppModelMutationTests {
     func globalTagEditNeedsCompleteIndex() async throws {
         let server = FakeFlickr(["1": .init(tags: ["old"])])
         let model = try await makeModel(server, local: [Photo(id: "1", tags: ["old"])])
+        // Enough to show the library from, and lost its completeness without the app hearing of it.
+        try await model.libraryIndex.setMetaValue(FakeFlickr.userID, for: "user_id")
         try await model.libraryIndex.setMetaValue(nil, for: "last_full_sync")
-        await model.refreshIndexStats()
 
         await model.globalDeleteTags(["old"])
+        #expect(model.isLocalIndexReady && !model.isLocalIndexComplete)
+        await model.globalMergeTags(sources: ["old"], into: "new")
 
         #expect(server["1"]?.tags == ["old"])
         #expect(server.requests.isEmpty)

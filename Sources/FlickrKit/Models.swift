@@ -309,6 +309,30 @@ public struct Photo: Identifiable, Hashable, Sendable {
         return makeGMTDate(year: year, month: month, day: day, hour: hour, minute: minute, second: second)
     }
 
+    /// The capture time, or `nil` when only the year, month, or day is known. Flickr gives those a time
+    /// of midnight, which says nothing about when in the day, or in what order, photos were taken.
+    var momentTaken: Date? {
+        guard dateTakenGranularity == 0, let dateTaken,
+              Int64(dateTaken.timeIntervalSince1970.rounded()) % 86_400 != 0 else { return nil }
+        return dateTaken
+    }
+
+    /// Whether this photo can't have been taken on `other`, going by the less exact of the two dates.
+    func wasTakenAtAnotherTime(than other: Date, granularity: Int = 0) -> Bool {
+        guard let dateTaken else { return false }
+        let otherPhoto = Photo(id: "", dateTaken: other, dateTakenGranularity: granularity)
+        if momentTaken != nil, otherPhoto.momentTaken != nil { return dateTaken != other }
+
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = .gmt
+        switch max(dateTakenGranularity, granularity) {
+        case 0: return !calendar.isDate(dateTaken, equalTo: other, toGranularity: .day)
+        case ...4: return !calendar.isDate(dateTaken, equalTo: other, toGranularity: .month)
+        case ...6: return !calendar.isDate(dateTaken, equalTo: other, toGranularity: .year)
+        default: return false
+        }
+    }
+
     /// Thread-safe, zero-allocation parser for Flickr's `yyyy-MM-dd HH:mm:ss` zone-less wall-clock string.
     ///
     /// Stored in GMT so hour/day components remain identical to the camera's local clock

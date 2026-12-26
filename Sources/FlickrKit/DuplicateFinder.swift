@@ -495,7 +495,10 @@ public enum DuplicateFinder {
             if sameTitle, sameSize, looksSame ?? true {
                 if secondsApart == 0 { return DuplicateLink(basis: .timeTitleAndSize, distance: distance) }
                 // Cameras reuse names like IMG_0001, so two known, different dates need a visual match.
-                if secondsApart == nil { return DuplicateLink(basis: .titleAndSize, distance: distance) }
+                let isAnotherTime = secondsApart != nil || b.dateTaken.map {
+                    a.wasTakenAtAnotherTime(than: $0, granularity: b.dateTakenGranularity)
+                } ?? false
+                if !isAnotherTime { return DuplicateLink(basis: .titleAndSize, distance: distance) }
             }
 
             // Shots taken seconds apart are different frames, however alike they look.
@@ -553,7 +556,7 @@ public enum DuplicateFinder {
         // 2. Burst pass (tight chronological window)
         if options.includeBursts && burstWindow > 0 {
             let dated = (0..<count)
-                .filter { photos[$0].dateTaken != nil }
+                .filter { photos[$0].momentTaken != nil }
                 .sorted { photos[$0].dateTaken! < photos[$1].dateTaken! }
             let maxBurstFanOut = 32
             for position in dated.indices {
@@ -677,7 +680,7 @@ public enum DuplicateFinder {
     }
 
     private static func takenSecond(_ photo: Photo) -> Int64? {
-        photo.dateTaken.map { Int64($0.timeIntervalSince1970.rounded()) }
+        photo.momentTaken.map { Int64($0.timeIntervalSince1970.rounded()) }
     }
 
     /// Tiled parallel `cblas_sgemm` visual similarity search over a contiguous `N × D` row-major matrix.
@@ -1032,7 +1035,7 @@ public enum UploadDuplicateChecker {
 
         for photo in libraryPhotos {
             let sameTime: Bool = {
-                guard let localDate = fingerprint.dateTaken, let remoteDate = photo.dateTaken else {
+                guard let localDate = fingerprint.dateTaken, let remoteDate = photo.momentTaken else {
                     return false
                 }
                 return abs(localDate.timeIntervalSince(remoteDate)) <= 2.0
@@ -1051,7 +1054,7 @@ public enum UploadDuplicateChecker {
                 return (lw == rw && lh == rh) || (lw == rh && lh == rw)
             }()
 
-            let datesDiffer = fingerprint.dateTaken != nil && photo.dateTaken != nil && !sameTime
+            let datesDiffer = !sameTime && fingerprint.dateTaken.map { photo.wasTakenAtAnotherTime(than: $0) } ?? false
 
             // Capture time alone says nothing: burst frames and other cameras share it.
             let match: (reason: String, isHighConfidence: Bool)

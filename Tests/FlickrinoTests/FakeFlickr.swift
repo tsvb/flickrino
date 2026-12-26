@@ -1,5 +1,6 @@
 import FlickrKit
 import Foundation
+import SQLite3
 import Synchronization
 import Testing
 @testable import Flickrino
@@ -143,6 +144,10 @@ final class FakeFlickr: Sendable {
             return Self.json(["stat": "ok", "photos": Self.page(ids, parameters, state)])
         case "flickr.photos.recentlyUpdated":
             let ids = state.recent.filter { state.photos[$0] != nil }
+            return Self.json(["stat": "ok", "photos": Self.page(ids, parameters, state)])
+        case "flickr.photos.getNotInSet":
+            let filed = Set(state.albums.flatMap(\.photoIDs))
+            let ids = state.photos.keys.filter { !filed.contains($0) }.sorted()
             return Self.json(["stat": "ok", "photos": Self.page(ids, parameters, state)])
         case "flickr.photosets.getList":
             let albums = state.albums.map {
@@ -417,4 +422,17 @@ func withTemporaryFolder(_ body: @MainActor (URL) async throws -> Void) async th
     try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
     defer { try? FileManager.default.removeItem(at: folder) }
     try await body(folder)
+}
+
+/// Overwrites all but the first page of an index, which may be open.
+func damageIndex(at url: URL) throws {
+    var db: OpaquePointer?
+    try #require(sqlite3_open(url.path, &db) == SQLITE_OK)
+    // Moves everything out of the log, so that open connections read the damaged pages.
+    sqlite3_exec(db, "PRAGMA wal_checkpoint(TRUNCATE);", nil, nil, nil)
+    sqlite3_close(db)
+    var bytes = try Data(contentsOf: url)
+    let pageSize = Int(bytes[16]) << 8 | Int(bytes[17])
+    bytes.replaceSubrange(pageSize..., with: Data(repeating: 0xFF, count: bytes.count - pageSize))
+    try bytes.write(to: url)
 }

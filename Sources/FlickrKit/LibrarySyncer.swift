@@ -160,11 +160,16 @@ public enum LibrarySyncer {
         var stats = try await index.stats()
 
         // If the user switched Flickr accounts, wipe both the SQLite index and EXIF cache cleanly first.
-        if let existingUser = stats.userID, existingUser != token.userID {
+        var existingUser = stats.userID
+        if existingUser == nil { existingUser = try await index.metaValue(for: LibraryIndex.salvagedUserKey) }
+        if let existingUser, existingUser != token.userID {
             try await index.clear()
             await exifCache?.clear()
             stats = try await index.stats()
         }
+        // Anything else that uses the index may find it damaged and start a new file, without an error
+        // here. What this sync stored is gone then, so it must not record the library as complete.
+        let file = await index.fileRevision
 
         let didChange: Bool
         if forceFull || stats.lastFullSync == nil {
@@ -172,6 +177,7 @@ public enum LibrarySyncer {
                 client: client,
                 userID: token.userID,
                 index: index,
+                file: file,
                 exifCache: exifCache,
                 onPageIndexed: onPageIndexed,
                 onProgress: onProgress
@@ -183,6 +189,7 @@ public enum LibrarySyncer {
                 userID: token.userID,
                 since: try await updatesSince(stats, index: index),
                 index: index,
+                file: file,
                 exifCache: exifCache,
                 onProgress: onProgress
             )
@@ -198,6 +205,7 @@ public enum LibrarySyncer {
         client: FlickrClient,
         userID: String,
         index: LibraryIndex,
+        file: Int,
         exifCache: ExifCache?,
         onPageIndexed: (@Sendable () async -> Void)?,
         onProgress: @Sendable @escaping (SyncProgress) -> Void
@@ -211,7 +219,7 @@ public enum LibrarySyncer {
         guard !firstPage.photos.isEmpty || firstPage.total == 0 else { throw incompleteListing }
 
         try await index.upsertPhotos(firstPage.photos, requestedAt: startedAt)
-        try await index.setMetaValue(userID, for: "user_id")
+        try await index.setMetaValue(userID, for: "user_id", ifFileIs: file)
         if let onPageIndexed { await onPageIndexed() }
 
         var listing = try await readListing(startedAt: startedAt, firstPage: ListingPage(firstPage)) { page in
@@ -230,7 +238,7 @@ public enum LibrarySyncer {
         }
         let removal = try await removePhotosMissing(from: listing, client: client, index: index)
         if removal.isConclusive {
-            try await recordLibraryCheck(total: listing.total, index: index)
+            try await recordLibraryCheck(total: listing.total, index: index, file: file)
         }
 
         // Paging can take minutes, so ask again rather than trust the list from the start.
@@ -240,9 +248,9 @@ public enum LibrarySyncer {
 
         // Cancellation stops paging without raising an error, so check before moving the watermark.
         try Task.checkCancellation()
-        try await index.setMetaValue(userID, for: "user_id")
-        try await index.setMetaValue(String(startedAt.timeIntervalSince1970), for: "last_full_sync")
-        try await recordUpdatesRead(startedAt: startedAt, serverDate: firstPage.serverDate, index: index)
+        try await index.setMetaValue(userID, for: "user_id", ifFileIs: file)
+        try await index.setMetaValue(String(startedAt.timeIntervalSince1970), for: "last_full_sync", ifFileIs: file)
+        try await recordUpdatesRead(startedAt: startedAt, serverDate: firstPage.serverDate, index: index, file: file)
         try? await index.optimize()
     }
 
@@ -251,6 +259,7 @@ public enum LibrarySyncer {
         userID: String,
         since: Date,
         index: LibraryIndex,
+        file: Int,
         exifCache: ExifCache?,
         onProgress: @Sendable @escaping (SyncProgress) -> Void
     ) async throws -> Bool {
@@ -271,7 +280,7 @@ public enum LibrarySyncer {
         var didReconcile = false
         var missingPhotosError: Error?
         do {
-            didReconcile = try await reconcile(remoteTotal: remoteTotal, client: client, index: index)
+            didReconcile = try await reconcile(remoteTotal: remoteTotal, client: client, index: index, file: file)
         } catch {
             try Task.checkCancellation()
             if error is LibraryIndexError { throw error }
@@ -294,8 +303,8 @@ public enum LibrarySyncer {
         // Cancellation stops paging without raising an error, so check before moving the watermark.
         try Task.checkCancellation()
         if let missingPhotosError { throw missingPhotosError }
-        try await index.setMetaValue(userID, for: "user_id")
-        try await recordUpdatesRead(startedAt: startedAt, serverDate: updates.serverDate, index: index)
+        try await index.setMetaValue(userID, for: "user_id", ifFileIs: file)
+        try await recordUpdatesRead(startedAt: startedAt, serverDate: updates.serverDate, index: index, file: file)
         return !updates.ids.isEmpty || didReconcile || didAlbumListChange || didMembershipChange || didIngestExif
     }
 
@@ -320,10 +329,12 @@ public enum LibrarySyncer {
 
     /// `recentlyUpdated` compares with Flickr's clock, so the starting point comes from there when it
     /// can. A Mac's clock may be off, which needs a wider overlap to not skip changes.
-    private static func recordUpdatesRead(startedAt: Date, serverDate: Date?, index: LibraryIndex) async throws {
+    private static func recordUpdatesRead(
+        startedAt: Date, serverDate: Date?, index: LibraryIndex, file: Int
+    ) async throws {
         let since = serverDate?.addingTimeInterval(-5 * 60) ?? startedAt.addingTimeInterval(-60 * 60)
-        try await index.setMetaValue(String(since.timeIntervalSince1970), for: updatesSinceKey)
-        try await index.setMetaValue(String(startedAt.timeIntervalSince1970), for: "last_incremental_sync")
+        try await index.setMetaValue(String(since.timeIntervalSince1970), for: updatesSinceKey, ifFileIs: file)
+        try await index.setMetaValue(String(startedAt.timeIntervalSince1970), for: "last_incremental_sync", ifFileIs: file)
     }
 
     private static func updatesSince(_ stats: IndexStats, index: LibraryIndex) async throws -> Date {
@@ -455,7 +466,9 @@ public enum LibrarySyncer {
 
     /// Adds photos the index missed and removes those deleted on flickr.com. Costs nothing when the
     /// counts agree and the last full comparison is recent. Returns whether anything changed.
-    private static func reconcile(remoteTotal: Int, client: FlickrClient, index: LibraryIndex) async throws -> Bool {
+    private static func reconcile(
+        remoteTotal: Int, client: FlickrClient, index: LibraryIndex, file: Int
+    ) async throws -> Bool {
         let difference = try await index.photoCount() - remoteTotal
         let lastCheck = try await index.metaValue(for: libraryCheckKey).flatMap(Double.init)
         let age = lastCheck.map { Date().timeIntervalSince1970 - $0 }
@@ -478,15 +491,15 @@ public enum LibrarySyncer {
         }
         let removal = try await removePhotosMissing(from: listing, client: client, index: index)
         if removal.isConclusive {
-            try await recordLibraryCheck(total: listing.total, index: index)
+            try await recordLibraryCheck(total: listing.total, index: index, file: file)
         }
         return !missing.isEmpty || removal.removed > 0
     }
 
-    private static func recordLibraryCheck(total: Int, index: LibraryIndex) async throws {
+    private static func recordLibraryCheck(total: Int, index: LibraryIndex, file: Int) async throws {
         let difference = try await index.photoCount() - total
-        try await index.setMetaValue(difference == 0 ? nil : String(difference), for: deletionCheckKey)
-        try await index.setMetaValue(String(Date().timeIntervalSince1970), for: libraryCheckKey)
+        try await index.setMetaValue(difference == 0 ? nil : String(difference), for: deletionCheckKey, ifFileIs: file)
+        try await index.setMetaValue(String(Date().timeIntervalSince1970), for: libraryCheckKey, ifFileIs: file)
     }
 
     /// Indexes photos that a listing mentions but paging skipped.

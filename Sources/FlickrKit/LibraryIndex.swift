@@ -213,7 +213,12 @@ public actor LibraryIndex {
     private let fileURL: URL?
     private var connectionBox: ConnectionBox?
     /// Set when SQLite finds damage, so the next use starts a new file.
-    private var isDamaged = false
+    private var isDamaged = false {
+        didSet { if isDamaged, !oldValue { damageHandler?() } }
+    }
+    private var damageHandler: (@Sendable () -> Void)?
+    /// Counts the times a damaged file was replaced, so that sync notices if what it stored is gone.
+    private(set) var fileRevision = 0
 
     // Sync replaces album data with replies that may be older than a change the app saved meanwhile.
     // These count the app's own changes, so sync can tell and ask again.
@@ -309,14 +314,72 @@ public actor LibraryIndex {
             guard FileManager.default.fileExists(atPath: source.path) else { continue }
             try FileManager.default.moveItem(at: source, to: folder.appendingPathComponent(name + suffix))
         }
-        let db = try openConnection()
+        fileRevision += 1
+        let salvaged = Self.salvageAnalyses(from: folder.appendingPathComponent(name))
+        _ = try openConnection()
         isDamaged = false
-        let stmt = try prepare(db, "INSERT OR REPLACE INTO sync_meta (key, value) VALUES (?, ?);")
-        defer { sqlite3_finalize(stmt) }
-        bindText(stmt, 1, Self.damagedCopyKey)
-        bindText(stmt, 2, name)
-        try stepDone(db, stmt)
-        return db
+        try setMetaValue(name, for: Self.damagedCopyKey)
+        if let salvaged {
+            // Not `user_id`, which would make these few photos pass for the library.
+            try setMetaValue(salvaged.userID, for: Self.salvagedUserKey)
+            try saveVisionResults(salvaged.results)
+        }
+        return try connection()
+    }
+
+    static let salvagedUserKey = "salvaged_user_id"
+
+    /// Reads the AI results that a damaged file still gives up. Damage usually affects a few pages, so
+    /// this reads from the start until it hits some, and then from the end.
+    private static func salvageAnalyses(from url: URL) -> (userID: String, results: [VisionResult])? {
+        var handle: OpaquePointer?
+        let rc = sqlite3_open_v2(url.path, &handle, SQLITE_OPEN_READONLY | SQLITE_OPEN_FULLMUTEX, nil)
+        guard let handle else { return nil }
+        let box = ConnectionBox(handle)
+        guard rc == SQLITE_OK else { return nil }
+
+        return withExtendedLifetime(box) {
+            /// Returns whether every row could be read.
+            func read(_ sql: String, row: (OpaquePointer) -> Void) -> Bool {
+                var stmt: OpaquePointer?
+                defer { sqlite3_finalize(stmt) }
+                guard sqlite3_prepare_v2(handle, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else { return false }
+                while true {
+                    switch sqlite3_step(stmt) {
+                    case SQLITE_ROW: row(stmt)
+                    case SQLITE_DONE: return true
+                    default: return false
+                    }
+                }
+            }
+
+            // Without the account they belong to, they could end up in someone else's library.
+            var userID = ""
+            var version: Int64 = 0
+            _ = read("SELECT value FROM sync_meta WHERE key = 'user_id';") { userID = columnText($0, 0) }
+            _ = read("PRAGMA user_version;") { version = sqlite3_column_int64($0, 0) }
+            guard !userID.isEmpty else { return nil }
+
+            var columns = "\(photoColumns), \(visionColumns)"
+            if version < 7 { columns = columns.replacingOccurrences(of: "date_taken_granularity", with: "0") }
+            let decoder = JSONDecoder()
+            var results: [String: VisionResult] = [:]
+            for order in ["ASC", "DESC"] {
+                let isComplete = read("SELECT \(columns) FROM photos NOT INDEXED WHERE vision_has = 1 ORDER BY rowid \(order);") {
+                    let result = decodeAnalysis(from: $0, decoder: decoder)
+                    if !result.photo.id.isEmpty { results[result.photo.id] = result }
+                }
+                if isComplete { break }
+            }
+            return (userID, Array(results.values))
+        }
+    }
+
+    /// Runs `handler` when damage is found, so that the app can refill the index without waiting for
+    /// the next sync.
+    public func setDamageHandler(_ handler: @escaping @Sendable () -> Void) {
+        damageHandler = handler
+        if isDamaged { handler() }
     }
 
     private func damagedCopyPrefix(for fileURL: URL) -> String {
@@ -678,6 +741,8 @@ public actor LibraryIndex {
                     ALTER TABLE albums ADD COLUMN members_checked_at REAL NOT NULL DEFAULT 0;
                     ALTER TABLE albums ADD COLUMN members_stale INTEGER NOT NULL DEFAULT 0;
                     DELETE FROM photo_embeddings;
+                    -- The next sync reads everything again, to learn how exact each capture date is.
+                    DELETE FROM sync_meta WHERE key = 'last_full_sync';
                     PRAGMA user_version = 7;
                 """)
             }
@@ -709,6 +774,16 @@ public actor LibraryIndex {
             bindText(stmt, 1, key)
             try stepDone(db, stmt)
         }
+    }
+
+    /// Records something that is true only of the file that `fileRevision` was read for. Throws as
+    /// damage if that file has been replaced since.
+    func setMetaValue(_ value: String?, for key: String, ifFileIs revision: Int) throws {
+        _ = try connection()
+        guard revision == fileRevision else {
+            throw LibraryIndexError.sqlite(code: SQLITE_CORRUPT, message: "The index was replaced.")
+        }
+        try setMetaValue(value, for: key)
     }
 
     public func stats() throws -> IndexStats {
@@ -1948,9 +2023,7 @@ public actor LibraryIndex {
         let db = try connection()
         let decoder = JSONDecoder()
         let stmt = try prepare(db, """
-            SELECT \(Self.photoColumns),
-                   vision_summary, vision_title, vision_tags_json, vision_subjects_json,
-                   vision_quality, vision_notes, vision_model, vision_input_tokens, vision_output_tokens
+            SELECT \(Self.photoColumns), \(Self.visionColumns)
             FROM photos
             WHERE vision_has = 1;
         """)
@@ -1958,26 +2031,35 @@ public actor LibraryIndex {
 
         var results: [String: VisionResult] = [:]
         while try stepOptionalRow(db, stmt) {
-            let photo = decodePhoto(from: stmt, decoder: decoder)
-            let base = Self.photoColumnCount
-            let analysis = VisionAnalysis(
+            let result = Self.decodeAnalysis(from: stmt, decoder: decoder)
+            results[result.photo.id] = result
+        }
+        return results
+    }
+
+    private static let visionColumns = """
+        vision_summary, vision_title, vision_tags_json, vision_subjects_json,
+        vision_quality, vision_notes, vision_model, vision_input_tokens, vision_output_tokens
+    """
+
+    /// Decodes a row of `photoColumns` followed by `visionColumns`.
+    private static func decodeAnalysis(from stmt: OpaquePointer, decoder: JSONDecoder) -> VisionResult {
+        let base = photoColumnCount
+        return VisionResult(
+            photo: decodePhoto(from: stmt, decoder: decoder),
+            analysis: VisionAnalysis(
                 summary: columnText(stmt, base + 0),
                 suggestedTitle: columnText(stmt, base + 1),
                 suggestedTags: decodeColumn(stmt, base + 2, decoder: decoder, fast: CompactJSON.stringArray) ?? [],
                 subjects: decodeColumn(stmt, base + 3, decoder: decoder, fast: CompactJSON.stringArray) ?? [],
                 quality: columnText(stmt, base + 4),
                 notes: columnText(stmt, base + 5)
-            )
-            results[photo.id] = VisionResult(
-                photo: photo,
-                analysis: analysis,
-                error: nil,
-                model: columnText(stmt, base + 6),
-                inputTokens: Int(sqlite3_column_int64(stmt, base + 7)),
-                outputTokens: Int(sqlite3_column_int64(stmt, base + 8))
-            )
-        }
-        return results
+            ),
+            error: nil,
+            model: columnText(stmt, base + 6),
+            inputTokens: Int(sqlite3_column_int64(stmt, base + 7)),
+            outputTokens: Int(sqlite3_column_int64(stmt, base + 8))
+        )
     }
 
     // MARK: - Tag Queries
@@ -2937,40 +3019,6 @@ public actor LibraryIndex {
         try stepDone(db, insFTS)
     }
 
-    private func decodePhoto(from stmt: OpaquePointer, decoder: JSONDecoder) -> Photo {
-        let tags = decodeColumn(stmt, 10, decoder: decoder, fast: CompactJSON.stringArray) ?? []
-        let urls = decodeColumn(stmt, 24, decoder: decoder, fast: CompactJSON.stringMap) ?? [:]
-
-        return Photo(
-            id: columnText(stmt, 0),
-            ownerID: columnText(stmt, 1),
-            secret: columnText(stmt, 2),
-            server: columnText(stmt, 3),
-            farm: Int(sqlite3_column_int64(stmt, 4)),
-            title: columnText(stmt, 5),
-            description: columnText(stmt, 6),
-            isPublic: sqlite3_column_int64(stmt, 7) != 0,
-            isFriend: sqlite3_column_int64(stmt, 8) != 0,
-            isFamily: sqlite3_column_int64(stmt, 9) != 0,
-            tags: tags,
-            views: Int(sqlite3_column_int64(stmt, 11)),
-            faves: Int(sqlite3_column_int64(stmt, 12)),
-            comments: Int(sqlite3_column_int64(stmt, 13)),
-            license: columnText(stmt, 14),
-            media: columnText(stmt, 15),
-            dateTaken: columnOptionalDouble(stmt, 16).map { Date(timeIntervalSince1970: $0) },
-            dateTakenGranularity: Int(sqlite3_column_int64(stmt, 25)),
-            dateUploaded: columnOptionalDouble(stmt, 17).map { Date(timeIntervalSince1970: $0) },
-            latitude: columnOptionalDouble(stmt, 18),
-            longitude: columnOptionalDouble(stmt, 19),
-            originalSecret: columnOptionalText(stmt, 20),
-            originalFormat: columnOptionalText(stmt, 21),
-            originalWidth: columnOptionalInt(stmt, 22),
-            originalHeight: columnOptionalInt(stmt, 23),
-            urls: urls
-        )
-    }
-
     private func decodeAlbum(from stmt: OpaquePointer, startIndex base: Int32) -> Album {
         Album(
             id: columnText(stmt, base + 0),
@@ -2993,7 +3041,7 @@ public actor LibraryIndex {
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             // A term with no letters or digits ("&" in "Black & White") yields no FTS5 tokens,
             // and ANDing an empty phrase would match nothing at all.
-            guard cleaned.unicodeScalars.contains(where: CharacterSet.alphanumerics.contains) else { continue }
+            guard cleaned.unicodeScalars.contains(where: isIndexed) else { continue }
             let escaped = cleaned.replacingOccurrences(of: "\"", with: "\"\"")
             if cleaned.contains(where: \.isWhitespace) {
                 parts.append("\"\(escaped)\"")
@@ -3002,6 +3050,18 @@ public actor LibraryIndex {
             }
         }
         return parts.joined(separator: joiner)
+    }
+
+    /// Whether FTS5's tokenizer keeps a character. `CharacterSet.alphanumerics` also has combining
+    /// marks, such as the invisible one that ends many emoji.
+    private static func isIndexed(_ scalar: Unicode.Scalar) -> Bool {
+        switch scalar.properties.generalCategory {
+        case .uppercaseLetter, .lowercaseLetter, .titlecaseLetter, .modifierLetter, .otherLetter,
+             .decimalNumber, .letterNumber, .otherNumber, .privateUse:
+            return true
+        default:
+            return false
+        }
     }
 
     private static func escapeLike(_ value: String) -> String {
@@ -3298,36 +3358,72 @@ public actor LibraryIndex {
     private func bindOptionalInt(_ stmt: OpaquePointer, _ idx: Int32, _ value: Int?) {
         if let value { sqlite3_bind_int64(stmt, idx, Int64(value)) } else { sqlite3_bind_null(stmt, idx) }
     }
+}
 
-    private func columnText(_ stmt: OpaquePointer, _ idx: Int32) -> String {
-        guard let ptr = sqlite3_column_text(stmt, idx) else { return "" }
-        let length = Int(sqlite3_column_bytes(stmt, idx))
-        guard length > 0 else { return "" }
-        let buffer = UnsafeBufferPointer(start: ptr, count: length)
-        return String(decoding: buffer, as: UTF8.self)
-    }
+// MARK: - Reading Rows
 
-    /// Decodes a JSON text column in place, using `JSONDecoder` only when `fast` declines the input.
-    private func decodeColumn<Value: Decodable>(
-        _ stmt: OpaquePointer,
-        _ idx: Int32,
-        decoder: JSONDecoder,
-        fast: (UnsafeBufferPointer<UInt8>) -> Value?
-    ) -> Value? {
-        guard let ptr = sqlite3_column_text(stmt, idx) else { return nil }
-        let bytes = UnsafeBufferPointer(start: ptr, count: Int(sqlite3_column_bytes(stmt, idx)))
-        return fast(bytes) ?? (try? decoder.decode(Value.self, from: Data(bytes)))
-    }
+private func decodePhoto(from stmt: OpaquePointer, decoder: JSONDecoder) -> Photo {
+    let tags = decodeColumn(stmt, 10, decoder: decoder, fast: CompactJSON.stringArray) ?? []
+    let urls = decodeColumn(stmt, 24, decoder: decoder, fast: CompactJSON.stringMap) ?? [:]
 
-    private func columnOptionalText(_ stmt: OpaquePointer, _ idx: Int32) -> String? {
-        sqlite3_column_type(stmt, idx) == SQLITE_NULL ? nil : columnText(stmt, idx)
-    }
+    return Photo(
+        id: columnText(stmt, 0),
+        ownerID: columnText(stmt, 1),
+        secret: columnText(stmt, 2),
+        server: columnText(stmt, 3),
+        farm: Int(sqlite3_column_int64(stmt, 4)),
+        title: columnText(stmt, 5),
+        description: columnText(stmt, 6),
+        isPublic: sqlite3_column_int64(stmt, 7) != 0,
+        isFriend: sqlite3_column_int64(stmt, 8) != 0,
+        isFamily: sqlite3_column_int64(stmt, 9) != 0,
+        tags: tags,
+        views: Int(sqlite3_column_int64(stmt, 11)),
+        faves: Int(sqlite3_column_int64(stmt, 12)),
+        comments: Int(sqlite3_column_int64(stmt, 13)),
+        license: columnText(stmt, 14),
+        media: columnText(stmt, 15),
+        dateTaken: columnOptionalDouble(stmt, 16).map { Date(timeIntervalSince1970: $0) },
+        dateTakenGranularity: Int(sqlite3_column_int64(stmt, 25)),
+        dateUploaded: columnOptionalDouble(stmt, 17).map { Date(timeIntervalSince1970: $0) },
+        latitude: columnOptionalDouble(stmt, 18),
+        longitude: columnOptionalDouble(stmt, 19),
+        originalSecret: columnOptionalText(stmt, 20),
+        originalFormat: columnOptionalText(stmt, 21),
+        originalWidth: columnOptionalInt(stmt, 22),
+        originalHeight: columnOptionalInt(stmt, 23),
+        urls: urls
+    )
+}
 
-    private func columnOptionalDouble(_ stmt: OpaquePointer, _ idx: Int32) -> Double? {
-        sqlite3_column_type(stmt, idx) == SQLITE_NULL ? nil : sqlite3_column_double(stmt, idx)
-    }
+private func columnText(_ stmt: OpaquePointer, _ idx: Int32) -> String {
+    guard let ptr = sqlite3_column_text(stmt, idx) else { return "" }
+    let length = Int(sqlite3_column_bytes(stmt, idx))
+    guard length > 0 else { return "" }
+    let buffer = UnsafeBufferPointer(start: ptr, count: length)
+    return String(decoding: buffer, as: UTF8.self)
+}
 
-    private func columnOptionalInt(_ stmt: OpaquePointer, _ idx: Int32) -> Int? {
-        sqlite3_column_type(stmt, idx) == SQLITE_NULL ? nil : Int(sqlite3_column_int64(stmt, idx))
-    }
+/// Decodes a JSON text column in place, using `JSONDecoder` only when `fast` declines the input.
+private func decodeColumn<Value: Decodable>(
+    _ stmt: OpaquePointer,
+    _ idx: Int32,
+    decoder: JSONDecoder,
+    fast: (UnsafeBufferPointer<UInt8>) -> Value?
+) -> Value? {
+    guard let ptr = sqlite3_column_text(stmt, idx) else { return nil }
+    let bytes = UnsafeBufferPointer(start: ptr, count: Int(sqlite3_column_bytes(stmt, idx)))
+    return fast(bytes) ?? (try? decoder.decode(Value.self, from: Data(bytes)))
+}
+
+private func columnOptionalText(_ stmt: OpaquePointer, _ idx: Int32) -> String? {
+    sqlite3_column_type(stmt, idx) == SQLITE_NULL ? nil : columnText(stmt, idx)
+}
+
+private func columnOptionalDouble(_ stmt: OpaquePointer, _ idx: Int32) -> Double? {
+    sqlite3_column_type(stmt, idx) == SQLITE_NULL ? nil : sqlite3_column_double(stmt, idx)
+}
+
+private func columnOptionalInt(_ stmt: OpaquePointer, _ idx: Int32) -> Int? {
+    sqlite3_column_type(stmt, idx) == SQLITE_NULL ? nil : Int(sqlite3_column_int64(stmt, idx))
 }

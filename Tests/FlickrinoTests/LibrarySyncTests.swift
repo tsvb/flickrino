@@ -154,6 +154,40 @@ struct LibrarySyncTests {
         }
     }
 
+    @Test("Damage found outside a sync refills the index by itself")
+    func damagedWhileInUse() async throws {
+        try await withTemporaryFolder { folder in
+            let url = folder.appendingPathComponent("library.sqlite")
+            let model = makeModel(FakeFlickr(library(1...3)), index: LibraryIndex(fileURL: url))
+            await model.refreshAll()
+            try await finishSync(model)
+
+            try damageIndex(at: url)
+            _ = try? await model.libraryIndex.stats()
+            try await eventually("the library is read again") {
+                model.banner?.message.contains("was damaged") == true && model.isLocalIndexComplete
+            }
+            #expect(shownIDs(model) == ["1", "2", "3"])
+        }
+    }
+
+    @Test("Until albums have been read, photos outside albums are asked for, not guessed")
+    func unfiledBeforeAlbumsAreRead() async throws {
+        let server = FakeFlickr(library(1...3), albums: [.init(id: "a1", title: "Trip", photoIDs: ["1", "2"])])
+        let index = LibraryIndex(inMemory: true)
+        try await index.upsertPhotos((1...3).map { Photo(id: String($0)) })
+        try await index.setMetaValue(FakeFlickr.userID, for: "user_id")
+        let model = makeModel(server, index: index)
+        await model.refreshIndexStats()
+        #expect(model.isLocalIndexReady)
+
+        model.source = .notInAlbum
+        await model.loadPhotos(reset: true)
+        #expect(shownIDs(model) == ["3"])
+        #expect(await model.photosInScope(.notInAlbum).map(\.id) == ["3"])
+        #expect(await model.suggestedUnfiledShoots().flatMap(\.photos).allSatisfy { $0.id == "3" })
+    }
+
     @Test("When nothing could be indexed, the grid still loads straight from Flickr")
     func fallsBackToLiveLoading() async throws {
         let server = FakeFlickr(library(1...3))

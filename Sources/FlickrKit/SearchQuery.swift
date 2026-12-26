@@ -85,6 +85,20 @@ public struct ParsedSearchQuery: Sendable, Equatable {
         !includeTerms.isEmpty || !excludeTerms.isEmpty
     }
 
+    /// Whether the query has anything besides words to search for.
+    var hasTokens: Bool {
+        var rest = self
+        rest.includeTerms = []
+        rest.excludeTerms = []
+        return !rest.isEmpty
+    }
+
+    /// The words alone, in the syntax Flickr's own search shares.
+    var plainText: String {
+        func quoted(_ term: String) -> String { term.contains(where: \.isWhitespace) ? "\"\(term)\"" : term }
+        return (includeTerms.map(quoted) + excludeTerms.map { "-\(quoted($0))" }).joined(separator: " ")
+    }
+
     public static let maxInputLength = 4_096
     public static let maxTokenCount = 64
 

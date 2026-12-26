@@ -468,8 +468,8 @@ public enum GPXMatcher {
             return GPXMatchSummary(
                 matches: [],
                 skippedAlreadyGeotagged: 0,
-                skippedNoDate: photos.filter { $0.dateTaken == nil }.count,
-                unmatchedOutOfRange: photos.filter { $0.dateTaken != nil }.count
+                skippedNoDate: photos.filter { $0.momentTaken == nil }.count,
+                unmatchedOutOfRange: photos.filter { $0.momentTaken != nil }.count
             )
         }
 
@@ -483,7 +483,7 @@ public enum GPXMatcher {
                 skippedGeo += 1
                 continue
             }
-            guard let wallClock = photo.dateTaken else {
+            guard let wallClock = photo.momentTaken else {
                 skippedNoDate += 1
                 continue
             }
@@ -545,7 +545,7 @@ public enum GPXMatcher {
         var photoTimes: [TimeInterval] = []
         photoTimes.reserveCapacity(min(photos.count, 256))
         for photo in photos {
-            if let taken = photo.dateTaken {
+            if let taken = photo.momentTaken {
                 let ts = taken.timeIntervalSince1970
                 if ts >= windowLower && ts <= windowUpper {
                     photoTimes.append(ts)

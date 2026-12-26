@@ -100,6 +100,19 @@ struct PhotoFilterTests {
         #expect(photoset.keys.sorted() == ["media", "privacy_filter"])
     }
 
+    @Test("Flickr's own search gets the words, and the rest is reported as ignored")
+    func searchTokensStayHere() {
+        var filter = PhotoFilter()
+        filter.text = #"beach is:untagged camera:nikon -"golden gate""#
+        #expect(filter.searchParameters()["text"] == #"beach -"golden gate""#)
+        #expect(filter.unsupported(by: .search).count == 1)
+
+        filter.text = "is:untagged"
+        #expect(filter.searchParameters()["text"] == nil)
+        filter.text = "beach"
+        #expect(filter.unsupported(by: .search).isEmpty)
+    }
+
     @Test("reports which filters a method will ignore")
     func capabilityReporting() {
         var filter = PhotoFilter()
