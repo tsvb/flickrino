@@ -213,9 +213,11 @@ struct UploadQueueTests {
             #expect(model.source == .aiQueue)
             #expect(model.visionQueue.items.map(\.id) == ["1001"])
             #expect(!model.visionQueue.isRunning)
-            let override = model.visionQueue.items.first?.autoApplyOverride
-            #expect((override != nil) == autoApply)
-            #expect(override?.applyTitle != true)
+            // The sheet's choice always wins over the queue's own switches, on or off.
+            let override = try #require(model.visionQueue.items.first?.autoApplyOverride)
+            #expect(override.mergeTags == autoApply)
+            #expect(override.fillEmptyDescription == autoApply)
+            #expect(!override.applyTitle)
         }
     }
 

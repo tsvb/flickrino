@@ -5,6 +5,8 @@ import Foundation
 struct VisionExecutionContext: Sendable {
     var anthropicKey: String
     var geminiCredential: GeminiCredential?
+    /// Why `geminiCredential` is missing, when signing in or refreshing failed.
+    var geminiCredentialError: String? = nil
     var settings: VisionSettings
 }
 
@@ -26,13 +28,15 @@ enum VisionRunner {
         }
 
         if settings.provider == .claude && exec.anthropicKey.isEmpty {
-            return VisionResult(photo: photo, error: VisionError.noAPIKey.localizedDescription, model: modelID)
+            return VisionResult(photo: photo, error: VisionError.noAPIKey.localizedDescription, model: modelID, stopsRun: true)
         }
         if settings.provider == .gemini && exec.geminiCredential == nil {
             return VisionResult(
                 photo: photo,
-                error: "Configure a Gemini API key or Google Cloud OAuth sign-in in Settings → AI.",
-                model: modelID
+                error: exec.geminiCredentialError
+                    ?? "Configure a Gemini API key or Google Cloud OAuth sign-in in Settings → AI.",
+                model: modelID,
+                stopsRun: true
             )
         }
 
@@ -115,13 +119,26 @@ enum VisionRunner {
             return VisionResult(photo: photo, error: cancelledErrorMessage, model: modelID)
         } catch {
             let safeMessage = HardenedSession.redactSensitiveText(error.localizedDescription)
-            return VisionResult(photo: photo, error: safeMessage, model: modelID)
+            return VisionResult(photo: photo, error: safeMessage, model: modelID, stopsRun: stopsRun(error))
+        }
+    }
+
+    /// Whether the next photo would fail the same way: a bad key, no credit, or nothing to connect to.
+    static func stopsRun(_ error: Error) -> Bool {
+        if let vision = error as? VisionError { return vision.stopsRun }
+        guard let url = error as? URLError else { return false }
+        switch url.code {
+        case .notConnectedToInternet, .cannotConnectToHost, .cannotFindHost, .dnsLookupFailed,
+             .secureConnectionFailed, .serverCertificateUntrusted, .appTransportSecurityRequiresSecureConnection:
+            return true
+        default:
+            return false
         }
     }
 
     @MainActor
     static func analyze(photo: Photo, model: AppModel) async -> VisionResult {
-        let exec = await model.makeVisionExecutionContext()
+        let exec = await model.makeVisionExecutionContext(for: model.visionSettings)
         return await analyze(photo: photo, context: exec)
     }
 
@@ -228,7 +245,7 @@ enum VisionPricing {
     /// Approximate paid-tier USD per 1M input/output tokens (ordered from most specific to general for prefix matching).
     static let rates: [(prefix: String, input: Double, output: Double)] = [
         ("claude-opus-5", 5.0, 25.0),
-        ("claude-sonnet-5", 3.0, 15.0),
+        ("claude-sonnet-5", 2.0, 10.0),
         ("claude-haiku-5", 1.0, 5.0),
         ("claude-haiku-4-5", 1.0, 5.0),
         ("gemini-helium", 1.50, 7.50),
@@ -278,6 +295,37 @@ enum VisionPricing {
         return String(format: "~$%.2f", value)
     }
 
+    /// Estimated cost of analyzing `count` photos, or 0 when the provider charges nothing.
+    static func preflightCost(count: Int, settings: VisionSettings) -> Double {
+        guard count > 0, let tokens = typicalTokens(settings) else { return 0 }
+        return cost(model: settings.activeModelID, input: count * tokens.input, output: count * tokens.output)
+    }
+
+    /// Typical usage per photo for providers that bill by the token.
+    private static func typicalTokens(_ settings: VisionSettings) -> (input: Int, output: Int)? {
+        switch settings.provider {
+        case .appleOnDevice, .applePrivateCloud, .localServer:
+            return nil
+        case .gemini:
+            if settings.geminiModel.lowercased().hasPrefix("gemma-") { return nil }
+            switch settings.geminiThinkingLevel {
+            case .minimal: return (600, 260)
+            case .low: return (600, 450)
+            case .medium: return (600, 900)
+            case .high, .auto: return (600, 1400)
+            }
+        case .claude:
+            if settings.model.hasPrefix("claude-haiku") { return (1600, 400) }
+            switch settings.effort {
+            case "low": return (1600, 500)
+            case "high": return (1600, 1800)
+            case "xhigh": return (1600, 3200)
+            case "max": return (1600, 5000)
+            default: return (1600, 950)
+            }
+        }
+    }
+
     /// Pre-flight batch cost estimate before starting an analysis run.
     static func preflightEstimate(count: Int, settings: VisionSettings) -> String {
         switch settings.provider {
@@ -286,46 +334,16 @@ enum VisionPricing {
         case .applePrivateCloud:
             return "Free · Apple Private Cloud"
         case .localServer:
-            let name = settings.localServerModel.isEmpty ? "Local" : settings.localServerModel
-            return "Free · \(name)"
-        case .gemini:
+            if let host = settings.remoteServerHost { return "Cost depends on \(host)" }
+            return "Free · \(settings.localServerModel.isEmpty ? "Local" : settings.localServerModel)"
+        case .gemini, .claude:
             guard count > 0 else { return "$0.00" }
-            if settings.geminiModel.lowercased().hasPrefix("gemma-") {
-                return "Free tier · \(settings.geminiModel)"
-            }
-            let outputPerPhoto: Int
-            switch settings.geminiThinkingLevel {
-            case .minimal: outputPerPhoto = 260
-            case .low: outputPerPhoto = 450
-            case .medium: outputPerPhoto = 900
-            case .high, .auto: outputPerPhoto = 1400
-            }
-            let est = estimate(model: settings.geminiModel, input: count * 600, output: count * outputPerPhoto)
-            if settings.geminiModel.contains("flash") || settings.geminiModel.lowercased().contains("helium") {
-                return "\(est) (or free tier)"
-            }
-            return est
-        case .claude:
-            guard count > 0 else { return "$0.00" }
-            let inputPerPhoto = 1600
-            let outputPerPhoto: Int
-            if settings.model.hasPrefix("claude-haiku") {
-                outputPerPhoto = 400
-            } else {
-                switch settings.effort {
-                case "low": outputPerPhoto = 500
-                case "medium": outputPerPhoto = 950
-                case "high": outputPerPhoto = 1800
-                case "xhigh": outputPerPhoto = 3200
-                case "max": outputPerPhoto = 5000
-                default: outputPerPhoto = 950
-                }
-            }
-            return estimate(
-                model: settings.model,
-                input: count * inputPerPhoto,
-                output: count * outputPerPhoto
-            )
+            let model = settings.activeModelID
+            guard let tokens = typicalTokens(settings) else { return "Free tier · \(model)" }
+            let est = estimate(model: model, input: count * tokens.input, output: count * tokens.output)
+            let lower = model.lowercased()
+            let mayBeFree = settings.provider == .gemini && (lower.contains("flash") || lower.contains("helium"))
+            return mayBeFree ? "\(est) (or free tier)" : est
         }
     }
 }

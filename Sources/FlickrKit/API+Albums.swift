@@ -79,6 +79,16 @@ public extension FlickrClient {
         ], httpMethod: "POST")
     }
 
+    /// The albums a photo is in right now, straight from Flickr.
+    func albumIDs(containing photoID: String) async throws -> [String] {
+        let json = try await call("flickr.photos.getAllContexts", ["photo_id": photoID])
+        // Albums come back as "set"; an unfiled photo has none. A reply with neither lists nothing we can trust.
+        guard json["stat"].string == "ok" else {
+            throw FlickrError.malformedResponse("Flickr didn't list this photo's albums")
+        }
+        return json["set"].array.compactMap { $0["id"].string }
+    }
+
     /// Deletes the album only. The photos themselves stay in the photostream.
     func deleteAlbum(_ albumID: String) async throws {
         try require(.write)

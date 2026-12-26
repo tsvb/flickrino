@@ -422,15 +422,8 @@ public enum AppleVisionAnalyzer {
                 .subtracting(["photo", "image", "photography", "picture"])
         ).sorted()
 
-        var summaryParts: [String] = []
-        if !subjects.isEmpty {
-            summaryParts.append("Detected elements: \(subjects.joined(separator: ", ")).")
-        }
-        if signals.faceCount > 0 {
-            summaryParts.append("Contains \(signals.faceCount) detected face\(signals.faceCount == 1 ? "" : "s").")
-        }
-        // Never copy verbatim OCR text into summary so photographed PII/secrets cannot
-        // leak into auto-applied public Flickr descriptions.
+        // Image labels alone can't make a caption worth publishing, and the summary and title can be
+        // applied to Flickr automatically. Leave both empty and say why; the tags are still useful.
 
         let quality: String
         if let score = signals.aestheticsScore {
@@ -447,6 +440,12 @@ public enum AppleVisionAnalyzer {
         }
 
         var noteParts: [String] = []
+        if settings.describe || settings.suggestTitle {
+            noteParts.append("Titles and descriptions need Apple Intelligence, which isn't available on this Mac.")
+        }
+        if signals.faceCount > 0 {
+            noteParts.append("\(signals.faceCount) face\(signals.faceCount == 1 ? "" : "s") detected.")
+        }
         if settings.assessQuality && signals.isUtility {
             noteParts.append("Flagged as a utility/screenshot-like image.")
         }
@@ -455,11 +454,7 @@ public enum AppleVisionAnalyzer {
             noteParts.append("Visible text detected (\(count) region\(count == 1 ? "" : "s"); text omitted for privacy).")
         }
 
-        let title = subjects.first.map { $0.prefix(1).uppercased() + $0.dropFirst() } ?? ""
-
         return VisionAnalysis(
-            summary: settings.describe ? summaryParts.joined(separator: " ") : "",
-            suggestedTitle: settings.suggestTitle ? title : "",
             suggestedTags: settings.suggestTags ? tags : [],
             subjects: subjects,
             quality: settings.assessQuality ? quality : "",

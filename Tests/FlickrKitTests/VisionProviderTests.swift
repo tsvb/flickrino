@@ -390,7 +390,7 @@ struct VisionProviderTests {
         #expect(VisionSettings(maxImageDimension: 50_000).maxImageDimension == 4096)
         let clampedDecoded = try JSONDecoder().decode(
             VisionSettings.self,
-            from: Data(#"{"maxImageDimension":999999,"allowRemoteLocalServerHTTPS":true}"#.utf8)
+            from: Data(#"{"maxImageDimension":999999,"allowRemoteLocalServerHTTPS":true,"localServerURL":"https://ai.example.com/v1"}"#.utf8)
         )
         #expect(clampedDecoded.maxImageDimension == 4096)
         #expect(clampedDecoded.allowRemoteLocalServerHTTPS == true)
@@ -536,7 +536,6 @@ struct VisionProviderTests {
             return (resp, Data(respBody.utf8))
         }
 
-        // Haiku -> max_tokens 2048
         let haikuSettings = VisionSettings(provider: .claude, model: "claude-haiku-4-5", effort: "high")
         let haiku = ClaudeVision(apiKey: "  sk-ant-trimmed-key \n", settings: haikuSettings, session: session)
         let (analysis, inTok, outTok) = try await haiku.analyze(imageData: Data([0xFF, 0xD8, 0xFF]))
@@ -546,7 +545,6 @@ struct VisionProviderTests {
         #expect(analysis.suggestedTitle == "Rocky Coast")
         #expect(analysis.suggestedTags == ["coast"])
 
-        // Opus low -> max_tokens 2048; Opus high -> max_tokens 8192
         let opusLow = ClaudeVision(
             apiKey: "sk-ant-trimmed-key",
             settings: VisionSettings(provider: .claude, model: "claude-opus-5", effort: "low"),
@@ -564,9 +562,11 @@ struct VisionProviderTests {
         let calls = captured.withLock { $0 }
         #expect(calls.count == 3)
         #expect(calls[0].apiKey == "sk-ant-trimmed-key")
-        #expect(calls[0].body.contains("\"max_tokens\":2048"))
-        #expect(calls[1].body.contains("\"max_tokens\":2048"))
-        #expect(calls[2].body.contains("\"max_tokens\":8192"))
+        #expect(calls[0].body.contains("\"max_tokens\":4096"))
+        #expect(calls[1].body.contains("\"max_tokens\":4096"))
+        #expect(calls[2].body.contains("\"max_tokens\":16000"))
+        // Haiku has no server-side fallback.
+        #expect(calls.map { $0.body.contains("\"fallbacks\"") } == [false, true, true])
     }
 
     @Test("GeminiVision rejects model-name path/query injection, sets maxOutputTokens, and caches unsupported thinkingConfig models")
@@ -715,12 +715,12 @@ struct VisionProviderTests {
         let sentBodies = bodies.withLock { $0 }
         #expect(sentBodies.count == 3)
         #expect(sentBodies[0].contains("\"response_format\""))
-        #expect(sentBodies[0].contains("\"max_tokens\":2048"))
+        #expect(sentBodies[0].contains("\"max_tokens\":4096"))
         #expect(!sentBodies[1].contains("\"response_format\""))
-        #expect(sentBodies[1].contains("\"max_tokens\":2048"))
+        #expect(sentBodies[1].contains("\"max_tokens\":4096"))
         // Second analyze skipped response_format on the first attempt
         #expect(!sentBodies[2].contains("\"response_format\""))
-        #expect(sentBodies[2].contains("\"max_tokens\":2048"))
+        #expect(sentBodies[2].contains("\"max_tokens\":4096"))
     }
 
     @Test("GoogleOAuthService validates state BEFORE error, handles non-JSON token errors, and generates CSPRNG tokens")

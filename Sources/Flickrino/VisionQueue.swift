@@ -11,6 +11,8 @@ struct VisionQueueItem: Identifiable, Sendable {
         case applying(String)
         case applied(String)
         case failed(String)
+        /// The analysis is fine, but writing it to Flickr didn't work.
+        case saveFailed(String)
 
         var isPending: Bool {
             if case .queued = self { return true }
@@ -18,8 +20,17 @@ struct VisionQueueItem: Identifiable, Sendable {
         }
 
         var isFailed: Bool {
-            if case .failed = self { return true }
-            return false
+            switch self {
+            case .failed, .saveFailed: return true
+            default: return false
+            }
+        }
+
+        var failureMessage: String? {
+            switch self {
+            case let .failed(message), let .saveFailed(message): return message
+            default: return nil
+            }
         }
 
         var isFinished: Bool {
@@ -37,6 +48,16 @@ struct VisionQueueItem: Identifiable, Sendable {
     var appliedDescription = false
     var appliedTags = false
     var autoApplyOverride: VisionAutoApplyOptions? = nil
+    /// Analyze again even if a result is stored and "Skip cached" is on.
+    var ignoresCachedResult = false
+    /// What didn't reach Flickr, so a retry repeats only the write.
+    var unsavedFields: VisionFieldSelection? = nil
+}
+
+/// Which parts of an analysis to write to Flickr.
+struct VisionFieldSelection: Equatable, Sendable {
+    var options: VisionAutoApplyOptions
+    var overwriteDescription = false
 }
 
 /// Optional hands-free actions applied to Flickr automatically as each photo finishes analysis.
@@ -77,17 +98,28 @@ final class VisionQueue {
     private(set) var readyCount = 0
     private(set) var appliedCount = 0
     private(set) var failedCount = 0
+    private(set) var saveFailedCount = 0
+    /// Estimated cost of the requests made since the queue was last cleared. Stored results add nothing.
     private(set) var totalSpentCost: Double = 0
+    /// The settings the current run started with. Changes in Settings apply to the next run, so queued
+    /// photos can't end up with a provider nobody chose for them.
+    private(set) var runSettings: VisionSettings?
 
     /// Internal non-observable bookkeeping for O(1) lookup, cancellation, and pause/resume.
     @ObservationIgnored private var indexByID: [String: Int] = [:]
     @ObservationIgnored private var activePhotoIDs: [String] = []
-    @ObservationIgnored private var itemCosts: [String: Double] = [:]
     @ObservationIgnored private var nextQueuedSearchCursor = 0
     @ObservationIgnored private var completedDurations: [Double] = []
     @ObservationIgnored private var currentConcurrency = 1
     @ObservationIgnored private var interRequestDelaySeconds: Double = 0
     @ObservationIgnored private var consecutiveRateLimitErrors = 0
+    @ObservationIgnored private var lastFailure: (message: String, count: Int) = ("", 0)
+    @ObservationIgnored private var runSucceeded = 0
+    @ObservationIgnored private var runFailed = 0
+    /// Replaced by tests.
+    @ObservationIgnored var analyzePhoto: @Sendable (Photo, VisionExecutionContext) async -> VisionResult = {
+        await VisionRunner.analyze(photo: $0, context: $1)
+    }
     @ObservationIgnored private var prefetchedPhotoIDs: Set<String> = []
     @ObservationIgnored private var runGeneration: UInt64 = 0
     @ObservationIgnored private var workerTask: Task<Void, Never>?
@@ -102,7 +134,7 @@ final class VisionQueue {
 
     var progressFraction: Double {
         guard !items.isEmpty else { return 0 }
-        return Double(completedCount + failedCount) / Double(items.count)
+        return Double(completedCount + failedCount + saveFailedCount) / Double(items.count)
     }
 
     var currentPhotoTitle: String? {
@@ -152,9 +184,6 @@ final class VisionQueue {
             )
             indexByID[photo.id] = newIndex
             adjustCounters(for: initialStatus, photoID: photo.id, delta: +1)
-            if let existing {
-                recordItemCost(for: photo.id, result: existing)
-            }
             added += 1
         }
         if added > 0 {
@@ -166,7 +195,6 @@ final class VisionQueue {
     func removeItem(id: String) {
         guard let idx = indexByID[id] else { return }
         items.remove(at: idx)
-        itemCosts.removeValue(forKey: id)
         prefetchedPhotoIDs.remove(id)
         rebuildIndexAndCounters()
     }
@@ -177,7 +205,6 @@ final class VisionQueue {
         items.removeAll { ids.contains($0.id) }
         guard items.count != originalCount else { return }
         for id in ids {
-            itemCosts.removeValue(forKey: id)
             prefetchedPhotoIDs.remove(id)
         }
         rebuildIndexAndCounters()
@@ -187,7 +214,6 @@ final class VisionQueue {
         let originalCount = items.count
         items.removeAll { item in
             if item.status.isFinished {
-                itemCosts.removeValue(forKey: item.id)
                 prefetchedPhotoIDs.remove(item.id)
                 return true
             }
@@ -205,12 +231,12 @@ final class VisionQueue {
         items.removeAll()
         indexByID.removeAll()
         activePhotoIDs.removeAll()
-        itemCosts.removeAll()
         queuedCount = 0
         activeCount = 0
         readyCount = 0
         appliedCount = 0
         failedCount = 0
+        saveFailedCount = 0
         totalSpentCost = 0
         nextQueuedSearchCursor = 0
         completedDurations.removeAll()
@@ -220,7 +246,8 @@ final class VisionQueue {
 
     func requeueFailed() {
         var count = 0
-        for index in items.indices where items[index].status.isFailed {
+        for index in items.indices {
+            guard case .failed = items[index].status else { continue }
             prefetchedPhotoIDs.remove(items[index].id)
             setStatus(.queued, forIndex: index)
             count += 1
@@ -230,49 +257,56 @@ final class VisionQueue {
         }
     }
 
-    func requeueAllForReanalysis() {
-        prefetchedPhotoIDs.removeAll()
-        for index in items.indices {
-            setStatus(.queued, forIndex: index)
-            items[index].appliedTitle = false
-            items[index].appliedDescription = false
-            items[index].appliedTags = false
+    /// Queues a finished item for a new analysis, replacing the stored one when it succeeds.
+    private func requeueForReanalysis(at index: Int) {
+        prefetchedPhotoIDs.remove(items[index].id)
+        setStatus(.queued, forIndex: index)
+        items[index].ignoresCachedResult = true
+        items[index].appliedTitle = false
+        items[index].appliedDescription = false
+        items[index].appliedTags = false
+    }
+
+    /// Repeats the Flickr writes that failed. The analyses themselves are kept.
+    func retryFailedSaves(model: AppModel) async {
+        let targets = items.compactMap { item -> ApplyTarget? in
+            guard case .saveFailed = item.status,
+                  let fields = item.unsavedFields,
+                  let result = model.visionResults[item.id], result.analysis != nil else { return nil }
+            return ApplyTarget(id: item.id, result: result, fields: fields)
         }
-        setActionStatus("Marked all \(items.count.formatted()) photos to re-analyze.", isError: false)
+        await applyInBulk(targets, label: "Retrying saves", model: model)
     }
 
     /// Counts ready/applied items whose cached analysis came from a different AI model than the currently selected one.
     func staleModelCount(currentModelID: String, existingResults: [String: VisionResult]) -> Int {
-        guard completedCount > 0 else { return 0 }
-        var count = 0
-        for item in items {
+        itemsFromOtherModels(currentModelID: currentModelID, existingResults: existingResults).count
+    }
+
+    func itemsFromOtherModels(
+        currentModelID: String,
+        existingResults: [String: VisionResult]
+    ) -> [VisionQueueItem] {
+        guard completedCount > 0 else { return [] }
+        return items.filter { item in
             guard item.status.isFinished,
                   let existing = existingResults[item.id],
                   existing.analysis != nil,
-                  !existing.model.isEmpty,
-                  existing.model != currentModelID else { continue }
-            count += 1
+                  !existing.model.isEmpty else { return false }
+            return existing.model != currentModelID
         }
-        return count
     }
 
     /// Re-queues only finished items analyzed by an older/different model (e.g. upgrading from Apple On-Device to Helium).
     @discardableResult
     func requeueDifferentModel(currentModelID: String, existingResults: [String: VisionResult]) -> Int {
         var count = 0
-        for index in items.indices {
-            let id = items[index].id
-            guard items[index].status.isFinished,
-                  let existing = existingResults[id],
-                  existing.analysis != nil,
-                  !existing.model.isEmpty,
-                  existing.model != currentModelID else { continue }
-            prefetchedPhotoIDs.remove(id)
-            setStatus(.queued, forIndex: index)
+        for item in itemsFromOtherModels(currentModelID: currentModelID, existingResults: existingResults) {
+            guard let index = indexByID[item.id] else { continue }
+            requeueForReanalysis(at: index)
             count += 1
         }
         if count > 0 {
-            skipAlreadyAnalyzed = false
             setActionStatus("Re-queued \(count.formatted()) photo\(count == 1 ? "" : "s") to re-analyze with \(currentModelID).", isError: false)
         }
         return count
@@ -281,9 +315,7 @@ final class VisionQueue {
     func start(using model: AppModel) {
         guard !isRunning else {
             if isPaused {
-                isPaused = false
-                consecutiveRateLimitErrors = 0
-                resumeIfPaused()
+                resume()
                 setActionStatus("Queue resumed.", isError: false)
             }
             return
@@ -296,7 +328,7 @@ final class VisionQueue {
         // If the user turned off skipAlreadyAnalyzed and has only ready items, allow re-running them.
         if !skipAlreadyAnalyzed && queuedCount == 0 && readyCount > 0 {
             for idx in items.indices where items[idx].status == .ready {
-                setStatus(.queued, forIndex: idx)
+                requeueForReanalysis(at: idx)
             }
         }
 
@@ -308,30 +340,54 @@ final class VisionQueue {
         runGeneration &+= 1
         let generation = runGeneration
         activeModel = model
+        let settings = model.visionSettings
+        runSettings = settings
+        runSucceeded = 0
+        runFailed = 0
+        lastFailure = ("", 0)
         isRunning = true
         isPaused = false
         completedDurations.removeAll()
         nextQueuedSearchCursor = 0
-        setActionStatus("Streaming \(queuedCount.formatted()) photo\(queuedCount == 1 ? "" : "s") with \(model.visionSettings.activeSummaryLabel)…", isError: false)
+        setActionStatus("Streaming \(queuedCount.formatted()) photo\(queuedCount == 1 ? "" : "s") with \(settings.activeSummaryLabel)…", isError: false)
 
         workerTask = Task { [weak self, weak model] in
             guard let self, let model else { return }
-            await self.runLoop(model: model, generation: generation)
+            await self.runLoop(model: model, settings: settings, generation: generation)
         }
     }
 
     func togglePause() {
         guard isRunning else { return }
-        isPaused.toggle()
-        if !isPaused {
-            consecutiveRateLimitErrors = 0
-            resumeIfPaused()
-        } else if let model = activeModel {
+        if isPaused {
+            resume()
+        } else {
+            isPaused = true
+        }
+        if isPaused, let model = activeModel {
             Task { @MainActor in
                 await model.flushPendingVisionPersistence()
             }
         }
         setActionStatus(isPaused ? "Queue paused." : "Queue resumed.", isError: false)
+    }
+
+    /// Continues at full speed; if the provider is still limiting requests, the queue slows down again.
+    private func resume() {
+        isPaused = false
+        consecutiveRateLimitErrors = 0
+        lastFailure = ("", 0)
+        interRequestDelaySeconds = 0
+        currentConcurrency = Self.concurrency(for: runSettings?.provider ?? .appleOnDevice)
+        resumeIfPaused()
+    }
+
+    private static func concurrency(for provider: VisionProvider) -> Int {
+        switch provider {
+        case .appleOnDevice, .localServer: return 1
+        case .gemini: return 2
+        case .applePrivateCloud, .claude: return 3
+        }
     }
 
     func stop() {
@@ -342,6 +398,7 @@ final class VisionQueue {
         prefetchTask = nil
         isRunning = false
         isPaused = false
+        runSettings = nil
         resumeIfPaused()
         for idx in items.indices {
             if case .analyzing = items[idx].status {
@@ -415,6 +472,8 @@ final class VisionQueue {
             appliedCount += delta
         case .failed:
             failedCount += delta
+        case .saveFailed:
+            saveFailedCount += delta
         }
     }
 
@@ -428,6 +487,7 @@ final class VisionQueue {
         var ready = 0
         var applied = 0
         var failed = 0
+        var saveFailed = 0
 
         for (idx, item) in items.enumerated() {
             indexByID[item.id] = idx
@@ -443,6 +503,8 @@ final class VisionQueue {
                 applied += 1
             case .failed:
                 failed += 1
+            case .saveFailed:
+                saveFailed += 1
             }
         }
 
@@ -451,23 +513,8 @@ final class VisionQueue {
         readyCount = ready
         appliedCount = applied
         failedCount = failed
+        saveFailedCount = saveFailed
         nextQueuedSearchCursor = 0
-        totalSpentCost = itemCosts.values.reduce(0, +)
-    }
-
-    private func recordItemCost(for photoID: String, result: VisionResult) {
-        let newCost = VisionPricing.cost(
-            model: result.model,
-            input: result.inputTokens,
-            output: result.outputTokens
-        )
-        let oldCost = itemCosts[photoID] ?? 0
-        if newCost > 0 {
-            itemCosts[photoID] = newCost
-        } else {
-            itemCosts.removeValue(forKey: photoID)
-        }
-        totalSpentCost = max(0, totalSpentCost - oldCost + newCost)
     }
 
     private func effectiveAutoApplyOptions(forID photoID: String) -> VisionAutoApplyOptions {
@@ -530,7 +577,7 @@ final class VisionQueue {
 
     // MARK: - Continuous Streaming Worker
 
-    private func runLoop(model: AppModel, generation: UInt64) async {
+    private func runLoop(model: AppModel, settings: VisionSettings, generation: UInt64) async {
         defer {
             if runGeneration == generation {
                 isRunning = false
@@ -539,19 +586,14 @@ final class VisionQueue {
                 prefetchTask?.cancel()
                 prefetchTask = nil
                 activeModel = nil
+                runSettings = nil
             }
             resumeIfPaused()
             prefetchedPhotoIDs.removeAll()
         }
 
-        let provider = model.visionSettings.provider
-        let baseConcurrency: Int
-        switch provider {
-        case .appleOnDevice, .localServer: baseConcurrency = 1
-        case .gemini: baseConcurrency = 2
-        case .applePrivateCloud, .claude: baseConcurrency = 3
-        }
-        currentConcurrency = baseConcurrency
+        let analyzePhoto = self.analyzePhoto
+        currentConcurrency = Self.concurrency(for: settings.provider)
         interRequestDelaySeconds = 0
         consecutiveRateLimitErrors = 0
         prefetchedPhotoIDs.removeAll()
@@ -575,9 +617,11 @@ final class VisionQueue {
                       runGeneration == generation,
                       let photoID = nextQueuedPhotoID() {
                     // Skip cached if requested and already present; dispatch auto-apply concurrently in the TaskGroup.
-                    if skipAlreadyAnalyzed, let cached = model.visionResults[photoID], cached.analysis != nil {
-                        recordItemCost(for: photoID, result: cached)
+                    if skipAlreadyAnalyzed,
+                       let idx = indexByID[photoID], !items[idx].ignoresCachedResult,
+                       let cached = model.visionResults[photoID], cached.analysis != nil {
                         setStatus(.ready, forID: photoID)
+                        runSucceeded += 1
                         let effectiveOpts = effectiveAutoApplyOptions(forID: photoID)
                         if effectiveOpts.isAnyEnabled && model.canWrite {
                             activeWorkers += 1
@@ -600,7 +644,7 @@ final class VisionQueue {
                         if Task.isCancelled || isPaused || runGeneration != generation { break }
                     }
 
-                    let exec = await model.makeVisionExecutionContext()
+                    let exec = await model.makeVisionExecutionContext(for: settings)
                     guard !Task.isCancelled, !isPaused, isRunning, runGeneration == generation else { break }
 
                     // Re-resolve photoID AFTER every suspension point (queue items may have changed).
@@ -615,7 +659,7 @@ final class VisionQueue {
 
                     group.addTask { [weak self, weak model] in
                         let start = CFAbsoluteTimeGetCurrent()
-                        let result = await VisionRunner.analyze(photo: photo, context: exec)
+                        let result = await analyzePhoto(photo, exec)
                         let elapsed = CFAbsoluteTimeGetCurrent() - start
 
                         let autoApplyPlan: VisionAutoApplyOptions? = await MainActor.run {
@@ -679,8 +723,8 @@ final class VisionQueue {
         } else {
             await model.flushPendingVisionPersistence()
             if runGeneration == generation {
-                let done = completedCount
-                let failed = failedCount
+                let done = runSucceeded
+                let failed = runFailed
                 let msg = failed == 0
                     ? "Finished queue: \(done.formatted()) photo\(done == 1 ? "" : "s") processed."
                     : "Finished queue: \(done.formatted()) succeeded, \(failed.formatted()) failed."
@@ -745,32 +789,35 @@ final class VisionQueue {
 
     private func handleAnalysisFinished(photoID: String, result: VisionResult) {
         guard let idx = indexByID[photoID], items.indices.contains(idx) else { return }
-        recordItemCost(for: photoID, result: result)
+        totalSpentCost += VisionPricing.cost(
+            model: result.model,
+            input: result.inputTokens,
+            output: result.outputTokens
+        )
         if let error = result.error {
+            runFailed += 1
             setStatus(.failed(error), forIndex: idx)
-            handleErrorCircuitBreaker(error)
+            handleErrorCircuitBreaker(error, stopsRun: result.stopsRun)
         } else {
+            runSucceeded += 1
+            items[idx].ignoresCachedResult = false
             setStatus(.ready, forIndex: idx)
             consecutiveRateLimitErrors = 0
+            lastFailure = ("", 0)
         }
     }
 
-    /// Adaptively steps down concurrency on rate limits and auto-pauses the queue on
-    /// fatal auth/zero-quota errors or repeated 429s instead of failing every queued photo.
-    private func handleErrorCircuitBreaker(_ error: String) {
-        let lower = error.lowercased()
-        let isFatalAuthOrZeroQuota = lower.contains("0 free-tier quota")
-            || lower.contains("limit: 0")
-            || lower.contains("provider error 401")
-            || lower.contains("provider error 403")
-            || lower.contains("api key not valid")
-
-        if isFatalAuthOrZeroQuota {
+    /// Slows down on rate limits, and pauses instead of failing every queued photo when the problem
+    /// is the provider or the connection rather than the photo.
+    private func handleErrorCircuitBreaker(_ error: String, stopsRun: Bool) {
+        lastFailure = lastFailure.message == error ? (error, lastFailure.count + 1) : (error, 1)
+        if stopsRun || lastFailure.count >= 5 {
             isPaused = true
-            setActionStatus("Queue auto-paused: \(error)", isError: true)
+            setActionStatus("Queue paused: \(error)", isError: true)
             return
         }
 
+        let lower = error.lowercased()
         let isRateLimit = lower.contains("provider error 429")
             || lower.contains("rate limit")
             || lower.contains("quota")
@@ -781,7 +828,7 @@ final class VisionQueue {
             if consecutiveRateLimitErrors >= 3 {
                 isPaused = true
                 setActionStatus(
-                    "Queue auto-paused after 3 consecutive rate-limit errors. Wait a minute and click Resume, or switch models in Settings → AI.",
+                    "Queue paused after 3 rate-limit errors in a row. Wait a minute and click Resume, or stop, pick another model in Settings → AI, and start again.",
                     isError: true
                 )
             } else {
@@ -810,13 +857,16 @@ final class VisionQueue {
             fillEmptyDescription: applyDescription,
             mergeTags: mergeTags
         )
-        await applySelectedFields(
+        let outcome = await applySelectedFields(
             for: photoID,
             result: result,
             options: opts,
             overwriteDescription: overwriteDescription,
             model: model
         )
+        if outcome == .skipped {
+            setActionStatus("Nothing to change: Flickr already has this, or a description you wrote.", isError: false)
+        }
     }
 
     func applyBulkToReady(
@@ -826,26 +876,6 @@ final class VisionQueue {
         mergeTags: Bool = false,
         model: AppModel
     ) async {
-        guard !isBulkApplying else { return }
-        guard model.canWrite else {
-            setActionStatus("Reconnect with write access in Settings to save changes to Flickr.", isError: true)
-            return
-        }
-
-        let targets: [(id: String, result: VisionResult)] = items.compactMap { item in
-            switch item.status {
-            case .ready, .applied:
-                guard let result = model.visionResults[item.id], result.analysis != nil else { return nil }
-                return (item.id, result)
-            default:
-                return nil
-            }
-        }
-        guard !targets.isEmpty else {
-            setActionStatus("No analyzed photos ready to apply.", isError: false)
-            return
-        }
-
         let label: String
         if applyTitle && applyDescription && mergeTags {
             label = "Applying titles, descriptions & tags"
@@ -857,11 +887,42 @@ final class VisionQueue {
             label = "Merging tags"
         }
 
-        let opts = VisionAutoApplyOptions(
-            applyTitle: applyTitle,
-            fillEmptyDescription: applyDescription,
-            mergeTags: mergeTags
+        let fields = VisionFieldSelection(
+            options: VisionAutoApplyOptions(
+                applyTitle: applyTitle,
+                fillEmptyDescription: applyDescription,
+                mergeTags: mergeTags
+            ),
+            overwriteDescription: overwriteDescription
         )
+        let targets = items.compactMap { item -> ApplyTarget? in
+            switch item.status {
+            case .ready, .applied, .saveFailed:
+                guard let result = model.visionResults[item.id], result.analysis != nil else { return nil }
+                return ApplyTarget(id: item.id, result: result, fields: fields)
+            default:
+                return nil
+            }
+        }
+        await applyInBulk(targets, label: label, model: model)
+    }
+
+    private struct ApplyTarget: Sendable {
+        let id: String
+        let result: VisionResult
+        let fields: VisionFieldSelection
+    }
+
+    private func applyInBulk(_ targets: [ApplyTarget], label: String, model: AppModel) async {
+        guard !isBulkApplying else { return }
+        guard model.canWrite else {
+            setActionStatus("Reconnect with write access in Settings to save changes to Flickr.", isError: true)
+            return
+        }
+        guard !targets.isEmpty else {
+            setActionStatus("No analyzed photos ready to apply.", isError: false)
+            return
+        }
 
         isBulkApplying = true
         bulkApplyLabel = "\(label) (\(targets.count))…"
@@ -872,8 +933,6 @@ final class VisionQueue {
             await self.runBulkApply(
                 targets: targets,
                 label: label,
-                options: opts,
-                overwriteDescription: overwriteDescription,
                 model: model
             )
         }
@@ -894,10 +953,8 @@ final class VisionQueue {
     }
 
     private func runBulkApply(
-        targets: [(id: String, result: VisionResult)],
+        targets: [ApplyTarget],
         label: String,
-        options: VisionAutoApplyOptions,
-        overwriteDescription: Bool,
         model: AppModel
     ) async {
         var updated = 0
@@ -910,8 +967,8 @@ final class VisionQueue {
             return await self.applySelectedFields(
                 for: target.id,
                 result: target.result,
-                options: options,
-                overwriteDescription: overwriteDescription,
+                options: target.fields.options,
+                overwriteDescription: target.fields.overwriteDescription,
                 model: model
             )
         } onResult: { outcome, done, total in
@@ -970,6 +1027,7 @@ final class VisionQueue {
         }
         guard indexByID[photoID] != nil else { return .skipped }
         let analysis = rawAnalysis.sanitized()
+        let requested = VisionFieldSelection(options: options, overwriteDescription: overwriteDescription)
 
         do {
             return try await model.mutationCoordinator.serialized(for: photoID) { [weak self, weak model] in
@@ -1111,8 +1169,16 @@ final class VisionQueue {
                         if didUpdateTags { self.items[idx].appliedTags = true }
 
                         if let partialErrorDescription {
-                            self.setStatus(.failed(partialErrorDescription), forIndex: idx)
+                            var remaining = requested
+                            if metaError == nil {
+                                remaining.options.applyTitle = false
+                                remaining.options.fillEmptyDescription = false
+                            }
+                            if tagsError == nil { remaining.options.mergeTags = false }
+                            self.items[idx].unsavedFields = remaining
+                            self.setStatus(.saveFailed(partialErrorDescription), forIndex: idx)
                         } else {
+                            self.items[idx].unsavedFields = nil
                             self.setStatus(.applied(self.appliedSummary(for: self.items[idx])), forIndex: idx)
                         }
                     }
@@ -1135,7 +1201,7 @@ final class VisionQueue {
                     firstError?.localizedDescription ?? "Unknown error"
                 )
                 await MainActor.run {
-                    self.setStatus(.failed("Save failed: \(safeMessage)"), forID: photoID)
+                    self.markSaveFailed(photoID, message: safeMessage, fields: requested)
                 }
                 return .failed
             }
@@ -1143,8 +1209,14 @@ final class VisionQueue {
             return .cancelled
         } catch {
             let safeMessage = HardenedSession.redactSensitiveText(error.localizedDescription)
-            setStatus(.failed("Save failed: \(safeMessage)"), forID: photoID)
+            markSaveFailed(photoID, message: safeMessage, fields: requested)
             return .failed
         }
+    }
+
+    private func markSaveFailed(_ photoID: String, message: String, fields: VisionFieldSelection) {
+        guard let idx = indexByID[photoID], items.indices.contains(idx) else { return }
+        items[idx].unsavedFields = fields
+        setStatus(.saveFailed("Save failed: \(message)"), forIndex: idx)
     }
 }

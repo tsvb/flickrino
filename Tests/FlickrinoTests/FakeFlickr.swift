@@ -7,7 +7,7 @@ import Testing
 /// An in-memory Flickr that applies writes, so tests can check what ends up on the server.
 ///
 /// It answers the REST API, the upload endpoint, and image downloads. Any request can be made to fail
-/// or to hang by key: the API method, "upload", or "download", optionally narrowed to one page, photo,
+/// to hang, or to lose its reply by key: the API method, "upload", or "download", optionally narrowed to one page, photo,
 /// or upload title ("flickr.people.getPhotos:2", "download:7", "upload:Beach").
 final class FakeFlickr: Sendable {
     static let userID = "42@N00"
@@ -17,6 +17,14 @@ final class FakeFlickr: Sendable {
         var description = ""
         var tags: [String] = []
         var isPublic = true
+        var isFriend = false
+        var isFamily = false
+        var dateTaken = "2024-05-01 10:00:00"
+        var dateGranularity = 0
+        var license = "0"
+        var location: (latitude: Double, longitude: Double)?
+        /// Changes when the file is replaced or rotated, and shows up in the photo's addresses.
+        var secret = "x"
         var file = Data("original".utf8)
     }
 
@@ -24,6 +32,7 @@ final class FakeFlickr: Sendable {
         var id: String
         var title: String
         var photoIDs: [String]
+        var description = ""
     }
 
     struct State {
@@ -35,6 +44,8 @@ final class FakeFlickr: Sendable {
         var pageSize = 500
         var failing: Set<String> = []
         var held: Set<String> = []
+        /// Applied on the server, but the connection drops before the reply arrives.
+        var dropped: Set<String> = []
         /// Runs while a request is being answered, before the app hears back.
         var onRequest: (@Sendable (String) -> Void)?
         /// Every request, as the most specific key.
@@ -46,6 +57,7 @@ final class FakeFlickr: Sendable {
         case data(Data, type: String)
         /// Never answers; the request ends only when the app cancels it.
         case hold
+        case drop
     }
 
     let state: Mutex<State>
@@ -115,7 +127,8 @@ final class FakeFlickr: Sendable {
             state.onRequest?(key)
             if !state.held.isDisjoint(with: [kind, key]) { return .hold }
             if !state.failing.isDisjoint(with: [kind, key]) { return failure() }
-            return success(&state) ?? failure()
+            let reply = success(&state) ?? failure()
+            return state.dropped.isDisjoint(with: [kind, key]) ? reply : .drop
         }
     }
 
@@ -131,9 +144,14 @@ final class FakeFlickr: Sendable {
             return Self.json(["stat": "ok", "photos": Self.page(state.recent, parameters, state)])
         case "flickr.photosets.getList":
             let albums = state.albums.map {
-                ["id": $0.id, "title": ["_content": $0.title], "photos": $0.photoIDs.count] as [String: Any]
+                [
+                    "id": $0.id, "title": ["_content": $0.title],
+                    "description": ["_content": $0.description], "photos": $0.photoIDs.count,
+                ] as [String: Any]
             }
-            return Self.json(["stat": "ok", "photosets": ["page": 1, "pages": 1, "photoset": albums] as [String: Any]])
+            return Self.json(["stat": "ok", "photosets": [
+                "page": 1, "pages": 1, "total": albums.count, "photoset": albums,
+            ] as [String: Any]])
         case "flickr.photosets.getPhotos":
             guard let album = state.albums.first(where: { $0.id == albumID }) else {
                 return Self.failure(1, "Photoset not found")
@@ -143,8 +161,36 @@ final class FakeFlickr: Sendable {
             guard let index = state.albums.firstIndex(where: { $0.id == albumID }) else {
                 return Self.failure(1, "Photoset not found")
             }
+            guard state.photos[id] != nil else { return Self.failure(2, "Photo not found") }
+            guard !state.albums[index].photoIDs.contains(id) else { return Self.failure(3, "Photo already in set") }
             state.albums[index].photoIDs.append(id)
             return Self.json(["stat": "ok"])
+        case "flickr.photosets.reorderPhotos", "flickr.photosets.removePhotos", "flickr.photosets.editMeta":
+            guard let index = state.albums.firstIndex(where: { $0.id == albumID }) else {
+                return Self.failure(1, "Photoset not found")
+            }
+            let ids = (parameters["photo_ids"] ?? "").split(separator: ",").map(String.init)
+            switch parameters["method"] ?? "" {
+            case "flickr.photosets.reorderPhotos":
+                let rest = state.albums[index].photoIDs.filter { !ids.contains($0) }
+                state.albums[index].photoIDs = ids.filter(state.albums[index].photoIDs.contains) + rest
+            case "flickr.photosets.removePhotos":
+                state.albums[index].photoIDs.removeAll(where: ids.contains)
+            default:
+                state.albums[index].title = parameters["title"] ?? ""
+                state.albums[index].description = parameters["description"] ?? ""
+            }
+            return Self.json(["stat": "ok"])
+        case "flickr.photosets.create":
+            let primary = parameters["primary_photo_id"] ?? ""
+            guard state.photos[primary] != nil else { return Self.failure(2, "Photo not found") }
+            let new = "album\(state.nextID)"
+            state.nextID += 1
+            state.albums.append(RemoteAlbum(
+                id: new, title: parameters["title"] ?? "", photoIDs: [primary],
+                description: parameters["description"] ?? ""
+            ))
+            return Self.json(["stat": "ok", "photoset": ["id": new] as [String: Any]])
         case "flickr.tags.getListUser":
             return Self.json(["stat": "ok", "who": ["tags": ["tag": [String]()]]])
         default:
@@ -156,6 +202,12 @@ final class FakeFlickr: Sendable {
         case "flickr.photos.getInfo":
             return Self.json(["stat": "ok", "photo": [
                 "id": id,
+                "visibility": [
+                    "ispublic": remote.isPublic ? 1 : 0, "isfriend": remote.isFriend ? 1 : 0,
+                    "isfamily": remote.isFamily ? 1 : 0,
+                ],
+                "dates": ["taken": remote.dateTaken, "takengranularity": remote.dateGranularity] as [String: Any],
+                "license": remote.license,
                 "title": ["_content": remote.title],
                 "description": ["_content": remote.description],
                 "tags": ["tag": remote.tags.map { ["raw": $0, "_content": Self.normalized($0)] }],
@@ -167,6 +219,23 @@ final class FakeFlickr: Sendable {
             remote.tags = Self.split(parameters["tags"] ?? "")
         case "flickr.photos.addTags":
             remote.tags += Self.split(parameters["tags"] ?? "")
+        case "flickr.photos.getAllContexts":
+            let albums = state.albums.filter { $0.photoIDs.contains(id) }.map { ["id": $0.id, "title": $0.title] }
+            return Self.json(albums.isEmpty ? ["stat": "ok"] : ["stat": "ok", "set": albums])
+        case "flickr.photos.setPerms":
+            remote.isPublic = parameters["is_public"] == "1"
+            remote.isFriend = parameters["is_friend"] == "1"
+            remote.isFamily = parameters["is_family"] == "1"
+        case "flickr.photos.setDates":
+            remote.dateTaken = parameters["date_taken"] ?? remote.dateTaken
+            remote.dateGranularity = Int(parameters["date_taken_granularity"] ?? "") ?? 0
+        case "flickr.photos.licenses.setLicense":
+            remote.license = parameters["license_id"] ?? ""
+        case "flickr.photos.geo.setLocation":
+            remote.location = (Double(parameters["lat"] ?? "") ?? 0, Double(parameters["lon"] ?? "") ?? 0)
+        case "flickr.photos.geo.removeLocation":
+            guard remote.location != nil else { return Self.failure(2, "Photo has no location information") }
+            remote.location = nil
         case "flickr.photos.delete":
             guard !undeletable.contains(id) else { return Self.failure(105, "Service currently unavailable") }
             state.photos[id] = nil
@@ -185,10 +254,14 @@ final class FakeFlickr: Sendable {
         let photos = ids.dropFirst((page - 1) * size).prefix(size).compactMap { id -> [String: Any]? in
             guard let remote = state.photos[id] else { return nil }
             return [
-                "id": id, "owner": userID, "title": remote.title,
+                "id": id, "owner": userID, "title": remote.title, "license": remote.license,
+                "ispublic": remote.isPublic ? 1 : 0, "isfriend": remote.isFriend ? 1 : 0,
+                "isfamily": remote.isFamily ? 1 : 0,
+                "datetaken": remote.dateTaken, "datetakengranularity": remote.dateGranularity,
+                "latitude": remote.location?.latitude ?? 0, "longitude": remote.location?.longitude ?? 0,
                 "description": ["_content": remote.description],
                 "tags": remote.tags.map(normalized).joined(separator: " "),
-                "url_o": "https://live.staticflickr.com/1/\(id)_x_o.jpg",
+                "url_o": "https://live.staticflickr.com/1/\(id)_\(remote.secret)_o.jpg",
             ]
         }
         return ["page": page, "pages": max(1, (ids.count + size - 1) / size), "total": ids.count, "photo": photos]
@@ -251,7 +324,16 @@ final class FakeFlickrProtocol: URLProtocol, @unchecked Sendable {
             client?.urlProtocol(self, didFailWithError: URLError(.badURL))
             return
         }
-        guard case let .data(data, type) = server.respond(to: url, body: body) else { return }
+        let data: Data, type: String
+        switch server.respond(to: url, body: body) {
+        case let .data(reply, contentType):
+            (data, type) = (reply, contentType)
+        case .hold:
+            return
+        case .drop:
+            client?.urlProtocol(self, didFailWithError: URLError(.networkConnectionLost))
+            return
+        }
         let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": type])!
         client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
         client?.urlProtocol(self, didLoad: data)

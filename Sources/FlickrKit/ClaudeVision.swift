@@ -110,8 +110,49 @@ public struct VisionSettings: Sendable, Codable, Equatable {
     /// Vision models downsample anything larger, so sending more pixels just wastes bandwidth/tokens.
     public var maxImageDimension: Int
     public var extraInstructions: String
-    /// Explicit opt-in required before sending photos to a non-loopback `https://` OpenAI-compatible server.
-    public var allowRemoteLocalServerHTTPS: Bool
+    /// The one non-loopback `https://` server (`host:port`) the user agreed to send photos to, or empty.
+    /// Tied to the address so that editing the URL afterward needs a new approval.
+    public private(set) var approvedRemoteServer: String
+
+    /// Whether the current `localServerURL` is the remote server the user approved.
+    public var allowRemoteLocalServerHTTPS: Bool {
+        get { !approvedRemoteServer.isEmpty && approvedRemoteServer == Self.serverIdentity(localServerURL) }
+        set { approvedRemoteServer = newValue ? Self.serverIdentity(localServerURL) : "" }
+    }
+
+    /// The host of the current server when photos sent to it would leave this Mac, otherwise nil.
+    public var remoteServerHost: String? {
+        guard case let .validRemoteHTTPS(url) = URLValidator.validateLocalServerURL(
+            localServerURL,
+            allowRemoteHTTPS: true
+        ) else { return nil }
+        return url.host
+    }
+
+    /// Who receives the photos, for messages about sending them.
+    public var destinationLabel: String {
+        switch provider {
+        case .appleOnDevice, .applePrivateCloud: return "Apple"
+        case .gemini: return "Google"
+        case .claude: return "Anthropic"
+        case .localServer: return remoteServerHost ?? "a server on this Mac"
+        }
+    }
+
+    private static func serverIdentity(_ raw: String) -> String {
+        guard case let .validRemoteHTTPS(url) = URLValidator.validateLocalServerURL(raw, allowRemoteHTTPS: true),
+              let host = url.host?.lowercased() else { return "" }
+        return "\(host):\(url.port ?? 443)"
+    }
+
+    /// Whether analysis sends photos off this Mac.
+    public var sendsPhotosOffDevice: Bool {
+        switch provider {
+        case .appleOnDevice: return false
+        case .applePrivateCloud, .gemini, .claude: return true
+        case .localServer: return remoteServerHost != nil
+        }
+    }
 
     public init(
         provider: VisionProvider = .appleOnDevice,
@@ -144,7 +185,7 @@ public struct VisionSettings: Sendable, Codable, Equatable {
         self.assessQuality = assessQuality
         self.maxImageDimension = ImagePreparer.clampedDimension(maxImageDimension)
         self.extraInstructions = extraInstructions
-        self.allowRemoteLocalServerHTTPS = allowRemoteLocalServerHTTPS
+        self.approvedRemoteServer = allowRemoteLocalServerHTTPS ? Self.serverIdentity(localServerURL) : ""
     }
 
     /// Backward-compatible decoding so previously saved settings still load cleanly.
@@ -165,8 +206,17 @@ public struct VisionSettings: Sendable, Codable, Equatable {
         let decodedMaxDim = try c.decodeIfPresent(Int.self, forKey: .maxImageDimension) ?? 1568
         maxImageDimension = ImagePreparer.clampedDimension(decodedMaxDim)
         extraInstructions = try c.decodeIfPresent(String.self, forKey: .extraInstructions) ?? ""
-        allowRemoteLocalServerHTTPS = try c.decodeIfPresent(Bool.self, forKey: .allowRemoteLocalServerHTTPS) ?? false
+        if let approved = try c.decodeIfPresent(String.self, forKey: .approvedRemoteServer) {
+            approvedRemoteServer = approved
+        } else {
+            // Older settings stored a plain yes or no; carry a yes over to the server it was given for.
+            let legacy = try decoder.container(keyedBy: LegacyKeys.self)
+            let allowed = try legacy.decodeIfPresent(Bool.self, forKey: .allowRemoteLocalServerHTTPS) ?? false
+            approvedRemoteServer = allowed ? Self.serverIdentity(localServerURL) : ""
+        }
     }
+
+    private enum LegacyKeys: String, CodingKey { case allowRemoteLocalServerHTTPS }
 
     public var activeModelID: String {
         switch provider {
@@ -189,7 +239,9 @@ public struct VisionSettings: Sendable, Codable, Equatable {
             }
             return geminiModel
         case .claude: return "\(model) · \(effort) effort"
-        case .localServer: return localServerModel.isEmpty ? "Open-Weight Local" : "Local · \(localServerModel)"
+        case .localServer:
+            let place = remoteServerHost ?? "Local"
+            return localServerModel.isEmpty ? "Open-Weight \(place)" : "\(place) · \(localServerModel)"
         }
     }
 
@@ -342,6 +394,8 @@ public struct VisionResult: Sendable, Identifiable {
     public var model: String
     public var inputTokens: Int
     public var outputTokens: Int
+    /// Set when the failure isn't about this photo, so the next one would fail the same way.
+    public var stopsRun: Bool
 
     public init(
         photo: Photo,
@@ -349,7 +403,8 @@ public struct VisionResult: Sendable, Identifiable {
         error: String? = nil,
         model: String = "",
         inputTokens: Int = 0,
-        outputTokens: Int = 0
+        outputTokens: Int = 0,
+        stopsRun: Bool = false
     ) {
         self.photo = photo
         self.analysis = analysis
@@ -357,6 +412,7 @@ public struct VisionResult: Sendable, Identifiable {
         self.model = model
         self.inputTokens = inputTokens
         self.outputTokens = outputTokens
+        self.stopsRun = stopsRun
     }
 
     public var id: String { photo.id }
@@ -408,7 +464,8 @@ public struct ClaudeVision: Sendable {
                 effort: isHaiku ? nil : settings.effort,
                 format: .init(type: "json_schema", schema: .visionAnalysis)
             ),
-            fallbacks: "default"
+            // Haiku has no server-side fallback, so a refusal there is reported as one.
+            fallbacks: isHaiku ? nil : "default"
         )
 
         var request = URLRequest(url: URL(string: Self.endpoint)!)
@@ -416,7 +473,9 @@ public struct ClaudeVision: Sendable {
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.setValue(apiKey, forHTTPHeaderField: "x-api-key")
         request.setValue(Self.apiVersion, forHTTPHeaderField: "anthropic-version")
-        request.setValue(Self.fallbackBeta, forHTTPHeaderField: "anthropic-beta")
+        if !isHaiku {
+            request.setValue(Self.fallbackBeta, forHTTPHeaderField: "anthropic-beta")
+        }
         request.httpBody = try Self.encodeJSON(payload)
         request.timeoutInterval = 180
 
@@ -450,6 +509,14 @@ public struct ClaudeVision: Sendable {
                 throw VisionError.refused(json["stop_details"]["explanation"].string ?? "the model declined to analyze this image")
             }
 
+            // Anything cut short would otherwise surface as a meaningless JSON parsing error.
+            if json["stop_reason"].string == "max_tokens" {
+                throw VisionError.truncated("Lower the effort in Settings → AI and try again.")
+            }
+            if json["stop_reason"].string == "schema_enforcement_failed" {
+                throw VisionError.malformed("the model's answer didn't match the requested format")
+            }
+
             let text = json["content"].array
                 .filter { $0["type"].string == "text" }
                 .compactMap { $0["text"].string }
@@ -470,13 +537,12 @@ public struct ClaudeVision: Sendable {
     }
 
     static func maxTokens(isHaiku: Bool, effort: String) -> Int {
-        if isHaiku { return 2048 }
+        // Thinking counts toward the limit, and unused tokens cost nothing, so leave headroom.
+        if isHaiku { return 4096 }
         switch effort.lowercased() {
-        case "low": return 2048
-        case "medium": return 4096
-        case "high": return 8192
-        case "xhigh", "max": return 12288
-        default: return 4096
+        case "low": return 4096
+        case "high", "xhigh", "max": return 16_000
+        default: return 8192
         }
     }
 
@@ -651,7 +717,7 @@ private struct MessagesRequest: Encodable, Sendable {
     let messages: [Message]
     let thinking: Thinking?
     let output_config: OutputConfig
-    let fallbacks: String
+    let fallbacks: String?
 }
 
 public enum VisionError: LocalizedError {
@@ -660,7 +726,25 @@ public enum VisionError: LocalizedError {
     case api(status: Int, message: String)
     case refused(String)
     case malformed(String)
+    case truncated(String)
     case imageUnreadable
+
+    /// Whether every other photo in the run would fail for the same reason.
+    public var stopsRun: Bool {
+        switch self {
+        case .noAPIKey, .providerUnavailable:
+            return true
+        case let .api(status, message):
+            if [401, 402, 403, 404].contains(status) { return true }
+            let lower = message.lowercased()
+            return lower.contains("credit balance")
+                || lower.contains("api key not valid")
+                || lower.contains("0 free-tier quota")
+                || lower.contains("limit: 0")
+        case .refused, .malformed, .truncated, .imageUnreadable:
+            return false
+        }
+    }
 
     public var errorDescription: String? {
         switch self {
@@ -674,6 +758,8 @@ public enum VisionError: LocalizedError {
             return "The model declined this image: \(detail)"
         case let .malformed(detail):
             return "Unexpected response from AI model: \(detail)"
+        case let .truncated(advice):
+            return "The model reached its length limit before finishing. \(advice)"
         case .imageUnreadable:
             return "Could not read that image."
         }

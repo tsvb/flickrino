@@ -62,9 +62,11 @@ struct VisionPanel: View {
 
             if let unavailable = model.visionUnavailableReason {
                 Text(unavailable)
-                    .font(.callout)
+                    .font(currentResult?.analysis == nil ? .callout : .caption)
                     .foregroundStyle(.secondary)
-            } else if let error = currentResult?.error {
+            }
+
+            if let error = currentResult?.error {
                 Label(error, systemImage: "exclamationmark.triangle")
                     .font(.callout)
                     .foregroundStyle(.orange)
@@ -89,7 +91,7 @@ struct VisionPanel: View {
                         Task { await mergeTags(tags) }
                     }
                 )
-            } else if !isRunning {
+            } else if !isRunning, model.visionUnavailableReason == nil {
                 Text("Not analyzed yet.")
                     .font(.callout)
                     .foregroundStyle(.secondary)

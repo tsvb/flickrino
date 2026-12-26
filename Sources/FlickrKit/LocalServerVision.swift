@@ -217,7 +217,7 @@ public struct LocalServerVision: Sendable {
                 ),
             ],
             temperature: 0.2,
-            max_tokens: 2048,
+            max_tokens: 4096,
             response_format: includeResponseFormat ? .init(type: "json_object") : nil
         )
 
@@ -242,6 +242,9 @@ public struct LocalServerVision: Sendable {
         }
 
         let json = try JSONValue(data: data)
+        if json["choices"][0]["finish_reason"].string == "length" {
+            throw VisionError.truncated("Try another model, or ask for fewer fields in Settings → AI.")
+        }
         guard let rawContent = json["choices"][0]["message"]["content"].string, !rawContent.isEmpty else {
             throw VisionError.malformed("empty response from local model")
         }

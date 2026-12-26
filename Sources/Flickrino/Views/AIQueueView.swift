@@ -13,6 +13,17 @@ struct AIQueueView: View {
     @State private var filterMode = QueueFilter.all
     @State private var isEnqueueing = false
     @State private var pendingBulkApply: BulkApplyAction?
+    @State private var pendingRun: RunRequest?
+    @State private var pendingDescription: VisionQueueItem?
+    @State private var confirmsReplacingTitles = false
+
+    /// A run to confirm because it costs money, sends private photos out, or replaces stored results.
+    struct RunRequest: Equatable {
+        enum Kind { case start, upgrade, redoAll }
+        let kind: Kind
+        let count: Int
+        let message: String
+    }
 
     enum EnqueueScope: String, CaseIterable, Identifiable {
         case library = "Entire Library"
@@ -115,6 +126,62 @@ struct AIQueueView: View {
         }
     }
 
+    private var staleCount: Int {
+        queue.staleModelCount(
+            currentModelID: model.visionSettings.activeModelID,
+            existingResults: model.visionResults
+        )
+    }
+
+    /// Starts the run, or asks first when there's something to know about it.
+    private func request(_ kind: RunRequest.Kind) {
+        let settings = model.visionSettings
+        let photos: [VisionQueueItem]
+        switch kind {
+        case .start:
+            photos = queue.items.filter { $0.status.isPending }
+        case .upgrade:
+            photos = queue.itemsFromOtherModels(
+                currentModelID: settings.activeModelID,
+                existingResults: model.visionResults
+            )
+        case .redoAll:
+            photos = queue.items.filter { $0.status == .ready }
+        }
+
+        var points: [String] = []
+        if kind != .start {
+            points.append("The analyses stored for these photos will be replaced.")
+        }
+        if settings.sendsPhotosOffDevice {
+            let privateCount = photos.count { !$0.photo.isPublic }
+            if privateCount > 0 {
+                points.append("\(privateCount.formatted()) of them \(privateCount == 1 ? "isn't" : "aren't") public on Flickr, and will be sent to \(settings.destinationLabel).")
+            }
+        }
+        let cost = VisionPricing.preflightCost(count: photos.count, settings: settings)
+        if cost >= 1 || (kind != .start && cost > 0) {
+            points.append("Estimated cost: \(VisionPricing.preflightEstimate(count: photos.count, settings: settings)).")
+        }
+
+        let run = RunRequest(kind: kind, count: photos.count, message: points.joined(separator: " "))
+        if points.isEmpty {
+            begin(run)
+        } else {
+            pendingRun = run
+        }
+    }
+
+    private func begin(_ run: RunRequest) {
+        if run.kind == .upgrade {
+            queue.requeueDifferentModel(
+                currentModelID: model.visionSettings.activeModelID,
+                existingResults: model.visionResults
+            )
+        }
+        queue.start(using: model)
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             controlHeader
@@ -145,6 +212,53 @@ struct AIQueueView: View {
             if let action = pendingBulkApply {
                 Text(action.dialogMessage)
             }
+        }
+        .confirmationDialog(
+            pendingRun.map {
+                "Analyze \($0.count.formatted()) photo\($0.count == 1 ? "" : "s") with \(model.visionSettings.activeSummaryLabel)?"
+            } ?? "",
+            isPresented: Binding(get: { pendingRun != nil }, set: { if !$0 { pendingRun = nil } }),
+            titleVisibility: .visible,
+            presenting: pendingRun
+        ) { run in
+            Button("Analyze") { begin(run) }
+            Button("Cancel", role: .cancel) {}
+        } message: { run in
+            Text(run.message)
+        }
+        .confirmationDialog(
+            "Replace this photo\u{2019}s description?",
+            isPresented: Binding(get: { pendingDescription != nil }, set: { if !$0 { pendingDescription = nil } }),
+            titleVisibility: .visible,
+            presenting: pendingDescription
+        ) { item in
+            Button("Replace Description", role: .destructive) {
+                applyDescription(to: item.id, overwrite: true)
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: { item in
+            Text("The current one will be lost:\n\n\(String(item.photo.description.prefix(300)))")
+        }
+        .confirmationDialog(
+            "Replace titles automatically?",
+            isPresented: $confirmsReplacingTitles,
+            titleVisibility: .visible
+        ) {
+            Button("Replace Titles", role: .destructive) { queue.autoApply.applyTitle = true }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("As each photo finishes, its title on Flickr is replaced with the AI suggestion, including titles you wrote.")
+        }
+    }
+
+    private func applyDescription(to photoID: String, overwrite: Bool) {
+        Task {
+            await queue.applySingle(
+                photoID: photoID,
+                applyDescription: true,
+                overwriteDescription: overwrite,
+                model: model
+            )
         }
     }
 
@@ -222,15 +336,23 @@ struct AIQueueView: View {
 
                 Spacer()
 
-                Picker("Engine", selection: $model.visionSettings.provider) {
-                    ForEach(VisionProvider.allCases) { provider in
-                        Text(provider.shortLabel).tag(provider)
+                if let runSettings = queue.runSettings {
+                    // What this run uses, even if Settings has changed since it started.
+                    Text(runSettings.activeSummaryLabel)
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .help("Changes in Settings apply to the next run")
+                } else {
+                    Picker("Engine", selection: $model.visionSettings.provider) {
+                        ForEach(VisionProvider.allCases) { provider in
+                            Text(provider.shortLabel).tag(provider)
+                        }
                     }
+                    .labelsHidden()
+                    .controlSize(.small)
+                    .frame(width: 170)
                 }
-                .labelsHidden()
-                .controlSize(.small)
-                .frame(width: 170)
-                .disabled(queue.isRunning)
             }
 
             if let unavailable = model.visionUnavailableReason {
@@ -255,7 +377,7 @@ struct AIQueueView: View {
                         queue.queuedCount > 0 ? "Start Queue (\(queue.queuedCount.formatted()))" : "Start Queue",
                         systemImage: "play.fill"
                     ) {
-                        queue.start(using: model)
+                        request(queue.queuedCount > 0 ? .start : .redoAll)
                     }
                     .buttonStyle(.borderedProminent)
                     .disabled((queue.queuedCount == 0 && queue.skipAlreadyAnalyzed) || queue.items.isEmpty || !model.canRunVision || queue.isBulkApplying)
@@ -299,25 +421,28 @@ struct AIQueueView: View {
                 if queue.failedCount > 0 && !queue.isRunning && !queue.isBulkApplying {
                     Button("Retry Failed (\(queue.failedCount))") {
                         queue.requeueFailed()
-                        queue.start(using: model)
+                        request(.start)
                     }
                     .controlSize(.small)
                 }
 
+                if queue.saveFailedCount > 0 && !queue.isBulkApplying {
+                    Button("Retry Saves (\(queue.saveFailedCount))") {
+                        Task { await queue.retryFailedSaves(model: model) }
+                    }
+                    .controlSize(.small)
+                    .disabled(!model.canWrite)
+                    .help("Write the AI results that didn't reach Flickr, without analyzing again")
+                }
+
                 if !queue.isRunning && !queue.isBulkApplying {
-                    let staleCount = queue.staleModelCount(
-                        currentModelID: model.visionSettings.activeModelID,
-                        existingResults: model.visionResults
-                    )
+                    let staleCount = staleCount
                     if staleCount > 0 {
-                        Button("Upgrade \(staleCount) to \(model.visionSettings.activeModelID)") {
-                            queue.requeueDifferentModel(
-                                currentModelID: model.visionSettings.activeModelID,
-                                existingResults: model.visionResults
-                            )
-                            queue.start(using: model)
+                        Button("Redo \(staleCount.formatted()) with \(model.visionSettings.activeModelID)…") {
+                            request(.upgrade)
                         }
                         .controlSize(.small)
+                        .disabled(!model.canRunVision)
                         .help("Re-analyze photos whose cached result came from a different AI model")
                     }
                 }
@@ -340,7 +465,16 @@ struct AIQueueView: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
 
-                Toggle("Titles", isOn: $queue.autoApply.applyTitle)
+                Toggle("Replace titles", isOn: Binding(
+                    get: { queue.autoApply.applyTitle },
+                    set: { isOn in
+                        if isOn {
+                            confirmsReplacingTitles = true
+                        } else {
+                            queue.autoApply.applyTitle = false
+                        }
+                    }
+                ))
                     .toggleStyle(.checkbox)
                     .controlSize(.small)
                     .disabled(!model.canWrite)
@@ -393,8 +527,8 @@ struct AIQueueView: View {
                     Text("Pending (\(queue.queuedCount + queue.activeCount))").tag(QueueFilter.active)
                     Text("Ready (\(queue.readyCount))").tag(QueueFilter.ready)
                     Text("Applied (\(queue.appliedCount))").tag(QueueFilter.applied)
-                    if queue.failedCount > 0 {
-                        Text("Failed (\(queue.failedCount))").tag(QueueFilter.failed)
+                    if queue.failedCount + queue.saveFailedCount > 0 {
+                        Text("Failed (\(queue.failedCount + queue.saveFailedCount))").tag(QueueFilter.failed)
                     }
                 }
                 .pickerStyle(.segmented)
@@ -405,6 +539,7 @@ struct AIQueueView: View {
 
                 if queue.totalSpentCost > 0 {
                     Text(String(format: "~$%.4f spent", queue.totalSpentCost))
+                        .help("Estimated from the requests made since the queue was last cleared")
                         .font(.caption.monospacedDigit())
                         .foregroundStyle(.secondary)
                 }
@@ -474,7 +609,11 @@ struct AIQueueView: View {
                         Task { await queue.applySingle(photoID: item.id, applyTitle: true, model: model) }
                     },
                     onApplyDescription: {
-                        Task { await queue.applySingle(photoID: item.id, applyDescription: true, overwriteDescription: true, model: model) }
+                        if item.photo.description.isEmpty {
+                            applyDescription(to: item.id, overwrite: false)
+                        } else {
+                            pendingDescription = item
+                        }
                     },
                     onMergeTags: {
                         Task { await queue.applySingle(photoID: item.id, mergeTags: true, model: model) }
@@ -565,9 +704,10 @@ private struct AIQueueRow: View {
                     }
                     .buttonStyle(.plain)
                     .help("Remove from queue")
+                    .accessibilityLabel("Remove from queue")
                 }
 
-                if case let .failed(err) = item.status {
+                if let err = item.status.failureMessage {
                     Text(err)
                         .font(.caption)
                         .foregroundStyle(.orange)
@@ -644,6 +784,10 @@ private struct AIQueueRow: View {
             Label("Failed", systemImage: "exclamationmark.triangle.fill")
                 .font(.caption2)
                 .foregroundStyle(.orange)
+        case .saveFailed:
+            Label("Not saved", systemImage: "exclamationmark.triangle.fill")
+                .font(.caption2)
+                .foregroundStyle(.orange)
         }
     }
 
@@ -662,7 +806,7 @@ private struct AIQueueRow: View {
                     .disabled(!canWrite || isBusy)
             }
             if !analysis.summary.isEmpty && !item.appliedDescription {
-                Button("Desc", action: onApplyDescription)
+                Button(item.photo.description.isEmpty ? "Desc" : "Replace Desc…", action: onApplyDescription)
                     .controlSize(.mini)
                     .disabled(!canWrite || isBusy)
             }

@@ -359,6 +359,7 @@ final class AppModel {
     @ObservationIgnored private var appleVisionStatusTask: Task<Void, Never>?
     @ObservationIgnored private var visionSettingsSaveTask: Task<Void, Never>?
     @ObservationIgnored private var pendingVisionPersistence: [String: VisionResult] = [:]
+    @ObservationIgnored private var hasReportedVisionSaveFailure = false
     @ObservationIgnored private var visionBatchFlushTask: Task<Void, Never>?
     @ObservationIgnored private var activeVisionWriteTask: Task<Void, Never>?
     @ObservationIgnored private var indexStatsThrottleTask: Task<Void, Never>?
@@ -704,8 +705,8 @@ final class AppModel {
 
     /// Resolves a fresh Gemini credential, coalescing concurrent Google OAuth token refreshes
     /// so parallel Vision workers share one refresh request without spamming UI banners.
-    func resolveGeminiCredential() async throws -> GeminiCredential {
-        switch visionSettings.geminiAuthMode {
+    func resolveGeminiCredential(mode: GeminiAuthMode? = nil) async throws -> GeminiCredential {
+        switch mode ?? visionSettings.geminiAuthMode {
         case .apiKey:
             let key = effectiveGeminiKey
             guard !key.isEmpty else {
@@ -750,18 +751,17 @@ final class AppModel {
         }
     }
 
-    func makeVisionExecutionContext() async -> VisionExecutionContext {
-        let geminiCred: GeminiCredential?
-        if visionSettings.provider == .gemini {
-            geminiCred = try? await resolveGeminiCredential()
-        } else {
-            geminiCred = nil
+    /// Credentials for `settings`, which a queue run fixes when it starts.
+    func makeVisionExecutionContext(for settings: VisionSettings) async -> VisionExecutionContext {
+        var context = VisionExecutionContext(anthropicKey: effectiveAnthropicKey, settings: settings)
+        if settings.provider == .gemini {
+            do {
+                context.geminiCredential = try await resolveGeminiCredential(mode: settings.geminiAuthMode)
+            } catch {
+                context.geminiCredentialError = HardenedSession.redactSensitiveText(error.localizedDescription)
+            }
         }
-        return VisionExecutionContext(
-            anthropicKey: effectiveAnthropicKey,
-            geminiCredential: geminiCred,
-            settings: visionSettings
-        )
+        return context
     }
 
     var canWrite: Bool { permission == .write || permission == .delete }
@@ -1526,18 +1526,32 @@ final class AppModel {
         try? await libraryIndex.upsertPhotos(fetched)
         await refreshIndexStats()
 
-        let override: VisionAutoApplyOptions? = (autoTagAndDescribe && canWrite)
-            ? VisionAutoApplyOptions(
-                applyTitle: false,
-                fillEmptyDescription: true,
-                mergeTags: true
-            )
-            : nil
-        visionQueue.enqueue(fetched, existingResults: visionResults, autoApplyOverride: override)
+        // The upload sheet's choice covers these photos either way, so the queue's own switches don't apply.
+        let applies = autoTagAndDescribe && canWrite
+        let override = VisionAutoApplyOptions(
+            applyTitle: false,
+            fillEmptyDescription: applies,
+            mergeTags: applies
+        )
+        // Starting would also run whatever else is waiting, possibly on a paid provider.
+        let queue = visionQueue
+        let hasOtherWork = queue.isRunning || queue.queuedCount > 0
+        queue.enqueue(fetched, existingResults: visionResults, autoApplyOverride: override)
         source = .aiQueue
         releaseWorkspaceMemory(except: .aiQueue)
+        if fetched.count < photoIDs.count {
+            let missing = photoIDs.count - fetched.count
+            report("\(missing) uploaded photo\(missing == 1 ? "" : "s") couldn't be added to the AI queue yet. Add \(missing == 1 ? "it" : "them") from your library later.", kind: .info)
+        }
         if autoStart && canRunVision {
-            visionQueue.start(using: self)
+            if !hasOtherWork {
+                queue.start(using: self)
+            } else if !queue.isRunning || queue.isPaused {
+                queue.setActionStatus(
+                    "Added your uploads. The queue has other photos waiting, so start it when you're ready.",
+                    isError: false
+                )
+            }
         }
     }
 
@@ -2723,18 +2737,34 @@ final class AppModel {
             return
         }
 
-        let batch = drainPendingVisionPersistence()
-        let previousWrite = activeVisionWriteTask
-        if let previousWrite {
+        if let previousWrite = activeVisionWriteTask {
             await previousWrite.value
         }
-        guard !Task.isCancelled, isConnected else { return }
-        if !batch.isEmpty {
-            try? await libraryIndex.saveVisionResults(batch)
-        }
+        guard isConnected else { return }
+        // Save even if the caller was canceled: these results may have cost money.
+        await saveVisionBatch(drainPendingVisionPersistence())
         guard !Task.isCancelled, isConnected else { return }
         await refreshIndexStats()
         lastIndexStatsRefreshTime = CFAbsoluteTimeGetCurrent()
+    }
+
+    /// Saves analyses to the index. If that fails, keeps them for the next attempt and says so once.
+    private func saveVisionBatch(_ batch: [VisionResult]) async {
+        guard !batch.isEmpty else { return }
+        do {
+            try await libraryIndex.saveVisionResults(batch)
+            hasReportedVisionSaveFailure = false
+        } catch is CancellationError {
+            return
+        } catch {
+            guard isConnected else { return }
+            for result in batch where pendingVisionPersistence[result.photo.id] == nil {
+                pendingVisionPersistence[result.photo.id] = result
+            }
+            guard !hasReportedVisionSaveFailure else { return }
+            hasReportedVisionSaveFailure = true
+            report("AI results couldn't be saved on this Mac: \(error.localizedDescription)", kind: .failure)
+        }
     }
 
     private func drainPendingVisionPersistence() -> [VisionResult] {
@@ -2748,11 +2778,10 @@ final class AppModel {
         let batch = drainPendingVisionPersistence()
         guard !batch.isEmpty else { return }
         let previousWrite = activeVisionWriteTask
-        let index = libraryIndex
         let writeTask = trackMutationTask {
             if let previousWrite { await previousWrite.value }
             guard !Task.isCancelled else { return }
-            try? await index.saveVisionResults(batch)
+            await self.saveVisionBatch(batch)
             guard !Task.isCancelled else { return }
             if refreshStatsImmediately {
                 await self.refreshIndexStats()

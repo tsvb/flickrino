@@ -58,8 +58,8 @@ identity for keychain access.
      callbacks and shows a nine-digit code instead. Turn off
      "Return automatically via a local callback" and paste the code.
 3. **Settings → AI** (optional): pick a provider for photo analysis. Gemini and
-   Claude need your own API key, or `GEMINI_API_KEY` / `ANTHROPIC_API_KEY` from
-   the environment.
+   Claude need your own API key, or `GEMINI_API_KEY` (or `GOOGLE_API_KEY`) /
+   `ANTHROPIC_API_KEY` from the environment.
 
 The first sync copies your library's details (not the photos) into a local
 index. The grid fills in as soon as the first page arrives.
