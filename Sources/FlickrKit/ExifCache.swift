@@ -238,7 +238,8 @@ public actor ExifCache {
         var pending: [String: [ExifEntry]] = [:]
         _ = await runConcurrent(missing, maxConcurrent: maxConcurrent) { photo -> (String, [ExifEntry]?) in
             do {
-                return (photo.id, try await client.exif(for: photo.id))
+                let entries = try await client.exif(for: photo.id)
+                return (photo.id, entries)
             } catch let FlickrError.api(code, _) where code == 1 || code == 2 {
                 // Code 1 (photo not found) or 2 (permission denied / EXIF hidden):
                 // genuinely no EXIF available, safe to cache as empty.

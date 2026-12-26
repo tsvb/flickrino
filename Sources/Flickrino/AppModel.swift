@@ -2015,7 +2015,10 @@ final class AppModel {
             let makeFingerprint = self.makeFingerprint
             _ = await runConcurrent(wanted, maxConcurrent: 4) { photo -> (String, Result<VisualFeatureExtractor.Embedding, Error>) in
                 do {
-                    return (photo.id, .success(try await makeFingerprint(photo)))
+                    // Awaited before the tuple is built: Swift 6.4 miscompiles `(id, .success(try await …))` when
+                    // optimizing, and the task group then ends while its tasks still run.
+                    let embedding = try await makeFingerprint(photo)
+                    return (photo.id, .success(embedding))
                 } catch {
                     return (photo.id, .failure(error))
                 }

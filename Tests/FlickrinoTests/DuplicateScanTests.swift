@@ -158,4 +158,30 @@ struct DuplicateScanTests {
         #expect(model.duplicateGroups.isEmpty)
         #expect(model.duplicateScanUncomparedCount == 1)
     }
+
+    @Test("A scan of many photos waits for every comparison")
+    func manyPhotos() async throws {
+        // An optimized build once let the scan go on while photos were still being compared, and crashed.
+        let photos = (1...200).map { id in
+            Photo(id: "\(id)", title: "Harbor", dateTaken: Photo.parseDateTaken("2015-06-01 12:20:31"), originalWidth: 4000, originalHeight: 3000)
+        }
+        let index = LibraryIndex(inMemory: true)
+        try await index.upsertPhotos(photos)
+        let model = makeModel(FakeFlickr([:]), index: index)
+        let running = Mutex(0)
+        model.makeFingerprint = { photo in
+            running.withLock { $0 += 1 }
+            defer { running.withLock { $0 -= 1 } }
+            try await Task.sleep(for: .microseconds(Int.random(in: 0...400)))
+            if photo.id == "7" { throw VisionError.imageUnreadable }
+            return .init(revision: 2, vector: [1, 0, 0])
+        }
+        for scan in 1...5 {
+            model.startDuplicateScan(in: photos, runVisualExtraction: true, options: .init())
+            try await eventually("scan \(scan) ends") { !model.activity.isScanningDuplicates }
+            #expect(running.withLock { $0 } == 0)
+            #expect(model.duplicateScanUncomparedCount == 1)
+        }
+        #expect(try await index.loadEmbeddings().count == 199)
+    }
 }

@@ -2,6 +2,9 @@ import Foundation
 
 /// Runs an async transform over `items` with a fixed concurrency cap, yielding each
 /// result to `onResult` as soon as it finishes and honoring task cancellation.
+///
+/// In `operation`, await a value before building a tuple with it. Swift 6.4 can miscompile
+/// `return (id, .success(try await …))` when optimizing: the group ends too early, and the app crashes.
 public func runConcurrent<Item: Sendable, Output: Sendable>(
     _ items: [Item],
     maxConcurrent: Int,

@@ -37,6 +37,13 @@ echo "▸ speed tests"
 quietly swift test --skip-build --filter PerformanceRegressionTests
 count_tests
 
+echo "▸ test the optimized code"
+# What people run is optimized, and the compiler can break code that works without it.
+OPTIMIZED=(-c release -Xswiftc -enable-testing --scratch-path .build/check/tests)
+quietly swift build --build-tests "${OPTIMIZED[@]}"
+quietly swift test --skip-build "${OPTIMIZED[@]}" --skip PerformanceRegressionTests
+count_tests
+
 echo "▸ build the app"
 APP=".build/check/Flickrino.app"
 # In a build folder of its own: sharing one with the tests makes each rebuild the other.

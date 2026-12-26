@@ -100,7 +100,8 @@ final class ImageStore {
         let memory = self.memory
         prefetchTasks[scope] = Task.detached(priority: .utility) {
             _ = await runConcurrent(missing, maxConcurrent: 6) { url in
-                (url, await pipeline.fetchAndDecode(url: url, maxPixelSize: maxPixelSize))
+                let decoded = await pipeline.fetchAndDecode(url: url, maxPixelSize: maxPixelSize)
+                return (url, decoded)
             } onResult: { outcome, _, _ in
                 guard !Task.isCancelled, let decoded = outcome.1 else { return }
                 memory.store(
