@@ -213,6 +213,64 @@ struct VisionQueueTests {
         #expect(analyzer.photoIDs.last == ids[2])
     }
 
+    @Test("Photos added to a run on this Mac wait too if results are saved to Flickr by themselves")
+    func holdsAdditionsThatWouldBeSaved() async throws {
+        let (model, server, analyzer) = try await makeModel(3)
+        let queue = model.visionQueue
+        queue.autoApply.applyTitle = true
+        let photos = model.photos
+        let analysis = analysis
+        queue.analyzePhoto = { photo, context in
+            analyzer.calls.withLock { $0.append((photo.id, context.settings.provider)) }
+            await MainActor.run { _ = queue.enqueue(photos, existingResults: [:]) }
+            return VisionResult(photo: photo, analysis: analysis, model: "test-model")
+        }
+        let titles = server.state.withLock { $0.photos.mapValues(\.title) }
+        queue.enqueue([photos[0]], existingResults: [:])
+        queue.start(using: model)
+        try await finish(queue)
+        #expect(analyzer.photoIDs == [photos[0].id])
+        #expect(server[photos[0].id]?.title == "Beach")
+        for photo in photos.dropFirst() { #expect(server[photo.id]?.title == titles[photo.id]) }
+    }
+
+    @Test("Applying to all changes exactly the photos that were counted")
+    func bulkApplyMatchesCount() async throws {
+        let (model, server, _) = try await makeModel(4)
+        let queue = model.visionQueue
+        queue.autoApply.applyTitle = true
+        server.state.withLock { $0.failing = ["flickr.photos.setMeta"] }
+        queue.enqueue(Array(model.photos.prefix(2)), existingResults: [:])
+        queue.start(using: model)
+        try await finish(queue)
+        server.state.withLock { $0.failing = [] }
+        queue.autoApply.applyTitle = false
+        queue.enqueue([model.photos[2]], existingResults: [:])
+        queue.start(using: model)
+        try await finish(queue)
+        #expect(queue.saveFailedCount == 2 && queue.readyCount == 1)
+        let agreed = queue.applicablePhotoIDs
+        #expect(agreed.count == queue.applicableCount && agreed.count == 3)
+
+        // One more finishes while the question is open.
+        queue.enqueue([model.photos[3]], existingResults: [:])
+        queue.start(using: model)
+        try await finish(queue)
+        await queue.applyBulkToReady(agreed, applyDescription: true, overwriteDescription: true, model: model)
+        let changed = server.state.withLock { $0.photos.filter { $0.value.description == "A beach" }.map(\.key) }
+        #expect(Set(changed) == agreed)
+    }
+
+    @Test("An AI description doesn't replace one written on flickr.com since the last sync")
+    func keepsDescriptionFromTheWeb() async throws {
+        let (model, server, _) = try await makeModel(2)
+        server.state.withLock { $0.photos["1"]?.description = "Written on the web" }
+        for photo in model.photos { await model.fillDescription("A beach", for: photo) }
+        #expect(server["1"]?.description == "Written on the web")
+        #expect(model.photos.first { $0.id == "1" }?.description == "Written on the web")
+        #expect(server["2"]?.description == "A beach")
+    }
+
     @Test("Retrying a save that did reach Flickr settles it")
     func settlesLostReply() async throws {
         let (model, server, _) = try await makeModel(1)
@@ -328,7 +386,7 @@ struct VisionQueueTests {
         #expect(model.unfinishedWork == nil)
 
         server.state.withLock { $0.held = ["flickr.photos.setMeta"] }
-        let task = Task { await queue.applyBulkToReady(applyTitle: true, model: model) }
+        let task = Task { await queue.applyBulkToReady(queue.applicablePhotoIDs, applyTitle: true, model: model) }
         try await eventually("the title is being saved") { server.requests.contains { $0.hasPrefix("flickr.photos.setMeta") } }
         #expect(model.unfinishedWork == "AI results are still being saved to Flickr.")
         task.cancel()

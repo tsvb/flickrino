@@ -12,7 +12,7 @@ struct AIQueueView: View {
     @State private var scopeChoice = EnqueueScope.library
     @State private var filterMode = QueueFilter.all
     @State private var isEnqueueing = false
-    @State private var pendingBulkApply: BulkApplyAction?
+    @State private var pendingBulkApply: PendingBulkApply?
     @State private var pendingRun: RunRequest?
     @State private var pendingDescription: VisionQueueItem?
     @State private var confirmsReplacingTitles = false
@@ -22,8 +22,9 @@ struct AIQueueView: View {
         enum Kind { case start, retryFailed, upgrade, redoAll, addToRun }
         let kind: Kind
         let photoIDs: Set<String>
-        let engine: String
+        let settings: VisionSettings
         let message: String
+        var engine: String { settings.activeSummaryLabel }
     }
 
     enum EnqueueScope: String, CaseIterable, Identifiable {
@@ -41,25 +42,23 @@ struct AIQueueView: View {
         var id: String { rawValue }
     }
 
-    enum BulkApplyAction: Equatable {
-        case applyAll(count: Int)
-        case titlesOnly(count: Int)
-        case fillEmptyDescriptions(count: Int)
-        case replaceAllDescriptions(count: Int)
-        case mergeTags(count: Int)
+    /// The photos are fixed when the dialog opens, so what it says is what happens.
+    struct PendingBulkApply: Equatable {
+        let action: BulkApplyAction
+        let photoIDs: Set<String>
+    }
 
-        var dialogTitle: String {
-            switch self {
-            case let .applyAll(count):
-                return "Apply AI titles, empty descriptions, and tags to \(count.formatted()) photo\(count == 1 ? "" : "s")?"
-            case let .titlesOnly(count):
-                return "Overwrite titles on up to \(count.formatted()) photo\(count == 1 ? "" : "s")?"
-            case let .fillEmptyDescriptions(count):
-                return "Fill empty descriptions on up to \(count.formatted()) photo\(count == 1 ? "" : "s")?"
-            case let .replaceAllDescriptions(count):
-                return "Replace existing descriptions on up to \(count.formatted()) photo\(count == 1 ? "" : "s")?"
-            case let .mergeTags(count):
-                return "Merge AI tags into up to \(count.formatted()) photo\(count == 1 ? "" : "s")?"
+    enum BulkApplyAction: Equatable {
+        case applyAll, titlesOnly, fillEmptyDescriptions, replaceAllDescriptions, mergeTags
+
+        func dialogTitle(count: Int) -> String {
+            let photos = "\(count.formatted()) photo\(count == 1 ? "" : "s")"
+            return switch self {
+            case .applyAll: "Apply AI titles, empty descriptions, and tags to \(photos)?"
+            case .titlesOnly: "Overwrite titles on up to \(photos)?"
+            case .fillEmptyDescriptions: "Fill empty descriptions on up to \(photos)?"
+            case .replaceAllDescriptions: "Replace existing descriptions on up to \(photos)?"
+            case .mergeTags: "Merge AI tags into up to \(photos)?"
             }
         }
 
@@ -174,10 +173,21 @@ struct AIQueueView: View {
             points.append("Estimated cost: \(VisionPricing.preflightEstimate(count: photos.count, settings: settings)).")
         }
 
+        if kind == .addToRun {
+            let writes = photos.map { $0.autoApplyOverride ?? queue.autoApply }
+            var fields: [String] = []
+            if writes.contains(where: \.applyTitle) { fields.append("replace their titles") }
+            if writes.contains(where: \.fillEmptyDescription) { fields.append("fill empty descriptions") }
+            if writes.contains(where: \.mergeTags) { fields.append("add tags") }
+            if !fields.isEmpty, model.canWrite {
+                points.append("On Flickr, this will \(fields.formatted(.list(type: .and))) as each photo finishes.")
+            }
+        }
+
         let run = RunRequest(
             kind: kind,
             photoIDs: Set(photos.map(\.id)),
-            engine: settings.activeSummaryLabel,
+            settings: settings,
             message: points.joined(separator: " ")
         )
         if points.isEmpty {
@@ -190,6 +200,10 @@ struct AIQueueView: View {
     private func begin(_ run: RunRequest) {
         if run.kind == .addToRun {
             queue.addToRun(run.photoIDs)
+            return
+        }
+        guard run.settings.usesSameModel(as: model.visionSettings) else {
+            queue.setActionStatus("Your AI settings changed while the question was open. Start again to use them.", isError: false)
             return
         }
         if run.kind == .retryFailed { queue.requeueFailed() }
@@ -214,23 +228,23 @@ struct AIQueueView: View {
         }
         .background(Color(nsColor: .textBackgroundColor))
         .confirmationDialog(
-            pendingBulkApply?.dialogTitle ?? "Apply AI results?",
+            pendingBulkApply.map { $0.action.dialogTitle(count: $0.photoIDs.count) } ?? "Apply AI results?",
             isPresented: Binding(
                 get: { pendingBulkApply != nil },
                 set: { if !$0 { pendingBulkApply = nil } }
             ),
             titleVisibility: .visible
         ) {
-            if let action = pendingBulkApply {
-                Button(action.confirmButtonLabel, role: action.isDestructive ? .destructive : nil) {
+            if let pending = pendingBulkApply {
+                Button(pending.action.confirmButtonLabel, role: pending.action.isDestructive ? .destructive : nil) {
                     pendingBulkApply = nil
-                    executeBulkApply(action)
+                    executeBulkApply(pending)
                 }
             }
             Button("Cancel", role: .cancel) { pendingBulkApply = nil }
         } message: {
-            if let action = pendingBulkApply {
-                Text(action.dialogMessage)
+            if let pending = pendingBulkApply {
+                Text(pending.action.dialogMessage)
             }
         }
         .confirmationDialog(
@@ -282,11 +296,17 @@ struct AIQueueView: View {
         }
     }
 
-    private func executeBulkApply(_ action: BulkApplyAction) {
+    private func askToApply(_ action: BulkApplyAction) {
+        pendingBulkApply = PendingBulkApply(action: action, photoIDs: queue.applicablePhotoIDs)
+    }
+
+    private func executeBulkApply(_ pending: PendingBulkApply) {
+        let photoIDs = pending.photoIDs
         Task {
-            switch action {
+            switch pending.action {
             case .applyAll:
                 await queue.applyBulkToReady(
+                    photoIDs,
                     applyTitle: true,
                     applyDescription: true,
                     overwriteDescription: false,
@@ -294,13 +314,13 @@ struct AIQueueView: View {
                     model: model
                 )
             case .titlesOnly:
-                await queue.applyBulkToReady(applyTitle: true, model: model)
+                await queue.applyBulkToReady(photoIDs, applyTitle: true, model: model)
             case .fillEmptyDescriptions:
-                await queue.applyBulkToReady(applyDescription: true, overwriteDescription: false, model: model)
+                await queue.applyBulkToReady(photoIDs, applyDescription: true, overwriteDescription: false, model: model)
             case .replaceAllDescriptions:
-                await queue.applyBulkToReady(applyDescription: true, overwriteDescription: true, model: model)
+                await queue.applyBulkToReady(photoIDs, applyDescription: true, overwriteDescription: true, model: model)
             case .mergeTags:
-                await queue.applyBulkToReady(mergeTags: true, model: model)
+                await queue.applyBulkToReady(photoIDs, mergeTags: true, model: model)
             }
         }
     }
@@ -520,24 +540,23 @@ struct AIQueueView: View {
 
                 Spacer()
 
-                if queue.completedCount > 0 {
-                    let count = queue.completedCount
-                    Menu("Apply to All Ready (\(count))") {
+                if queue.applicableCount > 0 {
+                    Menu("Apply to All Ready (\(queue.applicableCount.formatted()))") {
                         Button("Apply All (Titles + Empty Descriptions + Merge Tags)…") {
-                            pendingBulkApply = .applyAll(count: count)
+                            askToApply(.applyAll)
                         }
                         Divider()
                         Button("Apply Titles Only…") {
-                            pendingBulkApply = .titlesOnly(count: count)
+                            askToApply(.titlesOnly)
                         }
                         Button("Fill Empty Descriptions Only…") {
-                            pendingBulkApply = .fillEmptyDescriptions(count: count)
+                            askToApply(.fillEmptyDescriptions)
                         }
                         Button("Replace All Descriptions…") {
-                            pendingBulkApply = .replaceAllDescriptions(count: count)
+                            askToApply(.replaceAllDescriptions)
                         }
                         Button("Merge Suggested Tags…") {
-                            pendingBulkApply = .mergeTags(count: count)
+                            askToApply(.mergeTags)
                         }
                     }
                     .fixedSize()

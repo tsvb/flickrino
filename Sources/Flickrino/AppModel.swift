@@ -1670,9 +1670,10 @@ final class AppModel {
             let missing = photoIDs.count - fetched.count
             report("\(missing) uploaded photo\(missing == 1 ? "" : "s") couldn't be added to the AI queue yet. Add \(missing == 1 ? "it" : "them") from your library later.", kind: .info)
         }
-        if isHeld, let destination = queue.runSettings?.destinationLabel {
+        if isHeld, let settings = queue.runSettings {
+            let reason = settings.sendsPhotosOffDevice ? ", because this run sends photos to \(settings.destinationLabel)" : ""
             queue.setActionStatus(
-                "Your uploads are waiting, because this run sends photos to \(destination). Add them to it, or start again when it finishes.",
+                "Your uploads are waiting\(reason). Add them to this run, or start again when it finishes.",
                 isError: false
             )
         } else if autoStart && canRunVision {

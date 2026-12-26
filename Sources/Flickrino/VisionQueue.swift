@@ -50,6 +50,11 @@ struct VisionQueueItem: Identifiable, Sendable {
     var autoApplyOverride: VisionAutoApplyOptions? = nil
     /// Analyze again even if a result is stored and "Skip cached" is on.
     var ignoresCachedResult = false
+    var canApplyResult: Bool {
+        if case .saveFailed = status { return true }
+        return status.isFinished
+    }
+
     /// What didn't reach Flickr, so a retry repeats only the write.
     var unsavedFields: VisionFieldSelection? = nil
 }
@@ -130,7 +135,8 @@ final class VisionQueue {
     /// photos can't end up with a provider nobody chose for them.
     private(set) var runSettings: VisionSettings?
     /// Queued photos that the current run leaves alone, because what the user agreed to when starting it
-    /// didn't include them: those queued already, and those added later if the run sends them off this Mac.
+    /// didn't include them: those queued already, and those added later if the run sends them off this Mac
+    /// or saves results to Flickr by itself.
     private(set) var heldPhotoIDs: Set<String> = []
     /// Stopped, but still waiting for answers to requests that were already sent.
     @ObservationIgnored private var isFinishingAfterStop = false
@@ -201,7 +207,8 @@ final class VisionQueue {
         joinsRun: Bool = false
     ) -> Int {
         var added = 0
-        let holds = !joinsRun && isRunning && runSettings?.sendsPhotosOffDevice == true
+        let holds = !joinsRun && isRunning
+            && (runSettings?.sendsPhotosOffDevice == true || (autoApplyOverride ?? autoApply).isAnyEnabled)
         var held: Set<String> = []
         items.reserveCapacity(items.count + photos.count)
         for photo in photos where indexByID[photo.id] == nil {
@@ -981,7 +988,16 @@ final class VisionQueue {
         }
     }
 
+    /// Photos whose results can be applied to Flickr, including those whose last save failed.
+    var applicablePhotoIDs: Set<String> {
+        Set(items.lazy.filter(\.canApplyResult).map(\.id))
+    }
+
+    var applicableCount: Int { completedCount + saveFailedCount }
+
+    /// - Parameter photoIDs: the photos the user agreed to change. The queue may have more by now.
     func applyBulkToReady(
+        _ photoIDs: Set<String>,
         applyTitle: Bool = false,
         applyDescription: Bool = false,
         overwriteDescription: Bool = false,
@@ -1008,13 +1024,9 @@ final class VisionQueue {
             overwriteDescription: overwriteDescription
         )
         let targets = items.compactMap { item -> ApplyTarget? in
-            switch item.status {
-            case .ready, .applied, .saveFailed:
-                guard let result = model.visionResults[item.id], result.analysis != nil else { return nil }
-                return ApplyTarget(id: item.id, result: result, fields: fields)
-            default:
-                return nil
-            }
+            guard photoIDs.contains(item.id), item.canApplyResult,
+                  let result = model.visionResults[item.id], result.analysis != nil else { return nil }
+            return ApplyTarget(id: item.id, result: result, fields: fields)
         }
         await applyInBulk(targets, label: label, model: model)
     }

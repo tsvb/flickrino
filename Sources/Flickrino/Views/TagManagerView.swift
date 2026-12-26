@@ -218,7 +218,12 @@ struct TagManagerView: View {
         let n = mutation.affectedCount
         switch mutation.action {
         case let .merge(sources, canonical):
-            return "Updates \(n.formatted()) photo\(n == 1 ? "" : "s") on Flickr and in your local SQLite index (replacing \(sources.joined(separator: ", ")) with \u{201C}\(canonical)\u{201D} without creating duplicate tags)."
+            let existing = tagCountsByName[canonical] ?? tagCountsByNormalizedName[BulkMetadata.normalizedTag(canonical)]
+            let joins = sources.count == 1 && existing.map {
+                BulkMetadata.normalizedTag($0.tag) != BulkMetadata.normalizedTag(sources[0])
+            } == true
+            let warning = joins ? " \u{201C}\(canonical)\u{201D} is in use already, so the two become one tag and can\u{2019}t be told apart later." : ""
+            return "Updates \(n.formatted()) photo\(n == 1 ? "" : "s") on Flickr and in your local SQLite index (replacing \(sources.joined(separator: ", ")) with \u{201C}\(canonical)\u{201D} without creating duplicate tags).\(warning)"
         case .delete:
             return "Removes the selected tag(s) from \(n.formatted()) photo\(n == 1 ? "" : "s") on Flickr and in your local SQLite index. Photos themselves are not deleted."
         }

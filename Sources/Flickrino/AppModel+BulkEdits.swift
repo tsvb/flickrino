@@ -497,6 +497,11 @@ extension AppModel {
                     return (live.title, live.description)
                 }
                 guard let next = newMeta(live) else { return nil }
+                if next.title == live.title, next.description == live.description {
+                    // Already there, though the local copy may not know it.
+                    try? await index.updatePhotoMeta(photoID: photo.id, title: next.title, description: next.description)
+                    return next
+                }
                 if let key {
                     try await unconfirmed.send(key, target: next.description) {
                         try await client.setMeta(photoID: photo.id, title: next.title, description: next.description)
@@ -551,51 +556,21 @@ extension AppModel {
         )
     }
 
-    func applyVisionTitles(from results: [VisionResult]) async {
-        let titles = Dictionary(
-            results.compactMap { result -> (String, String)? in
-                guard let title = result.analysis?.suggestedTitle, !title.isEmpty else { return nil }
-                return (result.photo.id, title)
-            },
-            uniquingKeysWith: { _, latest in latest }
-        )
-        let targets = results.map(\.photo).filter { titles[$0.id] != nil }
+    /// Saves an AI description for a photo that seems to have none. One written on flickr.com since the
+    /// last sync is kept, and shown.
+    func fillDescription(_ summary: String, for photo: Photo) async {
         await runMetaEdit(
-            on: targets,
-            label: "Applying \(Self.counted(targets.count, "title"))…",
-            newMeta: { live in titles[live.id].map { ($0, live.description) } },
-            summary: { "Applied \(Self.counted($0.changed.count, "suggested title"))" }
-        )
-    }
-
-    func applyVisionDescriptions(from results: [VisionResult], overwriteExisting: Bool) async {
-        func isBlank(_ text: String) -> Bool { text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
-        let summaries = Dictionary(
-            results.compactMap { result -> (String, String)? in
-                guard let summary = result.analysis?.summary, !summary.isEmpty else { return nil }
-                return (result.photo.id, summary)
-            },
-            uniquingKeysWith: { _, latest in latest }
-        )
-        let targets = results
-            .filter { summaries[$0.photo.id] != nil }
-            .map { inMemoryPhoto(for: $0.photo.id) ?? $0.photo }
-            .filter { overwriteExisting || isBlank($0.description) }
-        guard !targets.isEmpty else {
-            report(overwriteExisting
-                ? "No AI descriptions available to apply."
-                : "All analyzed photos already have descriptions.")
-            return
-        }
-        await runMetaEdit(
-            on: targets,
-            label: "Applying \(Self.counted(targets.count, "description"))…",
+            on: [photo],
+            label: "Saving the description…",
             newMeta: { live in
-                let keepsOwn = !overwriteExisting
-                    && !live.description.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                return keepsOwn ? nil : summaries[live.id].map { (live.title, $0) }
+                let isBlank = live.description.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                return (live.title, isBlank ? summary : live.description)
             },
-            summary: { "Applied \(Self.counted($0.changed.count, "AI description"))\(Self.unchangedNote($0))" }
+            summary: { tally in
+                tally.changed.allSatisfy { self.inMemoryPhoto(for: $0)?.description ?? summary == summary }
+                    ? "Description saved"
+                    : "Kept the description that was added on Flickr since the last sync"
+            }
         )
     }
 

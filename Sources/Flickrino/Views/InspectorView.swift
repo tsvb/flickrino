@@ -319,6 +319,39 @@ private struct BatchVisibilityLicenseSection: View {
 
     @State private var confirmVisibility = false
     @State private var confirmLicense = false
+    @State private var pendingClassification: PendingClassification?
+
+    /// A content type or safety level to confirm, because the app can't show the current ones.
+    private struct PendingClassification {
+        enum Change {
+            case type(FlickrContentType)
+            case safety(FlickrSafetyLevel, hidden: Bool?)
+        }
+        let change: Change
+        let targets: [Photo]
+
+        var title: String {
+            let photos = "\(targets.count.formatted()) photos"
+            return switch change {
+            case let .type(type): "Set the content type of \(photos) to \(type.label)?"
+            case let .safety(level, _): "Set the safety level of \(photos) to \(level.label)?"
+            }
+        }
+    }
+
+    private func request(_ change: PendingClassification.Change) {
+        let pending = PendingClassification(change: change, targets: model.selectedPhotos)
+        if pending.targets.count > 1 { pendingClassification = pending } else { apply(pending) }
+    }
+
+    private func apply(_ pending: PendingClassification) {
+        Task {
+            switch pending.change {
+            case let .type(type): await model.bulkSetContentType(type, for: pending.targets)
+            case let .safety(level, hidden): await model.bulkSetSafetyLevel(level, hidden: hidden, for: pending.targets)
+            }
+        }
+    }
 
     /// Photos the chosen visibility would show to people who can't see them now.
     private var moreVisibleCount: Int {
@@ -440,11 +473,7 @@ private struct BatchVisibilityLicenseSection: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
                 Spacer()
-                Button("Apply Type") {
-                    let type = targetContentType
-                    let targets = model.selectedPhotos
-                    Task { await model.bulkSetContentType(type, for: targets) }
-                }
+                Button("Apply Type") { request(.type(targetContentType)) }
             }
 
             Divider()
@@ -465,12 +494,23 @@ private struct BatchVisibilityLicenseSection: View {
                     .foregroundStyle(.secondary)
                 Spacer()
                 Button("Apply Safety") {
-                    let safety = targetSafetyLevel
-                    let hidden = safetyHiddenChoice.boolValue
-                    let targets = model.selectedPhotos
-                    Task { await model.bulkSetSafetyLevel(safety, hidden: hidden, for: targets) }
+                    request(.safety(targetSafetyLevel, hidden: safetyHiddenChoice.boolValue))
                 }
             }
+        }
+        .confirmationDialog(
+            pendingClassification?.title ?? "",
+            isPresented: Binding(
+                get: { pendingClassification != nil },
+                set: { if !$0 { pendingClassification = nil } }
+            ),
+            titleVisibility: .visible,
+            presenting: pendingClassification
+        ) { pending in
+            Button("Apply to \(pending.targets.count.formatted()) Photos") { apply(pending) }
+            Button("Cancel", role: .cancel) {}
+        } message: { _ in
+            Text("This replaces what each photo has now, which Flickrino can\u{2019}t show or restore.")
         }
     }
 }
@@ -481,7 +521,8 @@ private struct BatchDescriptionSection: View {
 
     @State private var descriptionMode: BulkMetadata.DescriptionMode = .fillEmpty
     @State private var descriptionText = ""
-    @State private var confirmClearDescriptions = false
+    @State private var confirmsReplacing = false
+    @State private var replacementTargets: [Photo] = []
 
     private var descriptionChangeCount: Int {
         switch descriptionMode {
@@ -523,31 +564,40 @@ private struct BatchDescriptionSection: View {
                     .foregroundStyle(.secondary)
                 Spacer()
                 Button("Apply Description") {
-                    if descriptionMode == .replace && descriptionText.isEmpty {
-                        confirmClearDescriptions = true
+                    let targets = model.selectedPhotos
+                    if descriptionMode == .replace, targets.contains(where: { !$0.description.isEmpty }) {
+                        replacementTargets = targets
+                        confirmsReplacing = true
                     } else {
-                        applyDescription()
+                        applyDescription(to: targets)
                     }
                 }
                 .disabled(changeCount == 0)
             }
         }
         .confirmationDialog(
-            "Clear descriptions on \(changeCount) photo\(changeCount == 1 ? "" : "s")?",
-            isPresented: $confirmClearDescriptions,
+            replacementTitle,
+            isPresented: $confirmsReplacing,
             titleVisibility: .visible
         ) {
-            Button("Clear Descriptions", role: .destructive) { applyDescription() }
+            Button(descriptionText.isEmpty ? "Clear Descriptions" : "Replace Descriptions", role: .destructive) {
+                applyDescription(to: replacementTargets)
+            }
             Button("Cancel", role: .cancel) {}
         } message: {
-            Text("This replaces existing descriptions with blank text on Flickr.")
+            Text("The descriptions they have on Flickr now will be lost.")
         }
     }
 
-    private func applyDescription() {
+    private var replacementTitle: String {
+        let count = replacementTargets.count { !$0.description.isEmpty && $0.description != descriptionText }
+        let photos = "\(count.formatted()) photo\(count == 1 ? "" : "s")"
+        return descriptionText.isEmpty ? "Clear descriptions on \(photos)?" : "Replace descriptions on \(photos)?"
+    }
+
+    private func applyDescription(to targets: [Photo]) {
         let mode = descriptionMode
         let text = descriptionText
-        let targets = model.selectedPhotos
         Task {
             if await model.bulkEditDescription(mode: mode, text: text, for: targets) {
                 descriptionText = ""

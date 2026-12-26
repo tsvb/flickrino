@@ -95,7 +95,7 @@ struct VisionPanel: View {
                         if hasDescription {
                             pendingDescription = PendingDescription(photo: photo, summary: summary)
                         } else {
-                            Task { await applyDescription(summary, to: photo.id) }
+                            Task { await fillDescription(summary) }
                         }
                     },
                     onApplyTitle: { title in
@@ -163,6 +163,13 @@ struct VisionPanel: View {
 
     private var hasDescription: Bool {
         !photo.description.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    private func fillDescription(_ summary: String) async {
+        guard !isApplying, model.canWrite else { return }
+        isApplying = true
+        defer { isApplying = false }
+        await model.fillDescription(summary, for: photo)
     }
 
     private func applyDescription(_ summary: String, to photoID: String) async {
