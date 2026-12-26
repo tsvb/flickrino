@@ -42,7 +42,8 @@ struct PlacesMapView: View {
 
     private struct GPXTargets: Identifiable {
         let id = UUID()
-        let photos: [Photo]
+        /// `nil` when nothing is selected, to match every photo without a location.
+        let photos: [Photo]?
     }
 
     @State private var cameraPosition: MapCameraPosition = .region(Self.worldMKRegion)
@@ -70,7 +71,6 @@ struct PlacesMapView: View {
     @State private var isMapDropTargeted = false
     @State private var pendingBulkGeotag: PendingBulkGeotag?
     @State private var gpxTargets: GPXTargets?
-    @State private var gpxPrepareTask: Task<Void, Never>?
 
     private static let worldMKRegion = MKCoordinateRegion(
         center: CLLocationCoordinate2D(latitude: 20, longitude: 0),
@@ -213,8 +213,6 @@ struct PlacesMapView: View {
             ungeotaggedLoadTask = nil
             clusterTask?.cancel()
             clusterTask = nil
-            gpxPrepareTask?.cancel()
-            gpxPrepareTask = nil
         }
     }
 
@@ -265,6 +263,7 @@ struct PlacesMapView: View {
                             .foregroundStyle(.secondary)
                     }
                     .buttonStyle(.plain)
+                    .accessibilityLabel("Clear map filter")
                 }
             }
             .padding(.horizontal, 8)
@@ -357,6 +356,7 @@ struct PlacesMapView: View {
             .controlSize(.small)
             .disabled(model.mapPhotos.isEmpty)
             .help("Zoom to fit all geotagged photos")
+            .accessibilityLabel("Zoom to fit all photos")
 
             Picker("Map Style", selection: $styleChoice) {
                 ForEach(MapStyleChoice.allCases) { choice in
@@ -489,6 +489,7 @@ struct PlacesMapView: View {
                         .foregroundStyle(.secondary)
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel("Close")
             }
 
             if model.ungeotaggedMapPhotos.isEmpty {
@@ -536,6 +537,9 @@ struct PlacesMapView: View {
                                     model.selection = [photo.id]
                                 }
                             }
+                            .modifier(TrayPhotoAccessibility(photo: photo, isSelected: isSelected) {
+                                model.selection = [photo.id]
+                            })
                             .draggable(PhotoDragPayload(photoIDs: dragIDs)) {
                                 HStack(spacing: 8) {
                                     RemoteImage(url: photo.url(size: .thumbnail), maxPixelSize: 120)
@@ -625,6 +629,7 @@ struct PlacesMapView: View {
             }
             .buttonStyle(.plain)
             .help("Dismiss")
+            .accessibilityLabel("Dismiss")
         }
         .padding(12)
         .frame(maxWidth: 680)
@@ -680,6 +685,7 @@ struct PlacesMapView: View {
                         .foregroundStyle(.secondary)
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel("Close")
             }
 
             ScrollView(.horizontal, showsIndicators: true) {
@@ -720,6 +726,9 @@ struct PlacesMapView: View {
                                 model.openLightbox(for: photo.id, in: cluster.photos)
                             }
                         )
+                        .modifier(TrayPhotoAccessibility(photo: photo, isSelected: isSelected) {
+                            model.selection = [photo.id]
+                        })
                     }
                 }
                 .padding(.vertical, 2)
@@ -936,31 +945,9 @@ struct PlacesMapView: View {
     }
 
     private func openGPXImportSheet() {
-        gpxPrepareTask?.cancel()
         let selected = model.selectedPhotos
-        if !selected.isEmpty {
-            let selectedUngeo = selected.filter { !$0.hasLocation }
-            gpxTargets = GPXTargets(photos: selectedUngeo.isEmpty ? selected : selectedUngeo)
-            return
-        }
-
-        if !model.ungeotaggedMapPhotos.isEmpty {
-            gpxTargets = GPXTargets(photos: model.ungeotaggedMapPhotos)
-            return
-        }
-
-        gpxPrepareTask = Task {
-            await model.loadUngeotaggedPhotos(query: "")
-            guard !Task.isCancelled else { return }
-            if !model.ungeotaggedMapPhotos.isEmpty {
-                gpxTargets = GPXTargets(photos: model.ungeotaggedMapPhotos)
-            } else {
-                model.report(
-                    "No ungeotagged photos found. Select specific photos first if you want to overwrite existing GPS coordinates with a GPX track.",
-                    kind: .info
-                )
-            }
-        }
+        let withoutLocation = selected.filter { !$0.hasLocation }
+        gpxTargets = GPXTargets(photos: selected.isEmpty ? nil : (withoutLocation.isEmpty ? selected : withoutLocation))
     }
 
     private func loadAndPosition(forceFit: Bool) async {
@@ -1118,6 +1105,7 @@ private struct PlaceBrowserPopover: View {
                                 }
                                 .buttonStyle(.plain)
                                 .help("Open \(place.displayLabel) in photo grid")
+                                .accessibilityLabel("Open \(place.displayLabel) in photo grid")
                             }
                             .padding(.vertical, 4)
                             .padding(.horizontal, 6)
@@ -1335,6 +1323,8 @@ private struct PlacesMapCanvas: View, Equatable {
                         .simultaneousGesture(
                             TapGesture(count: 2).onEnded { onDoubleTap(cluster) }
                         )
+                        .accessibilityAction { onTap(cluster) }
+                        .accessibilityAction(named: cluster.isCluster ? "Zoom In" : "Open in Lightbox") { onDoubleTap(cluster) }
                 }
             }
         }
@@ -1365,9 +1355,18 @@ private struct SelectablePinView: View {
         return !cluster.isCluster && model.selection.contains(cluster.representativePhoto.id)
     }
 
+    private var accessibilityLabel: String {
+        if cluster.isCluster { return "\(cluster.photos.count.formatted()) photos" }
+        let title = cluster.representativePhoto.title
+        return title.isEmpty ? "Untitled photo" : title
+    }
+
     var body: some View {
         PhotoPinView(cluster: cluster, isSelected: isSelected)
             .equatable()
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(accessibilityLabel)
+            .accessibilityAddTraits(isSelected ? [.isButton, .isSelected] : .isButton)
     }
 }
 
@@ -1433,6 +1432,21 @@ private struct PhotoPinView: View, Equatable {
     }
 }
 
+/// Presents a tray thumbnail as one button, since it only responds to taps.
+private struct TrayPhotoAccessibility: ViewModifier {
+    let photo: Photo
+    let isSelected: Bool
+    let select: () -> Void
+
+    func body(content: Content) -> some View {
+        content
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(photo.title.isEmpty ? "Untitled photo" : photo.title)
+            .accessibilityAddTraits(isSelected ? [.isButton, .isSelected] : .isButton)
+            .accessibilityAction(.default, select)
+    }
+}
+
 private struct PinPointer: Shape {
     func path(in rect: CGRect) -> Path {
         var path = Path()
@@ -1481,6 +1495,7 @@ struct InspectorMiniMap: View {
                             .font(.caption)
                     }
                     .help("Open in Apple Maps")
+                    .accessibilityLabel("Open in Apple Maps")
                 }
             }
 
@@ -1593,5 +1608,9 @@ private struct MiniMapHoverBorderOverlay: View {
             .contentShape(Rectangle())
             .onHover { isHovering = $0 }
             .onTapGesture(perform: onTap)
+            .accessibilityElement()
+            .accessibilityLabel("Show on Places map")
+            .accessibilityAddTraits(.isButton)
+            .accessibilityAction(.default, onTap)
     }
 }

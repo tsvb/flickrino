@@ -1587,6 +1587,17 @@ final class AppModel {
         ungeotaggedMapPhotos = photos.filter { !$0.hasLocation }
     }
 
+    /// Every photo without a location taken within a day of `track`, since the camera's time zone is unknown.
+    func ungeotaggedPhotos(around track: GPXTrack) async -> [Photo] {
+        guard let start = track.startDate, let end = track.endDate, start <= end else { return [] }
+        let day: TimeInterval = 86_400
+        let range = start.addingTimeInterval(-day)...end.addingTimeInterval(day)
+        if isLocalIndexReady, let results = try? await libraryIndex.ungeotaggedPhotos(takenIn: range) {
+            return results
+        }
+        return photos.filter { !$0.hasLocation && $0.dateTaken.map(range.contains) == true }
+    }
+
     func refreshPlaceCounts() async {
         if let places = try? await libraryIndex.placeCounts() {
             placeCounts = places
@@ -1638,7 +1649,7 @@ final class AppModel {
                 self.geocodeTask = nil
             }
 
-            guard let pending = try? await self.libraryIndex.photosNeedingReverseGeocode(limit: 10_000),
+            guard let pending = try? await self.libraryIndex.photosNeedingReverseGeocode(limit: .max),
                   !pending.isEmpty else {
                 self.report("All geotagged photos already have place names.", kind: .success)
                 await self.refreshPlaceCounts()
