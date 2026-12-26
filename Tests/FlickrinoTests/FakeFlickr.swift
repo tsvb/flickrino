@@ -203,6 +203,9 @@ final class FakeFlickr: Sendable {
                 state.albums[index].description = parameters["description"] ?? ""
             }
             return Self.json(["stat": "ok"])
+        case "flickr.photosets.delete":
+            state.albums.removeAll { $0.id == albumID }
+            return Self.json(["stat": "ok"])
         case "flickr.photosets.create":
             let primary = parameters["primary_photo_id"] ?? ""
             guard state.photos[primary] != nil else { return Self.failure(2, "Photo not found") }

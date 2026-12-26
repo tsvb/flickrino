@@ -247,10 +247,39 @@ struct SearchResultTests {
         try await index.updatePlaces(["1": PlaceInfo(name: "Praça", city: "Évora", country: "Österreich")])
         try await index.replaceAlbums([Album(id: "s", title: "École 2024", photoCount: 1)])
         try await index.replaceAlbumMembership(albumID: "s", photoIDs: ["1"])
-        for token in ["album:école", "album:École", "city:évora", "city:ÉVORA", "country:österreich", "place:Évora"] {
+        for token in ["album:école", "album:École", "city:évora", "city:ÉVORA", "country:österreich", "place:Évora",
+                      "album:ecole", "city:evora", "country:osterreich", "place:praca"] {
             #expect(try await search(index, token) == ["1"], "\(token)")
             #expect(try await search(index, "-\(token)") == ["2"], "\(token)")
         }
+    }
+
+    @Test("Sorting by views ignores faves, and Flickr gets the closest sort it has")
+    func viewsSort() async throws {
+        let index = LibraryIndex(inMemory: true)
+        try await index.upsertPhotos([
+            Photo(id: "faved", views: 3, faves: 1), Photo(id: "viewed", views: 50_000), Photo(id: "plain", views: 10),
+        ])
+        var filter = PhotoFilter()
+        filter.sort = .viewsDesc
+        let sorted = try await index.search(filter: filter).photos
+        #expect(sorted.map(\.id) == ["viewed", "plain", "faved"])
+        #expect(sorted.shuffled().sorted(by: .viewsDesc).map(\.id) == ["viewed", "plain", "faved"])
+        #expect(filter.searchParameters()["sort"] == "interestingness-desc")
+    }
+
+    @Test("Dates known only to the month or year don't count as midnight or January")
+    func approximateDates() {
+        let taken = Photo.parseDateTaken("1974-01-01 00:00:00")
+        let analysis = MetadataAnalyzer.analyze(photos: [
+            Photo(id: "exact", dateTaken: Photo.parseDateTaken("2024-06-15 10:10:00")),
+            Photo(id: "month", dateTaken: taken, dateTakenGranularity: 4),
+            Photo(id: "year", dateTaken: taken, dateTakenGranularity: 6),
+        ], exif: [:])
+        #expect(analysis.byHour.filter { $0.count > 0 }.map(\.label) == ["10:00"])
+        #expect(analysis.byMonth.filter { $0.count > 0 }.map(\.label) == ["Jan", "Jun"])
+        #expect(analysis.byMonth.allSatisfy { $0.count <= 1 })
+        #expect(analysis.byYear.map(\.count) == [2, 1])
     }
 
     @Test("An upload date range starts at midnight, not at the time it was picked")

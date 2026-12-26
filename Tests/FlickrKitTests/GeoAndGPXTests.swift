@@ -160,7 +160,8 @@ struct GeoAndGPXTests {
             track: track,
             preferredOffsetSeconds: -5 * 3600
         )
-        #expect(suggested == .init(offsetSeconds: 9 * 3600, isAmbiguous: false))
+        // The photo also fits UTC+9:30 and UTC+8:45, 30 and 15 minutes away, so someone has to check.
+        #expect(suggested == .init(offsetSeconds: 9 * 3600, isAmbiguous: true))
 
         let summary = GPXMatcher.match(
             photos: photos,
@@ -359,7 +360,33 @@ struct GeoAndGPXTests {
             track: track,
             preferredOffsetSeconds: 0
         )
-        #expect(suggested == .init(offsetSeconds: 14 * 3600, isAmbiguous: false))
+        // It fits UTC+13:45 as well.
+        #expect(suggested == .init(offsetSeconds: 14 * 3600, isAmbiguous: true))
+    }
+
+    @Test("Time zones that aren't whole hours are suggested, or at least never missed with confidence")
+    func partHourCameraOffsets() throws {
+        let start = try #require(GPXParser.parseISO8601("2024-03-10T03:00:00Z"))
+        let track = GPXTrack(name: "Trek", points: (0...240).map {
+            GPXTrackPoint(latitude: 28, longitude: 84 + Double($0) / 1000, timestamp: start.addingTimeInterval(Double($0) * 60))
+        })
+        func suggestion(hours: Double, minutes: StrideThrough<Int>, gap: TimeInterval) -> GPXMatcher.CameraOffsetSuggestion? {
+            let photos = minutes.map {
+                Photo(id: "\($0)", dateTaken: start.addingTimeInterval(Double($0) * 60 + hours * 3600))
+            }
+            return GPXMatcher.suggestCameraUTCOffset(
+                for: photos, track: track, preferredOffsetSeconds: -4 * 3600, maxGapSeconds: gap
+            )
+        }
+        for hours in [5.5, 5.75, 9.5, -3.5] {
+            // With a small gap, only the real offset fits every photo.
+            #expect(suggestion(hours: hours, minutes: stride(from: 0, through: 240, by: 4), gap: 300)
+                == .init(offsetSeconds: hours * 3600, isAmbiguous: false))
+            for first in [0, -10] {
+                let loose = try #require(suggestion(hours: hours, minutes: stride(from: first, through: 240, by: 4), gap: 1800))
+                #expect(loose.isAmbiguous || loose.offsetSeconds == hours * 3600)
+            }
+        }
     }
 
     @Test("When several time zones match equally well, this Mac's zone is suggested and marked as uncertain")

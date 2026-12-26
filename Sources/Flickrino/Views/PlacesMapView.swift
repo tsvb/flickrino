@@ -300,7 +300,7 @@ struct PlacesMapView: View {
                     },
                     onOpenInGrid: { place in
                         showPlaceBrowser = false
-                        model.focusSearchToken(place.searchToken)
+                        model.focusSearchToken(place.searchToken, in: .photostream)
                     }
                 )
                 .environment(model)

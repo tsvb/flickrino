@@ -515,7 +515,11 @@ public enum GPXMatcher {
         public let isAmbiguous: Bool
     }
 
-    /// Scans integer UTC offsets (-12h...+14h) for the one that matches the most photos against `track`.
+    /// The UTC offsets in use that aren't whole hours, such as India's and Nepal's.
+    private static let partHourOffsets: [TimeInterval] =
+        [-9.5, -3.5, -2.5, 3.5, 4.5, 5.5, 5.75, 6.5, 8.75, 9.5, 10.5, 12.75, 13.75].map { $0 * 3600 }
+
+    /// Scans the world's UTC offsets for the one that matches the most photos against `track`.
     /// `preferredOffsetSeconds` wins when it matches as many as the best. It defaults to this Mac's
     /// offset on the day of the track, which can differ from today's because of daylight saving time.
     public static func suggestCameraUTCOffset(
@@ -532,7 +536,7 @@ public enum GPXMatcher {
         let trackStart = trackTimes[0]
         let trackEnd = trackTimes[trackTimes.count - 1]
 
-        var candidates = (-12...14).map { TimeInterval($0 * 3600) }
+        var candidates = (-12...14).map { TimeInterval($0 * 3600) } + partHourOffsets
         if !candidates.contains(preferredOffsetSeconds) {
             candidates.append(preferredOffsetSeconds)
         }
@@ -571,9 +575,11 @@ public enum GPXMatcher {
 
         guard let bestCount = results.map(\.count).max(), bestCount > 0 else { return nil }
         let best = results.filter { $0.count == bestCount }
-        // Distances to the nearest track point are mostly noise, so they only decide without the preferred offset.
+        // Distances to the nearest track point are mostly noise, so they only decide without the preferred
+        // offset, and whole hours, which most of the world uses, go first.
+        let wholeHours = best.filter { !partHourOffsets.contains($0.offset) }
         guard let choice = best.first(where: { $0.offset == preferredOffsetSeconds })
-            ?? best.min(by: { $0.totalDelta < $1.totalDelta })
+            ?? (wholeHours.isEmpty ? best : wholeHours).min(by: { $0.totalDelta < $1.totalDelta })
         else { return nil }
         return CameraOffsetSuggestion(offsetSeconds: choice.offset, isAmbiguous: best.count > 1)
     }

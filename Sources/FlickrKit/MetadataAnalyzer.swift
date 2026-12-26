@@ -245,7 +245,9 @@ public enum MetadataAnalyzer {
         var earliestDate: Date?
         var latestDate: Date?
 
-        let calendar = Photo.gmtCalendar
+        var calendar = Photo.gmtCalendar
+        // Without a locale, months are named "M01".
+        calendar.locale = posixLocale
 
         for photo in photos {
             analysis.totalViews += photo.views
@@ -260,8 +262,9 @@ public enum MetadataAnalyzer {
 
             if let taken = photo.dateTaken {
                 let comps = calendar.dateComponents([.year, .month, .hour], from: taken)
-                if let h = comps.hour { hours[h, default: 0] += 1 }
-                if let m = comps.month { months[m, default: 0] += 1 }
+                // A date known only to the month or year reads as midnight on its first day.
+                if photo.dateTakenGranularity == 0, let h = comps.hour { hours[h, default: 0] += 1 }
+                if photo.dateTakenGranularity <= 4, let m = comps.month { months[m, default: 0] += 1 }
                 if let y = comps.year { years[y, default: 0] += 1 }
                 if earliestDate == nil || taken < earliestDate! { earliestDate = taken }
                 if latestDate == nil || taken > latestDate! { latestDate = taken }

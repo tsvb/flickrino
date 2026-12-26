@@ -12,6 +12,7 @@ public struct PhotoFilter: Equatable, Hashable, Codable, Sendable {
         case datePostedDesc = "date-posted-desc"
         case datePostedAsc = "date-posted-asc"
         case interestingnessDesc = "interestingness-desc"
+        case viewsDesc = "views-desc"
         case relevance = "relevance"
 
         public var label: String {
@@ -21,6 +22,7 @@ public struct PhotoFilter: Equatable, Hashable, Codable, Sendable {
             case .datePostedDesc: return "Upload date, newest first"
             case .datePostedAsc: return "Upload date, oldest first"
             case .interestingnessDesc: return "Most interesting"
+            case .viewsDesc: return "Most viewed"
             case .relevance: return "Relevance"
             }
         }
@@ -32,6 +34,7 @@ public struct PhotoFilter: Equatable, Hashable, Codable, Sendable {
             case .datePostedDesc: return "Uploaded ↓"
             case .datePostedAsc: return "Uploaded ↑"
             case .interestingnessDesc: return "Interesting"
+            case .viewsDesc: return "Views ↓"
             case .relevance: return "Relevance"
             }
         }
@@ -274,7 +277,8 @@ public struct PhotoFilter: Equatable, Hashable, Codable, Sendable {
     /// Everything `flickr.photos.search` understands.
     public func searchParameters() -> [String: String] {
         var params = dateParameters()
-        if let sort { params["sort"] = sort.rawValue }
+        // Flickr can't sort by views; its interestingness is the closest it has.
+        if let sort { params["sort"] = (sort == .viewsDesc ? .interestingnessDesc : sort).rawValue }
 
         // Tokens such as `is:untagged` mean nothing to Flickr, which would look for them as words.
         let query = ParsedSearchQuery.parse(text)
@@ -426,7 +430,7 @@ public extension Array where Element == Photo {
             return sorted { ($0.dateUploaded ?? .distantPast) > ($1.dateUploaded ?? .distantPast) }
         case .datePostedAsc:
             return sorted { ($0.dateUploaded ?? .distantFuture) < ($1.dateUploaded ?? .distantFuture) }
-        case .interestingnessDesc:
+        case .interestingnessDesc, .viewsDesc:
             // No interestingness score is exposed, so views stand in for it.
             return sorted { $0.views > $1.views }
         case .relevance:

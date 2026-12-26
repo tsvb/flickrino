@@ -47,6 +47,22 @@ struct AnalyticsView: View {
         scopeChoice ?? defaultScopeChoice()
     }
 
+    /// The view that holds the analyzed photos. A selection has none, so its numbers aren't links.
+    private var gridSource: PhotoSource? {
+        switch activeScope {
+        case .library: return .photostream
+        case .lastView: return model.lastLibrarySource
+        case .selection: return nil
+        }
+    }
+
+    private var canShowInGrid: Bool { model.isLocalIndexReady && gridSource != nil }
+
+    private func showInGrid(_ token: String) {
+        guard let gridSource else { return }
+        model.focusSearchToken(token, in: gridSource)
+    }
+
     var body: some View {
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 20) {
@@ -61,30 +77,30 @@ struct AnalyticsView: View {
                     topPhotosSection(analysis)
                     if !analysis.cameras.isEmpty {
                         barSection("Cameras", analysis.cameras) { label in
-                            model.focusSearchToken("camera:\(quoted(label))")
+                            showInGrid("camera:\(quoted(label))")
                         }
                     }
                     if !analysis.lenses.isEmpty {
                         barSection("Lenses", analysis.lenses) { label in
-                            model.focusSearchToken("lens:\(quoted(label))")
+                            showInGrid("lens:\(quoted(label))")
                         }
                     }
                     if !analysis.focalLengths.isEmpty {
                         barSection("Focal lengths", analysis.focalLengths) { label in
                             let num = label.replacingOccurrences(of: "mm", with: "")
-                            model.focusSearchToken("focal:\(num)")
+                            showInGrid("focal:\(num)")
                         }
                     }
                     if !analysis.apertures.isEmpty {
                         barSection("Apertures", analysis.apertures) { label in
                             let num = label.replacingOccurrences(of: "f/", with: "")
-                            model.focusSearchToken("f:\(num)")
+                            showInGrid("f:\(num)")
                         }
                     }
                     if !analysis.isoValues.isEmpty {
                         barSection("ISO", analysis.isoValues) { label in
                             let num = label.filter(\.isNumber)
-                            if !num.isEmpty { model.focusSearchToken("iso:\(num)") }
+                            if !num.isEmpty { showInGrid("iso:\(num)") }
                         }
                     }
                     if !analysis.shutterSpeeds.isEmpty {
@@ -96,7 +112,7 @@ struct AnalyticsView: View {
                     barSection("Time of day taken", analysis.byHour, onSelect: nil)
                     if !analysis.byYear.isEmpty {
                         barSection("By year", analysis.byYear) { label in
-                            model.focusSearchToken("year:\(label)")
+                            showInGrid("year:\(label)")
                         }
                     }
                     barSection("By month", analysis.byMonth, onSelect: nil)
@@ -142,7 +158,7 @@ struct AnalyticsView: View {
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
-                    if model.isLocalIndexReady {
+                    if canShowInGrid {
                         Text("Click any highlighted tile, bar, or tag to jump straight to those photos.")
                             .font(.caption)
                             .foregroundStyle(.secondary)
@@ -214,13 +230,13 @@ struct AnalyticsView: View {
             tile("Total views", analysis.totalViews.formatted())
             tile("Total faves", analysis.totalFaves.formatted())
             tile("Geotagged", analysis.geotaggedCount.formatted(), action: analysis.geotaggedCount > 0 ? {
-                model.focusSearchToken("is:geotagged")
+                showInGrid("is:geotagged")
             } : nil)
             tile("Private", analysis.privateCount.formatted(), action: analysis.privateCount > 0 ? {
-                model.focusSearchToken("is:private")
+                showInGrid("is:private")
             } : nil)
             tile("Untagged", analysis.untaggedCount.formatted(), action: analysis.untaggedCount > 0 ? {
-                model.focusSearchToken("is:untagged")
+                showInGrid("is:untagged")
             } : nil)
             if let median = analysis.medianISO {
                 tile("Median ISO", "\(median)")
@@ -238,7 +254,7 @@ struct AnalyticsView: View {
         let card = VStack(alignment: .leading, spacing: 2) {
             HStack {
                 Text(label).font(.caption).foregroundStyle(.secondary)
-                if action != nil && model.isLocalIndexReady {
+                if action != nil && canShowInGrid {
                     Spacer()
                     Image(systemName: "arrow.up.right")
                         .font(.caption2)
@@ -251,7 +267,7 @@ struct AnalyticsView: View {
         .padding(10)
         .background(.quaternary.opacity(0.4), in: RoundedRectangle(cornerRadius: 8))
 
-        if let action, model.isLocalIndexReady {
+        if let action, canShowInGrid {
             Button(action: action) { card }
                 .buttonStyle(.plain)
                 .help("Filter grid by \(label.lowercased())")
@@ -326,7 +342,7 @@ struct AnalyticsView: View {
         VStack(alignment: .leading, spacing: 8) {
             HStack {
                 Text(title).font(.headline)
-                if onSelect != nil && model.isLocalIndexReady {
+                if onSelect != nil && canShowInGrid {
                     Text("Click a bar to filter")
                         .font(.caption2)
                         .foregroundStyle(.tertiary)
@@ -344,7 +360,7 @@ struct AnalyticsView: View {
             }
             .chartXAxis(.hidden)
             .chartOverlay { proxy in
-                if let onSelect, model.isLocalIndexReady {
+                if let onSelect, canShowInGrid {
                     GeometryReader { _ in
                         Rectangle()
                             .fill(.clear)
@@ -365,14 +381,16 @@ struct AnalyticsView: View {
         VStack(alignment: .leading, spacing: 8) {
             HStack {
                 Text("Most used tags").font(.headline)
-                Text("Click a tag to filter")
-                    .font(.caption2)
-                    .foregroundStyle(.tertiary)
+                if gridSource != nil {
+                    Text("Click a tag to filter")
+                        .font(.caption2)
+                        .foregroundStyle(.tertiary)
+                }
             }
             FlowLayout(spacing: 5) {
                 ForEach(tags) { tally in
                     Button {
-                        model.filterByTag(tally.label)
+                        if let gridSource { model.openTagInGrid(tally.label, in: gridSource) }
                     } label: {
                         HStack(spacing: 4) {
                             Text(tally.label)
@@ -384,6 +402,7 @@ struct AnalyticsView: View {
                         .background(.quaternary.opacity(0.5), in: Capsule())
                     }
                     .buttonStyle(.plain)
+                    .allowsHitTesting(gridSource != nil)
                 }
             }
         }

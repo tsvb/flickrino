@@ -101,14 +101,15 @@ struct ConnectView: View {
         .confirmationDialog(
             "Switch to \(accountSwitch.map { Self.name(of: $0.token) } ?? "another account")?",
             isPresented: Binding(get: { accountSwitch != nil }, set: { if !$0 { accountSwitch = nil } }),
-            titleVisibility: .visible
-        ) {
+            titleVisibility: .visible,
+            // Handed to the button because `accountSwitch` is cleared as the dialog closes.
+            presenting: accountSwitch
+        ) { next in
             Button("Switch Account", role: .destructive) {
-                guard let next = accountSwitch else { return }
                 adopt(next.token, permission: next.permission)
             }
             Button("Cancel", role: .cancel) { status = "" }
-        } message: {
+        } message: { _ in
             Text((model.unfinishedWork.map { "\($0) Switching ends that.\n\n" } ?? "") + "You\u{2019}re connected as \(model.token.map(Self.name(of:)) ?? "another account"). Switching removes that account\u{2019}s local index, AI analyses, and EXIF data from this Mac. Nothing on Flickr changes.")
         }
     }

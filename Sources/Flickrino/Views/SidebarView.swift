@@ -163,7 +163,7 @@ struct SidebarView: View {
         .sheet(isPresented: $showNewSmartViewSheet) {
             SmartViewEditorSheet(
                 existing: nil,
-                initialFilter: model.effectiveFilter(for: model.source, base: model.filter)
+                initialFilter: model.filterForSmartView
             )
         }
         .confirmationDialog(
@@ -352,7 +352,7 @@ private struct SidebarSmartViewsSection: View {
             Section {
                 if model.filter.isActive {
                     Button {
-                        let effective = model.effectiveFilter(for: model.source, base: model.filter)
+                        let effective = model.filterForSmartView
                         let name = SavedSmartView.suggestedName(for: effective)
                         let icon = SavedSmartView.suggestedIcon(for: effective)
                         model.saveSmartView(name: name, icon: icon, filter: effective)

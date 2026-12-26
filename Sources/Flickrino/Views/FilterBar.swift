@@ -649,7 +649,7 @@ private struct SaveSmartViewPopover: View {
     @State private var icon = "bookmark"
 
     private var effectiveFilter: PhotoFilter {
-        model.effectiveFilter(for: model.source, base: model.filter)
+        model.filterForSmartView
     }
 
     var body: some View {

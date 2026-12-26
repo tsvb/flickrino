@@ -50,7 +50,7 @@ enum SmartView: String, CaseIterable, Hashable, Identifiable {
         case .privatePhotos:
             appendToken("is:private")
         case .mostViewed:
-            if merged.sort == nil { merged.sort = .interestingnessDesc }
+            if merged.sort == nil { merged.sort = .viewsDesc }
         case .videos:
             if merged.media == .photos { merged.matchesNothing = true }
             merged.media = .videos
@@ -945,6 +945,21 @@ final class AppModel {
         default:
             return base
         }
+    }
+
+    /// The current search as a Smart View can hold it: one filter, with the album as a search token.
+    var filterForSmartView: PhotoFilter {
+        var result = effectiveFilter(for: source, base: filter)
+        var token: String?
+        if source == .notInAlbum {
+            token = "is:not-in-album"
+        } else if let title = albumForCurrentSource?.title {
+            // Tokens can't contain a quote, but `album:` also finds part of a title.
+            let longestPart = title.components(separatedBy: "\"").max { $0.count < $1.count } ?? ""
+            if !longestPart.isEmpty { token = "album:\"\(longestPart)\"" }
+        }
+        if let token { result.text = result.text.isEmpty ? token : "\(token) \(result.text)" }
+        return result
     }
 
     func title(for photoSource: PhotoSource) -> String {
@@ -2068,6 +2083,8 @@ final class AppModel {
         let removed = savedSmartViews.remove(at: idx)
         if case let .customSmart(activeID) = source, activeID == id {
             select(source: .photostream)
+        } else if lastLibrarySource == .customSmart(id) {
+            lastLibrarySource = .photostream
         }
         report("Deleted Smart View \u{201C}\(removed.name)\u{201D}.")
     }
@@ -2402,16 +2419,14 @@ final class AppModel {
         return Array(photos.filter { $0.tags.isEmpty }.prefix(limit))
     }
 
-    /// Replaces any active search with a clean single-token filter (used when clicking charts/tiles in Analyze).
-    func focusSearchToken(_ token: String) {
-        if source.isWorkspace {
-            source = lastLibrarySource
-            releaseWorkspaceMemory(except: source)
-        }
+    /// Shows the photos in `scope` that match one search token, and nothing else that was being filtered
+    /// for, so the grid holds the photos that a chart, tile, or place counted.
+    func focusSearchToken(_ token: String, in scope: PhotoSource) {
         searchDebounceTask?.cancel()
+        filter.reset()
         searchText = token
         filter.text = token
-        applyFilter()
+        select(source: scope)
     }
 
     func filterByTag(_ tag: String) {
@@ -2425,16 +2440,13 @@ final class AppModel {
         applyFilter()
     }
 
-    /// Jumps from the Tag Manager to a clean grid filtered to a single tag.
-    func openTagInGrid(_ tag: String) {
+    /// Jumps from the Tag Manager or Analytics to a clean grid filtered to a single tag.
+    func openTagInGrid(_ tag: String, in scope: PhotoSource = .photostream) {
         searchDebounceTask?.cancel()
         filter.reset()
         searchText = ""
         filter.tags = [tag]
-        source = .photostream
-        lastLibrarySource = .photostream
-        releaseWorkspaceMemory(except: .photostream)
-        applyFilter()
+        select(source: scope)
     }
 
     // MARK: - Global Tag Manager Actions
@@ -2459,7 +2471,12 @@ final class AppModel {
     func runSearch() {
         searchDebounceTask?.cancel()
         filter.text = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
-        applyFilter()
+        if source.isWorkspace, !filter.text.isEmpty {
+            // Workspaces have no grid to show the results in.
+            select(source: lastLibrarySource)
+        } else {
+            applyFilter()
+        }
     }
 
     func clearFilter() {
@@ -3277,6 +3294,7 @@ final class AppModel {
         await run("Deleting album…") {
             try await client.deleteAlbum(album.id)
             guard !Task.isCancelled else { return }
+            if self.lastLibrarySource == .album(album.id) { self.lastLibrarySource = .photostream }
             if case let .album(id) = self.source, id == album.id {
                 self.source = .photostream
                 self.releaseWorkspaceMemory(except: .photostream)

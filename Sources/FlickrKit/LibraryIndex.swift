@@ -411,9 +411,9 @@ public actor LibraryIndex {
         SecureFileIO.enforcePrivateFilePermissions(URL(fileURLWithPath: basePath + "-shm"))
     }
 
-    /// Lowercases for `LIKE`, which only ignores case in ASCII ("École" vs. "école").
+    /// Drops case and accents for `LIKE`, as the full-text index does ("École" vs. "ecole").
     private static func foldCase(_ value: String) -> String {
-        value.lowercased().precomposedStringWithCanonicalMapping
+        value.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: nil).precomposedStringWithCanonicalMapping
     }
 
     private func registerFunctions(_ db: OpaquePointer) throws {
@@ -2860,6 +2860,8 @@ public actor LibraryIndex {
             orderSQL = "ORDER BY p.date_uploaded ASC NULLS LAST, p.id ASC"
         case .interestingnessDesc:
             orderSQL = "ORDER BY p.faves DESC, p.views DESC, p.date_uploaded DESC"
+        case .viewsDesc:
+            orderSQL = "ORDER BY p.views DESC, p.date_uploaded DESC"
         case .relevance:
             orderSQL = usedFTS
                 ? "ORDER BY bm25(photos_fts, 10.0, 4.0, 8.0, 3.0, 3.0, 5.0), p.date_uploaded DESC"
