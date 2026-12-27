@@ -193,10 +193,12 @@ public actor LibraryIndex {
     }()
 
     private static let deleteFTSSQL = "DELETE FROM photos_fts WHERE rowid = (SELECT rowid FROM photos WHERE id = ?);"
+    private static let visionSearchText = """
+        trim(vision_summary || ' ' || vision_title || ' ' || vision_quality || ' ' || vision_notes || ' ' || vision_tags_json || ' ' || vision_subjects_json)
+    """
     private static let insertFTSSQL = """
         INSERT INTO photos_fts (rowid, title, description, tags, exif_camera, exif_lens, vision_text)
-        SELECT rowid, title, description, tags_text, exif_camera, exif_lens,
-               trim(vision_summary || ' ' || vision_title || ' ' || vision_quality || ' ' || vision_notes || ' ' || vision_tags_json || ' ' || vision_subjects_json)
+        SELECT rowid, title, description, tags_text, exif_camera, exif_lens, \(visionSearchText)
         FROM photos WHERE id = ?;
     """
 
@@ -1155,6 +1157,7 @@ public actor LibraryIndex {
     /// Must run inside a transaction.
     private func writePhotos(_ db: OpaquePointer, _ photos: [Photo], updatedAt: Date, requestedAt: Date?) throws {
         let encoder = JSONEncoder()
+        let decoder = JSONDecoder()
         let upsertSQL = """
             INSERT INTO photos (
                 id, owner_id, secret, server, farm, title, title_norm, description,
@@ -1238,12 +1241,28 @@ public actor LibraryIndex {
         let stmt = try prepare(db, upsertSQL)
         defer { sqlite3_finalize(stmt) }
 
-        let fingerprinted = try prepare(db, """
-            SELECT p.secret, p.server, p.original_secret, p.original_format, p.urls_json
-            FROM photo_embeddings e INNER JOIN photos p ON p.id = e.photo_id
-            WHERE e.photo_id = ?;
+        // Most photos in a sync have not changed, or only their counts have. Comparing them with what is
+        // stored, search text and tags included, is much faster than writing it all again.
+        let stored = try prepare(db, """
+            SELECT \(Self.photoColumns), title_norm, tags_text, rowid, exif_camera, exif_lens, \(Self.visionSearchText),
+                   date_taken_year, has_geo, tag_count
+            FROM photos WHERE id = ?;
         """)
-        defer { sqlite3_finalize(fingerprinted) }
+        defer { sqlite3_finalize(stored) }
+
+        let storedTags = try prepare(db, "SELECT tag_lower, tag_raw FROM photo_tags WHERE photo_id = ?;")
+        defer { sqlite3_finalize(storedTags) }
+
+        let storedFTS = try prepare(db, """
+            SELECT title, description, tags, exif_camera, exif_lens, vision_text FROM photos_fts WHERE rowid = ?;
+        """)
+        defer { sqlite3_finalize(storedFTS) }
+
+        let touch = try prepare(db, """
+            UPDATE photos SET updated_at = ?1, views = ?4, faves = ?5, comments = ?6
+            WHERE id = ?2 AND (?3 IS NULL OR updated_at <= ?3 OR updated_at > ?1);
+        """)
+        defer { sqlite3_finalize(touch) }
 
         let deleteFingerprint = try prepare(db, "DELETE FROM photo_embeddings WHERE photo_id = ?;")
         defer { sqlite3_finalize(deleteFingerprint) }
@@ -1262,30 +1281,51 @@ public actor LibraryIndex {
 
         for photo in photos {
             if let requestedAt, let deletedAt = deletionTimes[photo.id], deletedAt >= requestedAt { continue }
-            sqlite3_reset(fingerprinted)
-            bindText(fingerprinted, 1, photo.id)
-            var hasNewImage = false
-            if try stepOptionalRow(db, fingerprinted) {
-                let old = Photo(
-                    id: photo.id,
-                    secret: columnText(fingerprinted, 0),
-                    server: columnText(fingerprinted, 1),
-                    originalSecret: columnOptionalText(fingerprinted, 2),
-                    originalFormat: columnOptionalText(fingerprinted, 3),
-                    urls: decodeColumn(fingerprinted, 4, decoder: JSONDecoder(), fast: CompactJSON.stringMap) ?? [:]
-                )
-                hasNewImage = Self.hasNewImage(old, photo)
+            let tagsText = photo.tags.joined(separator: " ")
+            let titleNorm = DuplicateFinder.normalizeTitle(photo.title)
+            let takenYear = photo.dateTaken.map { Self.gmtCalendar.component(.year, from: $0) }
+            var tagRows: [String: String] = [:]
+            for rawTag in photo.tags {
+                let trimmed = rawTag.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmed.isEmpty else { continue }
+                let normalized = BulkMetadata.normalizedTag(trimmed)
+                if tagRows[normalized] == nil { tagRows[normalized] = trimmed }
             }
-            sqlite3_reset(fingerprinted)
+
+            sqlite3_reset(stored)
+            bindText(stored, 1, photo.id)
+            var hasNewImage = false
+            if try stepOptionalRow(db, stored) {
+                let old = decodePhoto(from: stored, decoder: decoder)
+                hasNewImage = Self.hasNewImage(old, photo)
+                if !hasNewImage,
+                   Self.differsOnlyInCounts(old, photo),
+                   columnText(stored, Self.photoColumnCount) == titleNorm,
+                   columnText(stored, Self.photoColumnCount + 1) == tagsText,
+                   columnOptionalInt(stored, Self.photoColumnCount + 6) == takenYear,
+                   (columnOptionalInt(stored, Self.photoColumnCount + 7) == 1) == photo.hasLocation,
+                   columnOptionalInt(stored, Self.photoColumnCount + 8) == photo.tags.count,
+                   try hasCurrentTags(tagRows, photoID: photo.id, storedTags, db),
+                   try hasCurrentSearchText(photo, tagsText: tagsText, row: stored, storedFTS, db) {
+                    sqlite3_reset(stored) // A read in progress would keep the row from being written.
+                    sqlite3_reset(touch)
+                    sqlite3_bind_double(touch, 1, updatedAt.timeIntervalSince1970)
+                    bindText(touch, 2, photo.id)
+                    bindOptionalDouble(touch, 3, requestedAt?.timeIntervalSince1970)
+                    sqlite3_bind_int64(touch, 4, Int64(photo.views))
+                    sqlite3_bind_int64(touch, 5, Int64(photo.faves))
+                    sqlite3_bind_int64(touch, 6, Int64(photo.comments))
+                    try stepDone(db, touch)
+                    continue
+                }
+            }
+            sqlite3_reset(stored)
 
             sqlite3_reset(stmt)
             sqlite3_clear_bindings(stmt)
 
             let tagsJSON = (try? encoder.encode(photo.tags)).map { String(decoding: $0, as: UTF8.self) } ?? "[]"
-            let tagsText = photo.tags.joined(separator: " ")
             let urlsJSON = (try? encoder.encode(photo.urls)).map { String(decoding: $0, as: UTF8.self) } ?? "{}"
-            let takenYear = photo.dateTaken.map { Self.gmtCalendar.component(.year, from: $0) }
-            let titleNorm = DuplicateFinder.normalizeTitle(photo.title)
 
             bindText(stmt, 1, photo.id)
             bindText(stmt, 2, photo.ownerID)
@@ -1334,12 +1374,10 @@ public actor LibraryIndex {
             bindText(deleteTags, 1, photo.id)
             try stepDone(db, deleteTags)
 
-            for rawTag in photo.tags {
-                let trimmed = rawTag.trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !trimmed.isEmpty else { continue }
+            for (normalized, trimmed) in tagRows {
                 sqlite3_reset(insertTag)
                 sqlite3_clear_bindings(insertTag)
-                bindText(insertTag, 1, BulkMetadata.normalizedTag(trimmed))
+                bindText(insertTag, 1, normalized)
                 bindText(insertTag, 2, trimmed)
                 bindText(insertTag, 3, photo.id)
                 try stepDone(db, insertTag)
@@ -1353,6 +1391,53 @@ public actor LibraryIndex {
             bindText(insertFTS, 1, photo.id)
             try stepDone(db, insertFTS)
         }
+    }
+
+    /// Whether `new`, as Flickr sent it, changes nothing in the stored photo but how often it was seen.
+    private static func differsOnlyInCounts(_ old: Photo, _ new: Photo) -> Bool {
+        var expected = new
+        expected.views = old.views
+        expected.faves = old.faves
+        expected.comments = old.comments
+        // Kept when Flickr leaves them out.
+        expected.originalSecret = new.originalSecret ?? old.originalSecret
+        expected.originalFormat = new.originalFormat ?? old.originalFormat
+        expected.originalWidth = new.originalWidth ?? old.originalWidth
+        expected.originalHeight = new.originalHeight ?? old.originalHeight
+        return expected == old
+    }
+
+    private func hasCurrentTags(
+        _ expected: [String: String],
+        photoID: String,
+        _ stmt: OpaquePointer,
+        _ db: OpaquePointer
+    ) throws -> Bool {
+        defer { sqlite3_reset(stmt) }
+        bindText(stmt, 1, photoID)
+        var count = 0
+        while try stepOptionalRow(db, stmt) {
+            guard expected[columnText(stmt, 0)] == columnText(stmt, 1) else { return false }
+            count += 1
+        }
+        return count == expected.count
+    }
+
+    /// Whether the search text of the photo in `row` is what `insertFTSSQL` would write.
+    private func hasCurrentSearchText(
+        _ photo: Photo,
+        tagsText: String,
+        row: OpaquePointer,
+        _ stmt: OpaquePointer,
+        _ db: OpaquePointer
+    ) throws -> Bool {
+        defer { sqlite3_reset(stmt) }
+        let extra = Self.photoColumnCount + 2 // After `title_norm` and `tags_text`.
+        sqlite3_bind_int64(stmt, 1, sqlite3_column_int64(row, extra))
+        guard try stepOptionalRow(db, stmt) else { return false }
+        return columnText(stmt, 0) == photo.title && columnText(stmt, 1) == photo.description
+            && columnText(stmt, 2) == tagsText
+            && (0..<3).allSatisfy { columnText(stmt, 3 + $0) == columnText(row, extra + 1 + $0) }
     }
 
     /// Flickr gives a photo new addresses when its file is replaced or rotated.
