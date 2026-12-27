@@ -266,6 +266,39 @@ struct ClientAndCacheTests {
         #expect(await reloaded.cached("transient-fail") == nil)
     }
 
+    @Test("Paced EXIF calls start apart from each other, and stopping keeps what was fetched")
+    func pacedExif() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("flickrino-test-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let session = MockURLProtocol.makeSession { request in
+            let resp = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+            return (resp, Data(#"{"stat":"ok","photo":{"exif":[]}}"#.utf8))
+        }
+        let client = FlickrClient(app: creds, token: token, permission: .read, session: session)
+        let photos = (1...4).map { Photo(json: JSONValue(["id": "p\($0)"] as [String: Any])) }
+
+        let cache = ExifCache(fileURL: tempDir.appendingPathComponent("paced.json"))
+        let elapsed = await ContinuousClock().measure {
+            await cache.fetchMissing(for: photos, using: client, interval: .milliseconds(100)) { _, _ in }
+        }
+        #expect(elapsed >= .milliseconds(300))
+        for photo in photos { #expect(await cache.cached(photo.id) != nil) }
+
+        // The first call goes ahead at once; the others would wait for minutes.
+        let stopped = ExifCache(fileURL: tempDir.appendingPathComponent("stopped.json"))
+        let (firstDone, signal) = AsyncStream<Void>.makeStream()
+        let run = Task {
+            await stopped.fetchMissing(for: photos, using: client, interval: .seconds(300)) { _, _ in signal.yield() }
+        }
+        for await _ in firstDone { break }
+        run.cancel()
+        await run.value
+        var kept = 0
+        for photo in photos where await stopped.cached(photo.id) != nil { kept += 1 }
+        #expect(kept == 1)
+    }
+
     @Test("LoopbackServer resumes pending continuation cleanly when stopped")
     func loopbackStopResumesContinuation() async throws {
         let server = LoopbackServer()

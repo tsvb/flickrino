@@ -43,6 +43,15 @@ public struct FlickrClient: Sendable {
 
     public var userID: String? { token?.userID }
 
+    /// The least time between calls in a job that makes one for every photo.
+    public var bulkCallInterval: Duration { Self.bulkCallInterval(app: app, builtIn: .builtIn) }
+
+    /// Flickr allows a key 3,600 calls an hour, for everyone who uses it together. With the key that came
+    /// with the app, one person's job takes at most a quarter of that. Someone's own key is theirs to use up.
+    static func bulkCallInterval(app: FlickrAppCredentials, builtIn: FlickrAppCredentials) -> Duration {
+        builtIn.isFilled && app == builtIn ? .seconds(4) : .zero
+    }
+
     func requireToken() throws -> FlickrAccessToken {
         guard let token else { throw FlickrError.notAuthenticated }
         return token

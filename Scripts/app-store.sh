@@ -61,7 +61,7 @@ for right in app-sandbox network.client network.server files.user-selected.read-
   grep -q "\"com.apple.security.$right\":true" <<<"$RIGHTS" || fail "the app isn't entitled to $right"
 done
 [ "$(lipo -archs "$APP/Contents/MacOS/$(info CFBundleExecutable)" | wc -w)" -eq 2 ] || fail "the app isn't universal"
-for file in Assets.car AppIcon.icns container-migration.plist; do
+for file in Assets.car AppIcon.icns container-migration.plist PrivacyInfo.xcprivacy; do
   [ -f "$APP/Contents/Resources/$file" ] || fail "$file is missing"
 done
 for key in CFBundleIconName LSApplicationCategoryType NSHumanReadableCopyright; do

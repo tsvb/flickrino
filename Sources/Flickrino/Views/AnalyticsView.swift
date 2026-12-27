@@ -204,6 +204,7 @@ struct AnalyticsView: View {
                 progress: exifProgress,
                 missingExifCount: missingExifCount,
                 analyzedCount: analyzedCount,
+                callInterval: model.client?.bulkCallInterval ?? .zero,
                 onStartFetch: {
                     runTask?.cancel()
                     let targetScope = activeScope
@@ -541,6 +542,7 @@ private struct AnalyticsExifProgressRow: View {
     let progress: ExifFetchProgress
     let missingExifCount: Int
     let analyzedCount: Int
+    let callInterval: Duration
     let onStartFetch: () -> Void
     let onStopFetch: () -> Void
 
@@ -558,15 +560,24 @@ private struct AnalyticsExifProgressRow: View {
                 Button("Fetch Missing EXIF (\(missingExifCount.formatted()))", action: onStartFetch)
                     .buttonStyle(.borderedProminent)
                     .disabled(analyzedCount == 0)
-                Text("1 API call per uncached photo; cached permanently in SQLite & search index.")
+                Text(Self.explanation(missing: missingExifCount, interval: callInterval))
                     .font(.caption)
                     .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
             } else if analyzedCount > 0 {
                 Label("All EXIF cached & indexed", systemImage: "checkmark.circle.fill")
                     .font(.callout)
                     .foregroundStyle(.green)
             }
         }
+    }
+
+    private static func explanation(missing: Int, interval: Duration) -> String {
+        guard interval > .zero else {
+            return "1 API call per uncached photo; cached permanently in SQLite & search index."
+        }
+        let time = (interval * missing).formatted(.units(allowed: [.hours, .minutes], width: .wide, maximumUnitCount: 2, zeroValueUnits: .hide, fractionalPart: .hide(rounded: .up)))
+        return "Takes about \(time), because everyone who uses \(AppInfo.name) shares Flickr\u{2019}s hourly limit. Leaving Analytics stops it, but what was fetched is kept, so you can go on later. With your own key in Settings \u{2192} Flickr, it\u{2019}s faster."
     }
 }
 

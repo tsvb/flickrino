@@ -31,6 +31,17 @@ struct CredentialTests {
         #expect(stored.app(builtIn: builtIn) == builtIn)
     }
 
+    @Test("Only the key that everyone shares is paced")
+    func sharedKeyPacing() {
+        let builtIn = FlickrAppCredentials(key: "shared", secret: "shared-secret")
+        let own = FlickrAppCredentials(key: "own", secret: "own-secret")
+        let none = FlickrAppCredentials(key: "", secret: "")
+        #expect(FlickrClient.bulkCallInterval(app: builtIn, builtIn: builtIn) == .seconds(4))
+        #expect(FlickrClient.bulkCallInterval(app: own, builtIn: builtIn) == .zero)
+        #expect(FlickrClient.bulkCallInterval(app: own, builtIn: none) == .zero)
+        #expect(FlickrClient.bulkCallInterval(app: none, builtIn: none) == .zero)
+    }
+
     @Test("The App Store version finds the sign-in that the download saved")
     func appStoreKeychainService() {
         #expect(Keychain.service(forBundleID: "com.shutterkeep.app") == Keychain.service(forBundleID: "com.flickrino.app"))

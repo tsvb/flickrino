@@ -49,7 +49,8 @@ What differs from the download:
    The key can be read out of the app by someone determined, as with any key in an
    app. It opens nobody's account, but it could be misused in the app's name, so be
    ready to replace it. Flickr allows a key 3,600 requests an hour, for all of its users
-   together. People can enter their own key in Settings → Flickr.
+   together, so with this key Analytics fetches camera details at a quarter of that at
+   most. People can enter their own key in Settings → Flickr.
 4. **Signing.** Sign in to Xcode → Settings → Accounts with the developer Apple ID.
    Xcode creates the certificates and the profile on the first export.
 5. **The app record.** App Store Connect → Apps → + → New App → macOS.
@@ -99,14 +100,17 @@ photo,library,backup,upload,geotag,tags,duplicates,album,metadata,exif,organize,
 >
 > This product uses the Flickr API but is not endorsed or certified by SmugMug, Inc.
 
-**Support URL**: https://github.com/tsvb/flickrino/issues
+**Support URL**: https://github.com/tsvb/flickrino/blob/main/HELP.md. Apple wants an easy
+way to reach the developer there, so keep the email address in its contact section:
+GitHub issues need an account.
 **Privacy policy URL**: https://github.com/tsvb/flickrino/blob/main/PRIVACY.md
 **Screenshots**: `AppStore/Screenshots`, 2880 × 1800. The photos in them are drawn by a
 program, so nobody else has rights to them.
 
 ## Answers for App Store Connect
 
-- **App Privacy**: Data Not Collected. Nothing reaches the developer. Photos and
+- **App Privacy**: Data Not Collected. Nothing reaches the developer.
+  `AppStore/PrivacyInfo.xcprivacy` says the same, so change them together. Photos and
   details go to the person's own Flickr account, and to an AI service only if they
   choose one, agree, and use their own account with it.
 - **Encryption**: only HTTPS and standard hashing, so exempt. Info.plist says so.
@@ -117,10 +121,14 @@ program, so nobody else has rights to them.
 
 ## Notes for App Review
 
-Fill in the account before sending. Reviewers can't sign in without one.
+Fill in the account before sending. Reviewers can't sign in without one. Flickr may email a
+one-time code when someone signs in on a new device, so use an account made only for this,
+with a mailbox made only for this, and give reviewers both sign-ins. Try it first in a
+browser that has never signed in to Flickr.
 
 > The app manages the user's own Flickr library, so it needs a Flickr account. Please use this one, which holds sample photos:
 > Email: …  Password: …
+> If Flickr asks for a code, it is in this mailbox: … (address of its website)  Password: …
 >
 > 1. Click Connect to Flickr, then Open Flickr. Sign in and approve in the browser, which returns to the app. The app listens on 127.0.0.1 during sign-in only, to receive that answer; this is why it has the network server entitlement.
 > 2. The library appears. Upload with File > Upload Photos. Back up with File > Export or Back Up.
