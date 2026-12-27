@@ -36,10 +36,15 @@ struct CredentialTests {
         let builtIn = FlickrAppCredentials(key: "shared", secret: "shared-secret")
         let own = FlickrAppCredentials(key: "own", secret: "own-secret")
         let none = FlickrAppCredentials(key: "", secret: "")
-        #expect(FlickrClient.bulkCallInterval(app: builtIn, builtIn: builtIn) == .seconds(4))
-        #expect(FlickrClient.bulkCallInterval(app: own, builtIn: builtIn) == .zero)
-        #expect(FlickrClient.bulkCallInterval(app: own, builtIn: none) == .zero)
-        #expect(FlickrClient.bulkCallInterval(app: none, builtIn: none) == .zero)
+        #expect(FlickrClient.pacer(for: builtIn, builtIn: builtIn) === FlickrClient.sharedKeyPacer)
+        #expect(FlickrClient.pacer(for: own, builtIn: builtIn) == nil)
+        #expect(FlickrClient.pacer(for: own, builtIn: none) == nil)
+        #expect(FlickrClient.pacer(for: none, builtIn: none) == nil)
+
+        let paced = FlickrClient(app: own, bulkPacer: CallPacer(interval: .seconds(4), burst: 100))
+        #expect(paced.pacedDuration(forPhotos: 100) == nil)
+        #expect(paced.pacedDuration(forPhotos: 1_000) == .seconds(3_600))
+        #expect(FlickrClient(app: own).pacedDuration(forPhotos: 1_000) == nil)
     }
 
     @Test("The App Store version finds the sign-in that the download saved")

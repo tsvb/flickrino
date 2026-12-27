@@ -11,10 +11,11 @@ struct BulkEditTests {
         _ photos: [String: FakeFlickr.Remote],
         albums: [FakeFlickr.RemoteAlbum] = [],
         undeletable: Set<String> = [],
+        bulkPacer: CallPacer? = nil,
         thenOnFlickr change: (inout FakeFlickr.State) -> Void = { _ in }
     ) async throws -> (AppModel, FakeFlickr) {
         let server = FakeFlickr(photos, albums: albums, undeletable: undeletable)
-        let model = try await makeSyncedModel(server)
+        let model = try await makeSyncedModel(server, bulkPacer: bulkPacer)
         await model.loadPhotos(reset: true)
         server.state.withLock { change(&$0) }
         return (model, server)
@@ -203,6 +204,53 @@ struct BulkEditTests {
         #expect(Set(model.photos.map(\.id)) == ["4", "5", "6"])
         #expect(model.selection == ["4", "5", "6"])
         #expect(!model.activity.canStop)
+    }
+
+    @Test("A large edit with the shared key waits after the burst, says so, and can be stopped while it waits")
+    func pacedEdit() async throws {
+        let ids = (1...5).map(String.init)
+        let (model, server) = try await makeModel(
+            Dictionary(uniqueKeysWithValues: ids.map { ($0, .init()) }),
+            bulkPacer: CallPacer(interval: .seconds(1_800), burst: 2)
+        )
+        model.selection = Set(ids)
+        let work = Task { await model.bulkSetVisibility(.privateOnly, for: model.photos) }
+        try await eventually("the burst is done") { server.requestCount("flickr.photos.setPerms") == 2 }
+        #expect(model.activity.busyMessage?.contains("1 hour, 30 minutes") == true)
+
+        model.activity.stopRuns()
+        await work.value
+        let reached = Set(ids.filter { server[$0]?.isPublic == false })
+        #expect(server.requestCount("flickr.photos.setPerms") == 2 && reached.count == 2)
+        #expect(model.selection == Set(ids).subtracting(reached))
+        #expect(!model.activity.canStop)
+    }
+
+    @Test("The time shown counts every call, and what earlier edits used up")
+    func pacedLabel() async throws {
+        let pacer = CallPacer(interval: .seconds(1_800), burst: 4)
+        let (model, server) = try await makeModel(["1": .init(), "2": .init(), "3": .init()], bulkPacer: pacer)
+        // Two calls each: six, of which four go ahead at once.
+        let work = Task { await model.bulkEditDescription(mode: .replace, text: "New", for: model.photos) }
+        try await eventually("the edit starts") { server.requestCount("flickr.photos.getInfo") > 0 }
+        #expect(model.activity.busyMessage?.contains("1 hour") == true)
+        model.activity.stopRuns()
+        _ = await work.value
+
+        // A smaller edit than the burst waits too, now that it is used up.
+        try await model.client?.inTurn(waits: false) { client in
+            for _ in 1...4 { _ = try await client.photo(for: "1") }
+        }
+        let label = await AppModel.label("Editing…", forCalls: 1, client: model.client)
+        #expect(label.contains("Takes about"))
+    }
+
+    @Test("Editing one photo goes ahead even when the shared key's burst is used up")
+    func singleEditDoesNotWait() async throws {
+        let pacer = CallPacer(interval: .seconds(1_800), burst: 1)
+        let (model, server) = try await makeModel(["1": .init(), "2": .init()], bulkPacer: pacer)
+        for id in ["1", "2"] { await model.setVisibility(photoID: id, visibility: .privateOnly) }
+        #expect(server["1"]?.isPublic == false && server["2"]?.isPublic == false)
     }
 
     @Test("A photo that is already gone from Flickr counts as deleted")

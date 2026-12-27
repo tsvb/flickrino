@@ -462,7 +462,7 @@ private struct RootBusyOverlay: View {
                 } else {
                     ProgressView()
                 }
-                Text(message).font(.callout)
+                Text(message).font(.callout).multilineTextAlignment(.center)
                 if activity.canStop {
                     Button(activity.isStopping ? "Stopping…" : "Stop") { activity.stopRuns() }
                         .disabled(activity.isStopping)

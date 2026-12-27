@@ -715,6 +715,7 @@ final class VisionQueue {
                                     for: photoID,
                                     result: cached,
                                     options: effectiveOpts,
+                                    waits: true,
                                     model: model
                                 )
                             }
@@ -773,6 +774,7 @@ final class VisionQueue {
                                 for: photoID,
                                 result: result,
                                 options: opts,
+                                waits: true,
                                 model: model
                             )
                         }
@@ -1085,6 +1087,17 @@ final class VisionQueue {
         label: String,
         model: AppModel
     ) async {
+        if targets.count > 1, let plain = bulkApplyLabel {
+            // Titles and descriptions are read before they are written.
+            let calls = targets.reduce(0) { sum, target in
+                let options = target.fields.options
+                return sum + (options.applyTitle || options.fillEmptyDescription ? 2 : 0) + (options.mergeTags ? 1 : 0)
+            }
+            let explained = await AppModel.label(plain, forCalls: calls, client: model.client)
+            guard !Task.isCancelled else { return }
+            bulkApplyLabel = explained
+        }
+
         var updated = 0
         var skipped = 0
         var failed = 0
@@ -1097,6 +1110,7 @@ final class VisionQueue {
                 result: target.result,
                 options: target.fields.options,
                 overwriteDescription: target.fields.overwriteDescription,
+                waits: targets.count > 1,
                 model: model
             )
         } onResult: { outcome, done, total in
@@ -1142,234 +1156,240 @@ final class VisionQueue {
         case cancelled
     }
 
+    /// - Parameter waits: whether this is part of a job over many photos, which has to go slowly with the
+    ///   key that everyone shares.
     @discardableResult
     private func applySelectedFields(
         for photoID: String,
         result: VisionResult,
         options: VisionAutoApplyOptions,
         overwriteDescription: Bool = false,
+        waits: Bool = false,
         model: AppModel
     ) async -> ApplyOutcome {
-        guard model.canWrite, let client = model.client, let rawAnalysis = result.analysis else {
+        guard model.canWrite, let flickr = model.client, let rawAnalysis = result.analysis else {
             return .skipped
         }
         guard indexByID[photoID] != nil else { return .skipped }
         let analysis = rawAnalysis.sanitized()
         let requested = VisionFieldSelection(options: options, overwriteDescription: overwriteDescription)
 
+        let coordinator = model.mutationCoordinator
         do {
-            return try await model.mutationCoordinator.serialized(for: photoID) { [weak self, weak model] in
-                guard let self, let model else { return .cancelled }
-                try Task.checkCancellation()
+            return try await flickr.inTurn(waits: waits) { client in
+                try await coordinator.serialized(for: photoID) { [weak self, weak model] in
+                    guard let self, let model else { return .cancelled }
+                    try Task.checkCancellation()
 
-                let fallbackInfo: (
-                    photo: Photo, previousStatus: VisionQueueItem.Status, unsaved: VisionFieldSelection
-                )? = await MainActor.run {
-                    guard let idx = self.indexByID[photoID], self.items.indices.contains(idx) else {
-                        return nil
+                    let fallbackInfo: (
+                        photo: Photo, previousStatus: VisionQueueItem.Status, unsaved: VisionFieldSelection
+                    )? = await MainActor.run {
+                        guard let idx = self.indexByID[photoID], self.items.indices.contains(idx) else {
+                            return nil
+                        }
+                        let none = VisionFieldSelection(options: VisionAutoApplyOptions())
+                        return (self.items[idx].photo, self.items[idx].status, self.items[idx].unsavedFields ?? none)
                     }
-                    let none = VisionFieldSelection(options: VisionAutoApplyOptions())
-                    return (self.items[idx].photo, self.items[idx].status, self.items[idx].unsavedFields ?? none)
-                }
-                guard let fallbackInfo else { return .skipped }
+                    guard let fallbackInfo else { return .skipped }
 
-                let livePhoto = options.applyTitle || options.fillEmptyDescription
-                    ? try await model.resolvePhotoForMetaWrite(for: photoID, client: client, fallback: fallbackInfo.photo)
-                    : await model.authoritativePhoto(for: photoID, fallback: fallbackInfo.photo)
-                try Task.checkCancellation()
+                    let livePhoto = options.applyTitle || options.fillEmptyDescription
+                        ? try await model.resolvePhotoForMetaWrite(for: photoID, client: client, fallback: fallbackInfo.photo)
+                        : await model.authoritativePhoto(for: photoID, fallback: fallbackInfo.photo)
+                    try Task.checkCancellation()
 
-                let nextTitle: String
-                let willChangeTitle: Bool
-                if options.applyTitle, !analysis.suggestedTitle.isEmpty, livePhoto.title != analysis.suggestedTitle {
-                    nextTitle = analysis.suggestedTitle
-                    willChangeTitle = true
-                } else {
-                    nextTitle = livePhoto.title
-                    willChangeTitle = false
-                }
+                    let nextTitle: String
+                    let willChangeTitle: Bool
+                    if options.applyTitle, !analysis.suggestedTitle.isEmpty, livePhoto.title != analysis.suggestedTitle {
+                        nextTitle = analysis.suggestedTitle
+                        willChangeTitle = true
+                    } else {
+                        nextTitle = livePhoto.title
+                        willChangeTitle = false
+                    }
 
-                let nextDesc: String
-                let willChangeDesc: Bool
-                if options.fillEmptyDescription, !analysis.summary.isEmpty {
-                    let hasExisting = !livePhoto.description.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                    if (overwriteDescription || !hasExisting) && livePhoto.description != analysis.summary {
-                        nextDesc = analysis.summary
-                        willChangeDesc = true
+                    let nextDesc: String
+                    let willChangeDesc: Bool
+                    if options.fillEmptyDescription, !analysis.summary.isEmpty {
+                        let hasExisting = !livePhoto.description.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                        if (overwriteDescription || !hasExisting) && livePhoto.description != analysis.summary {
+                            nextDesc = analysis.summary
+                            willChangeDesc = true
+                        } else {
+                            nextDesc = livePhoto.description
+                            willChangeDesc = false
+                        }
                     } else {
                         nextDesc = livePhoto.description
                         willChangeDesc = false
                     }
-                } else {
-                    nextDesc = livePhoto.description
-                    willChangeDesc = false
-                }
 
-                let nextTags: [String]?
-                if options.mergeTags, !analysis.suggestedTags.isEmpty {
-                    nextTags = BulkMetadata.updatedTags(
-                        existing: livePhoto.tags,
-                        adding: analysis.suggestedTags,
-                        removing: []
-                    )
-                } else {
-                    nextTags = nil
-                }
-
-                // What this write settles. Leaving a description alone doesn't settle an earlier request
-                // to replace it.
-                var settled = requested
-                if fallbackInfo.unsaved.overwriteDescription, nextDesc != analysis.summary {
-                    settled.options.fillEmptyDescription = false
-                }
-
-                let willChangeMeta = willChangeTitle || willChangeDesc
-                let willChangeTags = nextTags != nil
-                guard willChangeMeta || willChangeTags else {
-                    let remaining = fallbackInfo.unsaved.removing(settled)
-                    guard case .saveFailed = fallbackInfo.previousStatus, remaining != fallbackInfo.unsaved else {
-                        return .skipped
-                    }
-                    // The earlier save did reach Flickr, and only its reply was lost.
-                    await MainActor.run {
-                        model.applyPhotoUpdateFromQueue(livePhoto, changedMeta: true, changedTags: false)
-                        guard let idx = self.indexByID[photoID], self.items.indices.contains(idx) else { return }
-                        self.items[idx].photo = livePhoto
-                        if options.applyTitle, livePhoto.title == analysis.suggestedTitle {
-                            self.items[idx].appliedTitle = true
-                        }
-                        if options.fillEmptyDescription, livePhoto.description == analysis.summary {
-                            self.items[idx].appliedDescription = true
-                        }
-                        self.items[idx].unsavedFields = remaining.isEmpty ? nil : remaining
-                        let summary = self.appliedSummary(for: self.items[idx])
-                        self.setStatus(
-                            !remaining.isEmpty ? fallbackInfo.previousStatus : summary.isEmpty ? .ready : .applied(summary),
-                            forIndex: idx
+                    let nextTags: [String]?
+                    if options.mergeTags, !analysis.suggestedTags.isEmpty {
+                        nextTags = BulkMetadata.updatedTags(
+                            existing: livePhoto.tags,
+                            adding: analysis.suggestedTags,
+                            removing: []
                         )
-                    }
-                    return .updated
-                }
-
-                await MainActor.run {
-                    self.setStatus(.applying("Saving to Flickr…"), forID: photoID)
-                }
-
-                async let metaCall: Result<Bool, Error> = {
-                    guard willChangeMeta else { return .success(false) }
-                    do {
-                        try await client.setMeta(photoID: photoID, title: nextTitle, description: nextDesc)
-                        return .success(true)
-                    } catch {
-                        return .failure(error)
-                    }
-                }()
-
-                async let tagsCall: Result<[String]?, Error> = {
-                    guard let nextTags else { return .success(nil) }
-                    do {
-                        try await client.addTags(photoID: photoID, tags: analysis.suggestedTags)
-                        return .success(nextTags)
-                    } catch {
-                        return .failure(error)
-                    }
-                }()
-
-                let (metaOutcome, tagsOutcome) = await (metaCall, tagsCall)
-
-                let didUpdateMeta: Bool
-                let metaError: Error?
-                switch metaOutcome {
-                case let .success(updated):
-                    didUpdateMeta = updated
-                    metaError = nil
-                case let .failure(error):
-                    didUpdateMeta = false
-                    metaError = error
-                }
-
-                let appliedTagsList: [String]?
-                let tagsError: Error?
-                switch tagsOutcome {
-                case let .success(tags):
-                    appliedTagsList = tags
-                    tagsError = nil
-                case let .failure(error):
-                    appliedTagsList = nil
-                    tagsError = error
-                }
-                let didUpdateTags = appliedTagsList != nil
-
-                if didUpdateMeta || didUpdateTags {
-                    var updatedPhoto = livePhoto
-                    if didUpdateMeta {
-                        updatedPhoto.title = nextTitle
-                        updatedPhoto.description = nextDesc
-                    }
-                    if let appliedTagsList {
-                        updatedPhoto.tags = appliedTagsList
-                    }
-
-                    let partialErrorDescription: String?
-                    if let metaError {
-                        partialErrorDescription = "Partially saved (metadata failed): \(HardenedSession.redactSensitiveText(metaError.localizedDescription))"
-                    } else if let tagsError {
-                        partialErrorDescription = "Partially saved (tags failed): \(HardenedSession.redactSensitiveText(tagsError.localizedDescription))"
                     } else {
-                        partialErrorDescription = nil
+                        nextTags = nil
+                    }
+
+                    // What this write settles. Leaving a description alone doesn't settle an earlier request
+                    // to replace it.
+                    var settled = requested
+                    if fallbackInfo.unsaved.overwriteDescription, nextDesc != analysis.summary {
+                        settled.options.fillEmptyDescription = false
+                    }
+
+                    let willChangeMeta = willChangeTitle || willChangeDesc
+                    let willChangeTags = nextTags != nil
+                    guard willChangeMeta || willChangeTags else {
+                        let remaining = fallbackInfo.unsaved.removing(settled)
+                        guard case .saveFailed = fallbackInfo.previousStatus, remaining != fallbackInfo.unsaved else {
+                            return .skipped
+                        }
+                        // The earlier save did reach Flickr, and only its reply was lost.
+                        await MainActor.run {
+                            model.applyPhotoUpdateFromQueue(livePhoto, changedMeta: true, changedTags: false)
+                            guard let idx = self.indexByID[photoID], self.items.indices.contains(idx) else { return }
+                            self.items[idx].photo = livePhoto
+                            if options.applyTitle, livePhoto.title == analysis.suggestedTitle {
+                                self.items[idx].appliedTitle = true
+                            }
+                            if options.fillEmptyDescription, livePhoto.description == analysis.summary {
+                                self.items[idx].appliedDescription = true
+                            }
+                            self.items[idx].unsavedFields = remaining.isEmpty ? nil : remaining
+                            let summary = self.appliedSummary(for: self.items[idx])
+                            self.setStatus(
+                                !remaining.isEmpty ? fallbackInfo.previousStatus : summary.isEmpty ? .ready : .applied(summary),
+                                forIndex: idx
+                            )
+                        }
+                        return .updated
                     }
 
                     await MainActor.run {
-                        model.applyPhotoUpdateFromQueue(
-                            updatedPhoto,
-                            changedMeta: didUpdateMeta,
-                            changedTags: didUpdateTags
-                        )
-                        guard let idx = self.indexByID[photoID], self.items.indices.contains(idx) else { return }
-                        self.items[idx].photo = updatedPhoto
-                        if didUpdateMeta && willChangeTitle { self.items[idx].appliedTitle = true }
-                        if didUpdateMeta && willChangeDesc { self.items[idx].appliedDescription = true }
-                        if didUpdateTags { self.items[idx].appliedTags = true }
+                        self.setStatus(.applying("Saving to Flickr…"), forID: photoID)
+                    }
 
-                        var failed = requested
-                        if metaError == nil {
-                            failed.options.applyTitle = false
-                            failed.options.fillEmptyDescription = false
-                            failed.overwriteDescription = false
+                    async let metaCall: Result<Bool, Error> = {
+                        guard willChangeMeta else { return .success(false) }
+                        do {
+                            try await client.setMeta(photoID: photoID, title: nextTitle, description: nextDesc)
+                            return .success(true)
+                        } catch {
+                            return .failure(error)
                         }
-                        if tagsError == nil { failed.options.mergeTags = false }
-                        // An earlier failure counts until that same field is saved.
-                        let remaining = fallbackInfo.unsaved.removing(settled).adding(failed)
-                        self.items[idx].unsavedFields = remaining.isEmpty ? nil : remaining
-                        if let partialErrorDescription {
-                            self.setStatus(.saveFailed(partialErrorDescription), forIndex: idx)
-                        } else if !remaining.isEmpty {
-                            self.setStatus(fallbackInfo.previousStatus, forIndex: idx)
+                    }()
+
+                    async let tagsCall: Result<[String]?, Error> = {
+                        guard let nextTags else { return .success(nil) }
+                        do {
+                            try await client.addTags(photoID: photoID, tags: analysis.suggestedTags)
+                            return .success(nextTags)
+                        } catch {
+                            return .failure(error)
+                        }
+                    }()
+
+                    let (metaOutcome, tagsOutcome) = await (metaCall, tagsCall)
+
+                    let didUpdateMeta: Bool
+                    let metaError: Error?
+                    switch metaOutcome {
+                    case let .success(updated):
+                        didUpdateMeta = updated
+                        metaError = nil
+                    case let .failure(error):
+                        didUpdateMeta = false
+                        metaError = error
+                    }
+
+                    let appliedTagsList: [String]?
+                    let tagsError: Error?
+                    switch tagsOutcome {
+                    case let .success(tags):
+                        appliedTagsList = tags
+                        tagsError = nil
+                    case let .failure(error):
+                        appliedTagsList = nil
+                        tagsError = error
+                    }
+                    let didUpdateTags = appliedTagsList != nil
+
+                    if didUpdateMeta || didUpdateTags {
+                        var updatedPhoto = livePhoto
+                        if didUpdateMeta {
+                            updatedPhoto.title = nextTitle
+                            updatedPhoto.description = nextDesc
+                        }
+                        if let appliedTagsList {
+                            updatedPhoto.tags = appliedTagsList
+                        }
+
+                        let partialErrorDescription: String?
+                        if let metaError {
+                            partialErrorDescription = "Partially saved (metadata failed): \(HardenedSession.redactSensitiveText(metaError.localizedDescription))"
+                        } else if let tagsError {
+                            partialErrorDescription = "Partially saved (tags failed): \(HardenedSession.redactSensitiveText(tagsError.localizedDescription))"
                         } else {
-                            self.setStatus(.applied(self.appliedSummary(for: self.items[idx])), forIndex: idx)
+                            partialErrorDescription = nil
                         }
+
+                        await MainActor.run {
+                            model.applyPhotoUpdateFromQueue(
+                                updatedPhoto,
+                                changedMeta: didUpdateMeta,
+                                changedTags: didUpdateTags
+                            )
+                            guard let idx = self.indexByID[photoID], self.items.indices.contains(idx) else { return }
+                            self.items[idx].photo = updatedPhoto
+                            if didUpdateMeta && willChangeTitle { self.items[idx].appliedTitle = true }
+                            if didUpdateMeta && willChangeDesc { self.items[idx].appliedDescription = true }
+                            if didUpdateTags { self.items[idx].appliedTags = true }
+
+                            var failed = requested
+                            if metaError == nil {
+                                failed.options.applyTitle = false
+                                failed.options.fillEmptyDescription = false
+                                failed.overwriteDescription = false
+                            }
+                            if tagsError == nil { failed.options.mergeTags = false }
+                            // An earlier failure counts until that same field is saved.
+                            let remaining = fallbackInfo.unsaved.removing(settled).adding(failed)
+                            self.items[idx].unsavedFields = remaining.isEmpty ? nil : remaining
+                            if let partialErrorDescription {
+                                self.setStatus(.saveFailed(partialErrorDescription), forIndex: idx)
+                            } else if !remaining.isEmpty {
+                                self.setStatus(fallbackInfo.previousStatus, forIndex: idx)
+                            } else {
+                                self.setStatus(.applied(self.appliedSummary(for: self.items[idx])), forIndex: idx)
+                            }
+                        }
+
+                        return partialErrorDescription == nil ? .updated : .failed
                     }
 
-                    return partialErrorDescription == nil ? .updated : .failed
-                }
+                    let firstError = metaError ?? tagsError
+                    if firstError is CancellationError || Task.isCancelled {
+                        await MainActor.run {
+                            guard let idx = self.indexByID[photoID],
+                                  self.items.indices.contains(idx),
+                                  case .applying = self.items[idx].status else { return }
+                            self.setStatus(fallbackInfo.previousStatus, forIndex: idx)
+                        }
+                        return .cancelled
+                    }
 
-                let firstError = metaError ?? tagsError
-                if firstError is CancellationError || Task.isCancelled {
+                    let safeMessage = HardenedSession.redactSensitiveText(
+                        firstError?.localizedDescription ?? "Unknown error"
+                    )
                     await MainActor.run {
-                        guard let idx = self.indexByID[photoID],
-                              self.items.indices.contains(idx),
-                              case .applying = self.items[idx].status else { return }
-                        self.setStatus(fallbackInfo.previousStatus, forIndex: idx)
+                        self.markSaveFailed(photoID, message: safeMessage, fields: requested)
                     }
-                    return .cancelled
+                    return .failed
                 }
-
-                let safeMessage = HardenedSession.redactSensitiveText(
-                    firstError?.localizedDescription ?? "Unknown error"
-                )
-                await MainActor.run {
-                    self.markSaveFailed(photoID, message: safeMessage, fields: requested)
-                }
-                return .failed
             }
         } catch is CancellationError {
             return .cancelled

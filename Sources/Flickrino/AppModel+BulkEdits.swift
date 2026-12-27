@@ -126,6 +126,20 @@ extension AppModel {
         }
     }
 
+    /// How long a paced job takes, in hours and minutes.
+    static func pacedTime(_ duration: Duration) -> String {
+        duration.formatted(.units(
+            allowed: [.hours, .minutes], width: .wide, maximumUnitCount: 2,
+            zeroValueUnits: .hide, fractionalPart: .hide(rounded: .up)
+        ))
+    }
+
+    /// Explains a noticeable wait under a job's label.
+    static func label(_ label: String, forCalls count: Int, client: FlickrClient?) async -> String {
+        guard let duration = await client?.pacedDuration(forCalls: count), duration > .seconds(10) else { return label }
+        return "\(label)\nTakes about \(pacedTime(duration)), because of Flickr\u{2019}s hourly limit."
+    }
+
     // MARK: - Bulk Edits
 
     /// Applies one edit to many photos: a few at a time, serialized per photo, stoppable, and
@@ -134,6 +148,8 @@ extension AppModel {
     /// Photos that weren't changed stay selected afterward. Repeating a relative edit (a date shift,
     /// appended text) then covers only those, instead of applying twice to the rest. For the same
     /// reason, an `exclusive` edit is refused while another one is changing any of its photos.
+    ///
+    /// `callsEach` is how many calls `edit` usually makes for a photo, to say how long the job takes.
     @discardableResult
     func runBulkEdit<Item: Sendable, Value: Sendable>(
         _ items: [Item],
@@ -141,6 +157,7 @@ extension AppModel {
         label: String,
         maxConcurrent: Int = 3,
         exclusive: Bool = true,
+        callsEach: Int = 1,
         remainder: String = "changed",
         edit: @escaping @Sendable (Item, FlickrClient) async throws -> Value?,
         apply: @escaping @MainActor ([String: Value]) -> Void = { _ in },
@@ -160,9 +177,13 @@ extension AppModel {
 
         let coordinator = mutationCoordinator
         let stop = StopSignal()
+        // Something done to a single photo doesn't wait behind a large job.
+        let waits = items.count > 1
         var finished: BulkEditTally?
 
-        await run(label, stop: stop) {
+        // A single edit doesn't wait, so there is nothing to explain.
+        let explained = waits ? await Self.label(label, forCalls: items.count * callsEach, client: client) : label
+        await run(explained, stop: stop) {
             var tally = BulkEditTally()
             let held = HeldValues(apply: apply)
             self.heldUpdates[ObjectIdentifier(held)] = held
@@ -173,8 +194,10 @@ extension AppModel {
                 let photoID = id(item)
                 guard !stop.isStopped else { return (photoID, .untried) }
                 do {
-                    let value = try await coordinator.serialized(for: photoID) {
-                        try await edit(item, client)
+                    let value = try await client.inTurn(waits: waits, isStopped: { stop.isStopped }) { client in
+                        try await coordinator.serialized(for: photoID) {
+                            try await edit(item, client)
+                        }
                     }
                     return (photoID, value.map(EditOutcome.changed) ?? .unchanged)
                 } catch is CancellationError {
@@ -367,6 +390,7 @@ extension AppModel {
     private func runTagEdit(
         on targets: [Photo],
         label: String,
+        callsEach: Int = 1,
         newTags: @escaping @Sendable (Photo) -> [String]?,
         send: @escaping @Sendable (Photo, FlickrClient) async throws -> Void,
         summary: @escaping @MainActor (BulkEditTally) -> String
@@ -377,6 +401,7 @@ extension AppModel {
             targets,
             id: { $0.id },
             label: label,
+            callsEach: callsEach,
             edit: { photo, client -> [String]? in
                 let current = await self.resolveAuthoritativePhotoOffMain(for: photo.id, client: client, fallback: photo)
                 guard let next = newTags(current) else { return nil }
@@ -399,6 +424,7 @@ extension AppModel {
         await runTagEdit(
             on: targets,
             label: "Updating tags on \(Self.counted(targets.count))…",
+            callsEach: removing.isEmpty ? 1 : 2,
             newTags: { BulkMetadata.updatedTags(existing: $0.tags, adding: adding, removing: removing) },
             send: { photo, client in
                 try await client.updateTags(photoID: photo.id, adding: adding, removing: removing)
@@ -472,6 +498,7 @@ extension AppModel {
         await runTagEdit(
             on: affected,
             label: "\(isRename ? "Renaming" : "Merging") \(what) \(isRename ? "to" : "into") \u{201C}\(target)\u{201D} on \(Self.counted(affected.count))…",
+            callsEach: 2,
             newTags: {
                 TagTaxonomy.planMerge(sourceTags: sources, into: target, photos: [$0]).first?.newTags
             },
@@ -499,6 +526,7 @@ extension AppModel {
         await runTagEdit(
             on: affected,
             label: "Deleting \(what) from \(Self.counted(affected.count))…",
+            callsEach: 2,
             newTags: { TagTaxonomy.planDelete(tags: tags, photos: [$0]).first?.newTags },
             send: { photo, client in
                 try await client.updateTags(photoID: photo.id, adding: [], removing: tags)
@@ -527,6 +555,7 @@ extension AppModel {
             targets,
             id: { $0.id },
             label: label,
+            callsEach: 2,
             edit: { photo, client -> (title: String, description: String)? in
                 let live = try await self.resolvePhotoForMetaWrite(for: photo.id, client: client, fallback: photo)
                 let key = appending.map { "append|\(photo.id)|\($0)" }
@@ -653,6 +682,7 @@ extension AppModel {
             targets,
             id: { $0.id },
             label: "Shifting capture dates (\(shift.summary)) on \(Self.counted(targets.count))…",
+            callsEach: 2,
             edit: { photo, client -> Date? in
                 @Sendable func text(_ date: Date?) -> String? { date.map { String(Int($0.timeIntervalSince1970.rounded())) } }
                 let live = try await client.photo(for: photo.id)

@@ -441,10 +441,14 @@ final class AppModel {
     /// Carries Flickr calls when supplied by a test; `nil` uses the app's hardened sessions.
     @ObservationIgnored private let flickrSession: URLSession?
 
-    init(libraryIndex: LibraryIndex = LibraryIndex(), flickrSession: URLSession? = nil) {
+    /// Paces large jobs when supplied by a test; `nil` decides by the key.
+    @ObservationIgnored private let bulkPacer: CallPacer?
+
+    init(libraryIndex: LibraryIndex = LibraryIndex(), flickrSession: URLSession? = nil, bulkPacer: CallPacer? = nil) {
         self.libraryIndex = libraryIndex
         self.exifCache = ExifCache(libraryIndex: libraryIndex)
         self.flickrSession = flickrSession
+        self.bulkPacer = bulkPacer
 
         if let data = UserDefaults.standard.data(forKey: Self.visionSettingsKey),
            let decoded = try? JSONDecoder().decode(VisionSettings.self, from: data) {
@@ -694,7 +698,9 @@ final class AppModel {
 
     var client: FlickrClient? {
         guard app.isFilled else { return nil }
-        return FlickrClient(app: app, token: token, permission: permission, session: flickrSession)
+        return FlickrClient(
+            app: app, token: token, permission: permission, session: flickrSession, bulkPacer: bulkPacer
+        )
     }
 
     /// The key to actually send, falling back to the environment.

@@ -42,11 +42,12 @@ before it sends the first photo to a company, and you can withdraw that in the s
 
 ## If something isn't working
 
-- **Fetching EXIF in Analytics is slow.** Flickr limits how many requests an app can make
-  each hour, and everyone who uses Shutterkeep's key shares that limit, so the app fetches
-  one photo every few seconds. Keep Analytics open while it runs. If you leave or stop it,
-  what was fetched is kept, and you can go on later. With your own key, it runs at full
-  speed.
+- **Large edits, or fetching EXIF in Analytics, are slow.** Flickr limits how many requests
+  an app can make each hour, and everyone who uses Shutterkeep's key shares that limit. The
+  first 100 or so go ahead at once, and then the app sends one every few seconds. You can
+  stop and go on later: photos that a stopped edit didn't reach stay selected, and
+  Analytics keeps what it fetched. Keep Analytics open while it fetches. With your own key,
+  everything runs at full speed.
 - **Flickr says there were too many requests.** Wait an hour and try again.
 - **A backup folder can't be found.** Reconnect its drive, or choose the folder again.
 - **Changes made on flickr.com don't show up.** Choose View → Refresh Library.

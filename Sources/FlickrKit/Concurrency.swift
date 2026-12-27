@@ -1,4 +1,5 @@
 import Foundation
+import Synchronization
 
 /// Runs an async transform over `items` with a fixed concurrency cap, yielding each
 /// result to `onResult` as soon as it finishes and honoring task cancellation.
@@ -43,24 +44,62 @@ public func runConcurrent<Item: Sendable, Output: Sendable>(
     return results
 }
 
-/// Spaces out the starts of concurrent calls, so that together they stay under a rate.
-actor CallPacer {
-    private let interval: Duration
-    private var nextStart: ContinuousClock.Instant?
+/// Keeps calls under a rate, however many jobs make them. A burst goes ahead at once; after that, calls
+/// come one interval apart. The burst builds up again at the same pace.
+public actor CallPacer {
+    public nonisolated let interval: Duration
+    public nonisolated let burst: Int
+    /// Calls that may be made now. Below zero after a job made more calls than it waited for.
+    private var available: Double
+    private var updated = ContinuousClock.now
 
-    init(interval: Duration) {
+    public init(interval: Duration, burst: Int) {
         self.interval = interval
+        self.burst = max(1, burst)
+        self.available = Double(self.burst)
     }
 
-    /// Waits for the caller's turn. The first call goes ahead at once. Throws if canceled meanwhile.
-    func waitForTurn() async throws {
-        try Task.checkCancellation()
-        guard interval > .zero else { return }
-        let now = ContinuousClock.now
-        let start = max(nextStart ?? now, now)
-        nextStart = start + interval
-        if start > now { try await Task.sleep(until: start, clock: .continuous) }
+    /// Waits until a call may be made, and counts it. Throws `CancellationError` if the task is canceled or
+    /// `isStopped` says so meanwhile, and then nothing is counted.
+    func waitForTurn(isStopped: @Sendable () -> Bool = { false }) async throws {
+        while true {
+            try Task.checkCancellation()
+            if isStopped() { throw CancellationError() }
+            refill()
+            // Rounding in the refill must not cost another round.
+            if available >= 0.999 {
+                available -= 1
+                return
+            }
+            // Short enough that Stop takes effect right away.
+            try await Task.sleep(for: min(interval * (1 - available), .milliseconds(250)))
+        }
     }
+
+    /// Counts calls beyond those waited for. Negative gives back a turn that wasn't used.
+    func count(_ calls: Int) {
+        refill()
+        available = min(available - Double(calls), Double(burst))
+    }
+
+    /// How long this many calls have to take, given what is left of the burst.
+    func duration(ofCalls calls: Int) -> Duration {
+        refill()
+        return interval * max(0, Double(calls) - available)
+    }
+
+    private func refill() {
+        let now = ContinuousClock.now
+        available = min(available + (now - updated) / interval, Double(burst))
+        updated = now
+    }
+}
+
+/// Counts the calls that one piece of work makes.
+final class CallCounter: Sendable {
+    private let calls = Mutex(0)
+    var count: Int { calls.withLock { $0 } }
+    func add() { calls.withLock { $0 += 1 } }
 }
 
 /// Shared helpers for parsing user-entered comma-separated tags and encoding them

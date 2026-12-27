@@ -49,8 +49,9 @@ What differs from the download:
    The key can be read out of the app by someone determined, as with any key in an
    app. It opens nobody's account, but it could be misused in the app's name, so be
    ready to replace it. Flickr allows a key 3,600 requests an hour, for all of its users
-   together, so with this key Analytics fetches camera details at a quarter of that at
-   most. People can enter their own key in Settings → Flickr.
+   together. So with this key, one person's large edits and camera details in Analytics
+   share a pace of one request every 4 seconds, a quarter of that, after a first 100 at
+   once. People can enter their own key in Settings → Flickr.
 4. **Signing.** Sign in to Xcode → Settings → Accounts with the developer Apple ID.
    Xcode creates the certificates and the profile on the first export.
 5. **The app record.** App Store Connect → Apps → + → New App → macOS.
