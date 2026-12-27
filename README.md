@@ -18,7 +18,11 @@ endorsed or certified by SmugMug, Inc.
 - macOS 15 or later, on Apple silicon or Intel. Some Apple Intelligence features
   need macOS 26 or 27.
 - A Flickr account, and your own [Flickr API key](https://www.flickr.com/services/apps/create/)
-  unless your copy came with one.
+  unless your copy came with one. Flickr's
+  [application page](https://www.flickr.com/services/apps/create/apply/) says that a
+  non-commercial key is only for your own photos and videos, and that AI and machine
+  learning applications aren't allowed with any key. Check with Flickr before you use
+  the AI features on photos from there.
 
 ## Install
 

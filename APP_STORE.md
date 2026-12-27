@@ -1,7 +1,12 @@
 # The Mac App Store version
 
 The App Store gets the same source as the download on GitHub, built by Xcode from
-`AppStore/Flickrino.xcodeproj` instead of `Scripts/build-app.sh`. What differs:
+`AppStore/Flickrino.xcodeproj` instead of `Scripts/build-app.sh`.
+
+**Don't submit it until Flickr has approved a key for it**, and said whether its AI
+features may stay. See step 3 of the setup.
+
+What differs from the download:
 
 - It runs in the App Sandbox, so it only sees files and folders that people choose
   or drop on it.
@@ -20,9 +25,21 @@ The App Store gets the same source as the download on GitHub, built by Xcode fro
    the new settings file's name in `container-migration.plist`. The app isn't called
    Flickrino anymore because Flickr's guidelines for developers don't allow its
    trademarks, the word "Flickr" and its two dots included, without written permission.
-3. **A Flickr key for everyone.** [Apply for one](https://www.flickr.com/services/apps/create/)
-   under the name Shutterkeep, as a web application, because a desktop key can't
-   return to the app by itself. Then create `AppStore/Secrets.xcconfig`, which git ignores:
+3. **A Flickr key for everyone.** This needs a commercial key, even though the
+   app is free. As of December 2026, Flickr's
+   [application page](https://www.flickr.com/services/apps/create/apply/) says that:
+
+   - A non-commercial key can only access its owner's own content, so it can't be
+     shared with everyone who installs the app.
+   - Commercial keys are reviewed one by one, and only some are approved.
+   - AI and machine learning applications aren't allowed with any key. Ask whether that
+     covers suggested titles and tags, and finding duplicates by how they look. Unless
+     Flickr allows them, take them out of the app, the listing, the screenshots, and the
+     review notes.
+
+   Once Flickr approves, register the key under the name Shutterkeep, as a web
+   application, because a desktop key can't return to the app by itself. Then create
+   `AppStore/Secrets.xcconfig`, which git ignores:
 
    ```
    FLICKR_API_KEY = …
@@ -53,8 +70,8 @@ The App Store gets the same source as the download on GitHub, built by Xcode fro
 
 **Subtitle** (30 characters at most): Manage your Flickr library
 
-**Category**: Photography. **Price**: Free. A paid app, or one with purchases, needs a
-commercial key from Flickr.
+**Category**: Photography. **Price**: Free. Tell Flickr before charging for it, because
+its approval would be for a free app.
 
 **Keywords** (100 at most):
 photo,library,backup,upload,geotag,tags,duplicates,album,metadata,exif,organize,manager,batch
