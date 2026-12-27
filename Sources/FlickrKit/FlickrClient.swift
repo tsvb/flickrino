@@ -17,6 +17,9 @@ public struct FlickrClient: Sendable {
     /// Photo and video uploads: long deadline, no redirects.
     let uploadSession: URLSession
 
+    private let pacerOverride: CallPacer?
+    private var counter: CallCounter?
+
     private static let retryableURLErrorCodes: Set<URLError.Code> = [
         .timedOut,
         .networkConnectionLost,
@@ -24,12 +27,15 @@ public struct FlickrClient: Sendable {
         .dnsLookupFailed,
     ]
 
-    /// - Parameter session: when supplied (tests), carries REST calls and file transfers alike.
+    /// - Parameters:
+    ///   - session: when supplied (tests), carries REST calls and file transfers alike.
+    ///   - bulkPacer: when supplied (tests), paces large jobs whatever the key.
     public init(
         app: FlickrAppCredentials,
         token: FlickrAccessToken? = nil,
         permission: FlickrPermission = .read,
-        session: URLSession? = nil
+        session: URLSession? = nil,
+        bulkPacer: CallPacer? = nil
     ) {
         self.app = app
         self.token = token
@@ -37,19 +43,66 @@ public struct FlickrClient: Sendable {
         self.session = session ?? HardenedSession.api
         self.downloadSession = session ?? HardenedSession.download
         self.uploadSession = session ?? HardenedSession.upload
+        self.pacerOverride = bulkPacer
     }
 
     public var isAuthenticated: Bool { token != nil }
 
     public var userID: String? { token?.userID }
 
-    /// The least time between calls in a job that makes one for every photo.
-    public var bulkCallInterval: Duration { Self.bulkCallInterval(app: app, builtIn: .builtIn) }
+    // MARK: - Sharing the Hourly Limit
 
     /// Flickr allows a key 3,600 calls an hour, for everyone who uses it together. With the key that came
-    /// with the app, one person's job takes at most a quarter of that. Someone's own key is theirs to use up.
-    static func bulkCallInterval(app: FlickrAppCredentials, builtIn: FlickrAppCredentials) -> Duration {
-        builtIn.isFilled && app == builtIn ? .seconds(4) : .zero
+    /// with the app, one person's large jobs share this pace, which is a quarter of that. The burst lets
+    /// everyday edits go ahead at once.
+    static let sharedKeyPacer = CallPacer(interval: .seconds(4), burst: 100)
+
+    /// What paces jobs that make calls for each of many photos. Someone's own key is theirs to use up.
+    var bulkPacer: CallPacer? { pacerOverride ?? Self.pacer(for: app, builtIn: .builtIn) }
+
+    static func pacer(for app: FlickrAppCredentials, builtIn: FlickrAppCredentials) -> CallPacer? {
+        builtIn.isFilled && app == builtIn ? sharedKeyPacer : nil
+    }
+
+    /// Whether jobs over many photos may have to wait between them.
+    public var isPaced: Bool { bulkPacer != nil }
+
+    /// About how long a job over this many photos has to take, or `nil` if it can go ahead at full speed.
+    public func pacedDuration(forPhotos count: Int) -> Duration? {
+        guard let bulkPacer, count > bulkPacer.burst else { return nil }
+        return bulkPacer.interval * (count - bulkPacer.burst)
+    }
+
+    /// About how long this many calls have to take now, or `nil` if they can go ahead at full speed.
+    public func pacedDuration(forCalls count: Int) async -> Duration? {
+        guard let bulkPacer else { return nil }
+        let duration = await bulkPacer.duration(ofCalls: count)
+        return duration > .zero ? duration : nil
+    }
+
+    /// Does the work on one photo of a larger job when its turn comes, and counts the calls it makes.
+    ///
+    /// It waits before the work starts, never in the middle, so that stopping can't leave a photo half
+    /// changed and nothing read for an edit gets old before it is used.
+    /// - Parameter waits: `false` for something the user does to a single photo, which is only counted.
+    public func inTurn<Value: Sendable>(
+        waits: Bool = true,
+        isStopped: @Sendable () -> Bool = { false },
+        _ work: @Sendable (FlickrClient) async throws -> Value
+    ) async throws -> Value {
+        guard let bulkPacer else { return try await work(self) }
+        if waits { try await bulkPacer.waitForTurn(isStopped: isStopped) }
+        let counter = CallCounter()
+        var client = self
+        client.counter = counter
+        let result: Result<Value, Error>
+        do {
+            result = .success(try await work(client))
+        } catch {
+            result = .failure(error)
+        }
+        await bulkPacer.count(counter.count - (waits ? 1 : 0))
+        return try result.get()
     }
 
     func requireToken() throws -> FlickrAccessToken {
@@ -88,6 +141,7 @@ public struct FlickrClient: Sendable {
         _ parameters: [String: String] = [:],
         httpMethod: String = "GET"
     ) async throws -> (json: JSONValue, serverDate: Date?) {
+        counter?.add()
         var params = parameters
         params["method"] = method
         params["format"] = "json"

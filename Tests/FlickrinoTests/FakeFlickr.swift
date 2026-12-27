@@ -389,9 +389,12 @@ final class FakeFlickrProtocol: URLProtocol, @unchecked Sendable {
 func makeModel(
     _ server: FakeFlickr,
     index: LibraryIndex = LibraryIndex(inMemory: true),
-    permission: FlickrPermission = .delete
+    permission: FlickrPermission = .delete,
+    bulkPacer: CallPacer? = nil
 ) -> AppModel {
-    let model = AppModel(libraryIndex: index, flickrSession: FakeFlickrProtocol.makeSession(for: server))
+    let model = AppModel(
+        libraryIndex: index, flickrSession: FakeFlickrProtocol.makeSession(for: server), bulkPacer: bulkPacer
+    )
     model.app = FlickrAppCredentials(key: "k", secret: "s")
     model.token = FlickrAccessToken(
         token: "t", secret: "ts", userID: FakeFlickr.userID, username: "u", fullName: "U"
@@ -402,8 +405,8 @@ func makeModel(
 
 /// A model that has finished its first sync with `server`.
 @MainActor
-func makeSyncedModel(_ server: FakeFlickr) async throws -> AppModel {
-    let model = makeModel(server)
+func makeSyncedModel(_ server: FakeFlickr, bulkPacer: CallPacer? = nil) async throws -> AppModel {
+    let model = makeModel(server, bulkPacer: bulkPacer)
     model.startIndexSync(forceFull: true)
     try await finishSync(model)
     try #require(model.isLocalIndexComplete)

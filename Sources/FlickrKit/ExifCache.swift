@@ -218,13 +218,10 @@ public actor ExifCache {
     ///
     /// Transient failures (network errors, rate limits, cancellation) are intentionally NOT
     /// cached so a temporary blip cannot permanently poison a photo with empty EXIF.
-    ///
-    /// - Parameter interval: the least time between calls; by default, what suits the client's key.
     public func fetchMissing(
         for photos: [Photo],
         using client: FlickrClient,
         maxConcurrent: Int = 6,
-        interval: Duration? = nil,
         progress: @Sendable @escaping (Int, Int) -> Void
     ) async {
         let missing: [Photo]
@@ -238,15 +235,12 @@ public actor ExifCache {
         }
         guard !missing.isEmpty else { return }
 
-        let interval = interval ?? client.bulkCallInterval
-        let pacer = CallPacer(interval: interval)
         // Paced calls are slow to repeat, so fewer of them are at risk if the app quits.
-        let batchSize = interval > .zero ? 5 : 40
+        let batchSize = client.isPaced ? 5 : 40
         var pending: [String: [ExifEntry]] = [:]
         _ = await runConcurrent(missing, maxConcurrent: maxConcurrent) { photo -> (String, [ExifEntry]?) in
             do {
-                try await pacer.waitForTurn()
-                let entries = try await client.exif(for: photo.id)
+                let entries = try await client.inTurn { try await $0.exif(for: photo.id) }
                 return (photo.id, entries)
             } catch let FlickrError.api(code, _) where code == 1 || code == 2 {
                 // Code 1 (photo not found) or 2 (permission denied / EXIF hidden):

@@ -266,7 +266,7 @@ struct ClientAndCacheTests {
         #expect(await reloaded.cached("transient-fail") == nil)
     }
 
-    @Test("Paced EXIF calls start apart from each other, and stopping keeps what was fetched")
+    @Test("Paced EXIF calls wait after the burst, and stopping keeps what was fetched")
     func pacedExif() async throws {
         let tempDir = FileManager.default.temporaryDirectory
             .appendingPathComponent("flickrino-test-\(UUID().uuidString)", isDirectory: true)
@@ -275,21 +275,27 @@ struct ClientAndCacheTests {
             let resp = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
             return (resp, Data(#"{"stat":"ok","photo":{"exif":[]}}"#.utf8))
         }
-        let client = FlickrClient(app: creds, token: token, permission: .read, session: session)
-        let photos = (1...4).map { Photo(json: JSONValue(["id": "p\($0)"] as [String: Any])) }
+        func client(every interval: Duration, burst: Int) -> FlickrClient {
+            FlickrClient(
+                app: creds, token: token, permission: .read, session: session,
+                bulkPacer: CallPacer(interval: interval, burst: burst)
+            )
+        }
+        let photos = (1...5).map { Photo(json: JSONValue(["id": "p\($0)"] as [String: Any])) }
 
         let cache = ExifCache(fileURL: tempDir.appendingPathComponent("paced.json"))
         let elapsed = await ContinuousClock().measure {
-            await cache.fetchMissing(for: photos, using: client, interval: .milliseconds(100)) { _, _ in }
+            await cache.fetchMissing(for: photos, using: client(every: .milliseconds(100), burst: 2)) { _, _ in }
         }
-        #expect(elapsed >= .milliseconds(300))
+        // Two at once, and then three that each wait; a little less for rounding.
+        #expect(elapsed >= .milliseconds(290))
         for photo in photos { #expect(await cache.cached(photo.id) != nil) }
 
-        // The first call goes ahead at once; the others would wait for minutes.
+        // The burst goes ahead at once; the others would wait for minutes.
         let stopped = ExifCache(fileURL: tempDir.appendingPathComponent("stopped.json"))
         let (firstDone, signal) = AsyncStream<Void>.makeStream()
         let run = Task {
-            await stopped.fetchMissing(for: photos, using: client, interval: .seconds(300)) { _, _ in signal.yield() }
+            await stopped.fetchMissing(for: photos, using: client(every: .seconds(300), burst: 1)) { _, _ in signal.yield() }
         }
         for await _ in firstDone { break }
         run.cancel()
@@ -297,6 +303,39 @@ struct ClientAndCacheTests {
         var kept = 0
         for photo in photos where await stopped.cached(photo.id) != nil { kept += 1 }
         #expect(kept == 1)
+    }
+
+    @Test("Each photo's calls are counted, and one that needed none gives its turn back")
+    func turnsCountCalls() async throws {
+        let session = MockURLProtocol.makeSession { request in
+            let resp = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+            return (resp, Data(#"{"stat":"ok"}"#.utf8))
+        }
+        let client = FlickrClient(
+            app: creds, token: token, permission: .read, session: session,
+            bulkPacer: CallPacer(interval: .seconds(300), burst: 4)
+        )
+        struct Stopped: Error {}
+        /// Whether a turn is available now. Asking takes none.
+        func isReady() async -> Bool {
+            (try? await client.inTurn(isStopped: Stopper().stopsAfterFirstLook) { _ in true }) ?? false
+        }
+
+        for _ in 1...10 { try await client.inTurn { _ in } }
+        #expect(await isReady())
+        // Three calls for one photo use three turns, also when the work fails.
+        await #expect(throws: Stopped.self) {
+            try await client.inTurn {
+                for _ in 1...3 { _ = try await $0.call("flickr.test.echo") }
+                throw Stopped()
+            }
+        }
+        #expect(await isReady())
+        // An edit of a single photo never waits, but counts.
+        try await client.inTurn(waits: false) { _ = try await $0.call("flickr.test.echo") }
+        #expect(await !isReady())
+        try await client.inTurn(waits: false) { _ = try await $0.call("flickr.test.echo") }
+        #expect(await !isReady())
     }
 
     @Test("LoopbackServer resumes pending continuation cleanly when stopped")
@@ -637,5 +676,13 @@ struct ClientAndCacheTests {
         #expect(googleResp.statusCode == 200)
         #expect(googleResp.body.contains("You're signed in"))
         #expect(googleResp.matchedParams?["code"] == "4/0AfJoh")
+    }
+}
+
+/// Lets a wait look once, and then stops it.
+private final class Stopper: Sendable {
+    private let looks = Mutex(0)
+    var stopsAfterFirstLook: @Sendable () -> Bool {
+        { self.looks.withLock { $0 += 1; return $0 > 1 } }
     }
 }
