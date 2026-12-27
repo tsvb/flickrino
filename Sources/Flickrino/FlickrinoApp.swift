@@ -14,7 +14,7 @@ struct FlickrinoApp: App {
     }
 
     var body: some Scene {
-        Window("Flickrino", id: "main") {
+        Window(AppInfo.name, id: "main") {
             RootView()
                 .environment(model)
                 .environment(model.activity)
@@ -46,7 +46,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         guard !isQuitting else { return .terminateLater }
         if let unfinished = model.unfinishedWork {
             let alert = NSAlert()
-            alert.messageText = "Quit Flickrino?"
+            alert.messageText = "Quit \(AppInfo.name)?"
             alert.informativeText = unfinished
             alert.addButton(withTitle: "Don\u{2019}t Quit")
             alert.addButton(withTitle: "Quit Anyway").hasDestructiveAction = true
@@ -115,6 +115,10 @@ private struct FlickrinoCommands: Commands {
                 .disabled(!model.canDelete || !model.hasSelection || model.source.isWorkspace || model.isSheetOpen)
         }
         CommandGroup(replacing: .help) {
+            Link("\(AppInfo.name) Help", destination: FlickrNotice.help)
+            Link("Report a Problem", destination: FlickrNotice.support)
+            Divider()
+            Link("Privacy Policy", destination: FlickrNotice.privacyPolicy)
             Link("Flickr API Documentation", destination: URL(string: "https://www.flickr.com/services/api/")!)
         }
     }

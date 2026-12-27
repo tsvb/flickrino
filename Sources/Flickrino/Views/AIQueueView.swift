@@ -17,7 +17,8 @@ struct AIQueueView: View {
     @State private var pendingDescription: VisionQueueItem?
     @State private var confirmsReplacingTitles = false
 
-    /// A run to confirm because it costs money, sends private photos out, or replaces stored results.
+    /// A run to confirm because it costs money, sends photos to a service for the first time, sends private
+    /// photos out, or replaces stored results.
     struct RunRequest: Equatable {
         enum Kind { case start, retryFailed, upgrade, redoAll, addToRun }
         let kind: Kind
@@ -162,6 +163,9 @@ struct AIQueueView: View {
         if replacesResults {
             points.append("The analyses stored for these photos will be replaced.")
         }
+        if settings.needsPhotoConsent {
+            points.append(settings.photoConsentMessage)
+        }
         if settings.sendsPhotosOffDevice {
             let privateCount = photos.count { !$0.photo.isPublic }
             if privateCount > 0 {
@@ -188,7 +192,7 @@ struct AIQueueView: View {
             kind: kind,
             photoIDs: Set(photos.map(\.id)),
             settings: settings,
-            message: points.joined(separator: " ")
+            message: points.joined(separator: "\n\n")
         )
         if points.isEmpty {
             begin(run)
@@ -255,7 +259,10 @@ struct AIQueueView: View {
             titleVisibility: .visible,
             presenting: pendingRun
         ) { run in
-            Button("Analyze") { begin(run) }
+            Button(run.settings.needsPhotoConsent ? "Allow and Analyze" : "Analyze") {
+                if run.settings.needsPhotoConsent { model.visionSettings.allowPhotos(to: run.settings.provider) }
+                begin(run)
+            }
             Button("Cancel", role: .cancel) {}
         } message: { run in
             Text(run.message)
@@ -385,7 +392,7 @@ struct AIQueueView: View {
                         .help("Changes in Settings apply to the next run")
                 } else {
                     Picker("Engine", selection: $model.visionSettings.provider) {
-                        ForEach(VisionProvider.allCases) { provider in
+                        ForEach(model.visionProviderChoices) { provider in
                             Text(provider.shortLabel).tag(provider)
                         }
                     }

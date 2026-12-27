@@ -15,6 +15,10 @@ struct VisionExecutionContext: Sendable {
 enum VisionRunner {
     static let cancelledErrorMessage = "Canceled"
 
+    static func consentMissingMessage(_ settings: VisionSettings) -> String {
+        "You haven\u{2019}t allowed \(AppInfo.name) to send photos to \(settings.destinationLabel)."
+    }
+
     static func isCancellationResult(_ result: VisionResult) -> Bool {
         result.analysis == nil && result.error == cancelledErrorMessage
     }
@@ -27,6 +31,10 @@ enum VisionRunner {
             return VisionResult(photo: photo, error: cancelledErrorMessage, model: modelID)
         }
 
+        // Whatever started this, no photo leaves the Mac before the user agrees to who gets it.
+        if settings.needsPhotoConsent {
+            return VisionResult(photo: photo, error: consentMissingMessage(settings), model: modelID, stopsRun: true)
+        }
         if settings.provider == .claude && exec.anthropicKey.isEmpty {
             return VisionResult(photo: photo, error: VisionError.noAPIKey.localizedDescription, model: modelID, stopsRun: true)
         }

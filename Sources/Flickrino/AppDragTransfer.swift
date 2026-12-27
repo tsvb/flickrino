@@ -4,7 +4,7 @@ import Foundation
 import UniformTypeIdentifiers
 
 extension UTType {
-    /// Private intra-app UTType for dragging Flickrino photo selections between
+    /// Private intra-app UTType for dragging photo selections between
     /// the grid, sidebar albums, and the Places map without accepting arbitrary external text.
     static let flickrinoPhotoDrag = UTType(
         exportedAs: "com.flickrino.photo-drag",
@@ -29,7 +29,7 @@ struct PhotoDragPayload: Codable, Sendable, Equatable, Transferable {
     }
 
     /// Returns validated numeric photo IDs only if this payload originated in the current
-    /// Flickrino process, stays within `maxPhotoCount`, and contains only numeric IDs.
+    /// process, stays within `maxPhotoCount`, and contains only numeric IDs.
     var validatedPhotoIDs: [String]? {
         guard sessionNonce == Self.currentSessionNonce,
               !photoIDs.isEmpty,

@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- Moves the library of someone who used the download from GitHub into the App Store version's
+     container, once, the first time that version opens. The settings
+     file is renamed because the App Store version has another bundle ID. -->
+<plist version="1.0">
+<dict>
+	<key>Move</key>
+	<array>
+		<string>${ApplicationSupport}/Flickrino</string>
+		<string>${Caches}/Flickrino</string>
+		<array>
+			<string>${Library}/Preferences/com.flickrino.app.plist</string>
+			<string>${Library}/Preferences/com.shutterkeep.app.plist</string>
+		</array>
+	</array>
+</dict>
+</plist>

@@ -382,6 +382,10 @@ final class VisionQueue {
             setActionStatus(model.visionUnavailableReason ?? "Configure an AI Vision provider first.", isError: true)
             return
         }
+        guard !model.visionSettings.needsPhotoConsent else {
+            setActionStatus(VisionRunner.consentMissingMessage(model.visionSettings), isError: true)
+            return
+        }
 
         // If the user turned off skipAlreadyAnalyzed and has only ready items, allow re-running them.
         if !skipAlreadyAnalyzed && queuedCount == 0 && readyCount > 0 {

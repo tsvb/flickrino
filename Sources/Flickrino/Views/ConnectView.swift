@@ -19,7 +19,7 @@ struct ConnectView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
             Text("Connect to Flickr").font(.title2.bold())
-            Text("Flickr opens in your browser. Approve Flickrino there, and you'll come straight back.")
+            Text("Flickr opens in your browser. Approve \(AppInfo.name) there, and you'll come straight back.")
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
 
@@ -41,14 +41,17 @@ struct ConnectView: View {
                     .fixedSize(horizontal: false, vertical: true)
                 }
 
-                Toggle("Return automatically via a local callback", isOn: $useLoopback)
-                    .disabled(pending != nil)
-                Text(useLoopback
-                     ? "Flickrino listens on 127.0.0.1 for the redirect. Turn this off if your API key is registered as a desktop app, which makes Flickr show a nine-digit code instead."
-                     : "Flickr will show a nine-digit code. Paste it below once you have it.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
+                // The built-in key is registered to return by itself.
+                if model.app != .builtIn {
+                    Toggle("Return automatically via a local callback", isOn: $useLoopback)
+                        .disabled(pending != nil)
+                    Text(useLoopback
+                         ? "\(AppInfo.name) listens on 127.0.0.1 for the redirect. Turn this off if your API key is registered as a desktop app, which makes Flickr show a nine-digit code instead."
+                         : "Flickr will show a nine-digit code. Paste it below once you have it.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
             }
             .formStyle(.grouped)
 

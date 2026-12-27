@@ -351,7 +351,7 @@ struct DownloadSheet: View {
         let (folder, isStale) = BackupDestination.restore(
             bookmark: UserDefaults.standard.data(forKey: Self.backupBookmarkKey),
             path: lastBackupPath,
-            fallback: FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first
+            fallback: BackupDestination.fallback()
         )
         switch folder {
         case let .available(url):

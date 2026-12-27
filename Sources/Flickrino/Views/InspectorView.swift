@@ -510,7 +510,7 @@ private struct BatchVisibilityLicenseSection: View {
             Button("Apply to \(pending.targets.count.formatted()) Photos") { apply(pending) }
             Button("Cancel", role: .cancel) {}
         } message: { _ in
-            Text("This replaces what each photo has now, which Flickrino can\u{2019}t show or restore.")
+            Text("This replaces what each photo has now, which \(AppInfo.name) can\u{2019}t show or restore.")
         }
     }
 }

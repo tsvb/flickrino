@@ -278,6 +278,13 @@ struct BackupRunTests {
         }
     }
 
+    @Test("In the App Sandbox, no backup folder is suggested, because only a chosen one can be written to")
+    func sandboxedDestination() {
+        #expect(BackupDestination.fallback(isSandboxed: true) == nil)
+        #expect(BackupDestination.fallback(isSandboxed: false)?.lastPathComponent == "Downloads")
+        #expect(BackupDestination.restore(bookmark: nil, path: "", fallback: nil) == (nil, false))
+    }
+
     @Test("A stopped backup says it is incomplete, offers no partial retry, and can be resumed")
     func stopping() async throws {
         let server = makeServer()

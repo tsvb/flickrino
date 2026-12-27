@@ -1,11 +1,11 @@
 #!/bin/bash
-# Tests, builds, signs, notarizes, packages, and tags a Flickrino release.
+# Tests, builds, signs, notarizes, packages, and tags a Shutterkeep release.
 #
 #   Scripts/release.sh              release the version in Resources/Info.plist
 #   Scripts/release.sh --rehearse   the same, notarization included, but from the
 #                                   working tree as it is, and without a tag
 #
-# Produces dist/Flickrino-<version>.dmg and its .sha256: a universal app that opens
+# Produces dist/Shutterkeep-<version>.dmg and its .sha256: a universal app that opens
 # without a Gatekeeper warning. Publishing it is printed at the end, not done here.
 #
 # Environment:
@@ -81,7 +81,7 @@ notarize() {
   awk '/^ *id:/ {print "  accepted, submission " $2; exit}' <<<"$out"
 }
 
-echo "▸ Flickrino $VERSION from ${COMMIT:0:7}${REHEARSE:+ (rehearsal)}"
+echo "▸ Shutterkeep $VERSION from ${COMMIT:0:7}${REHEARSE:+ (rehearsal)}"
 
 echo "▸ test (Apple silicon)"
 quietly swift test --scratch-path "$WORK/build"
@@ -95,10 +95,10 @@ for bundle in "$tests"/*.xctest; do
 done
 
 echo "▸ build and sign"
-APP="$WORK/stage/Flickrino.app"
+APP="$WORK/stage/Shutterkeep.app"
 quietly env APP="$APP" SCRATCH="$WORK/build" ARCHS="arm64 x86_64" CONFIG=release \
   BUILD_NUMBER="$(git rev-list --count HEAD)" CODESIGN_IDENTITY="$CODESIGN_IDENTITY" Scripts/build-app.sh
-archs=" $(lipo -archs "$APP/Contents/MacOS/Flickrino") "
+archs=" $(lipo -archs "$APP/Contents/MacOS/Shutterkeep") "
 [[ "$archs" == *" arm64 "* && "$archs" == *" x86_64 "* ]] || fail "the app is not universal:$archs"
 quietly codesign --verify --deep --strict "$APP"
 signature="$(codesign -dvv "$APP" 2>&1)"
@@ -112,9 +112,9 @@ notarize "$WORK/app.zip"
 quietly xcrun stapler staple "$APP"
 
 echo "▸ package and notarize the disk image"
-NAME="Flickrino-$VERSION${REHEARSE:+-rehearsal}.dmg"
+NAME="Shutterkeep-$VERSION${REHEARSE:+-rehearsal}.dmg"
 ln -s /Applications "$WORK/stage/Applications"
-quietly hdiutil create -volname Flickrino -srcfolder "$WORK/stage" -format UDZO "$WORK/$NAME"
+quietly hdiutil create -volname Shutterkeep -srcfolder "$WORK/stage" -format UDZO "$WORK/$NAME"
 quietly codesign --sign "$CODESIGN_IDENTITY" --timestamp "$WORK/$NAME"
 notarize "$WORK/$NAME"
 quietly xcrun stapler staple "$WORK/$NAME"
@@ -128,8 +128,8 @@ grep -q 'source=Notarized Developer ID' <<<"$verdict" || { echo "$verdict" >&2; 
 mkdir "$WORK/mount"
 quietly hdiutil attach -nobrowse -readonly -mountpoint "$WORK/mount" "$WORK/$NAME"
 MOUNT="$WORK/mount"
-quietly xcrun stapler validate "$MOUNT/Flickrino.app"
-verdict="$(spctl --assess --type execute -vv "$MOUNT/Flickrino.app" 2>&1)" \
+quietly xcrun stapler validate "$MOUNT/Shutterkeep.app"
+verdict="$(spctl --assess --type execute -vv "$MOUNT/Shutterkeep.app" 2>&1)" \
   || { echo "$verdict" >&2; fail "Gatekeeper rejects the app"; }
 grep -q 'source=Notarized Developer ID' <<<"$verdict" || { echo "$verdict" >&2; fail "the app is not seen as notarized"; }
 quietly hdiutil detach "$MOUNT"
@@ -150,10 +150,10 @@ if [ -n "$REHEARSE" ]; then
   echo "✓ dist/$NAME is signed and notarized. This was a rehearsal: nothing was tagged."
   exit
 fi
-git tag -a "v$VERSION" -m "Flickrino $VERSION" "$COMMIT"
+git tag -a "v$VERSION" -m "Shutterkeep $VERSION" "$COMMIT"
 cat <<DONE
 ✓ dist/$NAME is signed and notarized, and ${COMMIT:0:7} is tagged v$VERSION.
 To publish it:
   git push origin v$VERSION
-  gh release create v$VERSION dist/$NAME dist/$NAME.sha256 --verify-tag --title "Flickrino $VERSION" --generate-notes
+  gh release create v$VERSION dist/$NAME dist/$NAME.sha256 --verify-tag --title "Shutterkeep $VERSION" --generate-notes
 DONE

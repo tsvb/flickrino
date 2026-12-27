@@ -260,8 +260,8 @@ public final class LoopbackServer: Sendable {
     ) -> HTTPResponse {
         let title = success ? "You're signed in" : "Something went wrong"
         let detail = success
-            ? "Flickrino received your sign-in confirmation. You can close this tab."
-            : "Sign-in did not complete. Return to Flickrino and try again."
+            ? "\(AppInfo.name) received your sign-in confirmation. You can close this tab."
+            : "Sign-in did not complete. Return to \(AppInfo.name) and try again."
         let html = """
         <!doctype html><meta charset="utf-8"><title>\(title)</title>
         <body style="font:16px -apple-system,system-ui,sans-serif;margin:15vh auto;max-width:28rem;text-align:center;color:#1a1a1a">

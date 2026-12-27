@@ -319,6 +319,40 @@ struct VisionProviderTests {
         #expect(decodedSettings.geminiThinkingLevel == .low)
         #expect(decodedSettings.activeSummaryLabel == "gemini-helium · low thinking")
         #expect(decodedSettings.allowRemoteLocalServerHTTPS == false)
+        #expect(decodedSettings.needsPhotoConsent)
+    }
+
+    @Test("Private Cloud Compute is offered only where it works or is already chosen")
+    func providerChoices() {
+        var settings = VisionSettings(provider: .gemini)
+        #expect(!settings.providerChoices(privateCloudAvailable: false).contains(.applePrivateCloud))
+        #expect(settings.providerChoices(privateCloudAvailable: true) == VisionProvider.allCases)
+        settings.provider = .applePrivateCloud
+        #expect(settings.providerChoices(privateCloudAvailable: false).contains(.applePrivateCloud))
+    }
+
+    @Test("Agreeing to send photos is remembered per service, and asked only where a company gets them")
+    func photoConsent() throws {
+        var settings = VisionSettings(provider: .gemini)
+        #expect(settings.needsPhotoConsent)
+        #expect(settings.photoConsentMessage.contains("sent to Google"))
+        settings.allowPhotos(to: .gemini)
+        settings = try JSONDecoder().decode(VisionSettings.self, from: JSONEncoder().encode(settings))
+        #expect(!settings.needsPhotoConsent)
+
+        settings.provider = .claude
+        #expect(settings.needsPhotoConsent)
+        #expect(settings.photoConsentMessage.contains("sent to Anthropic"))
+        settings.provider = .applePrivateCloud
+        #expect(settings.needsPhotoConsent)
+        for local in [VisionProvider.appleOnDevice, .localServer] {
+            settings.provider = local
+            #expect(!settings.needsPhotoConsent)
+        }
+
+        settings.provider = .gemini
+        settings.withdrawPhotos(from: .gemini)
+        #expect(settings.needsPhotoConsent)
     }
 
     // MARK: - Security & Performance Remediation Tests

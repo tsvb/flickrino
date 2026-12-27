@@ -14,7 +14,7 @@ labels: bug
 
 **Version**
 
-- App version (Flickrino → About Flickrino), or the commit if you built it yourself:
+- App version (Shutterkeep → About Shutterkeep), or the commit if you built it yourself:
 - macOS version:
 - Mac model (Apple silicon or Intel):
 

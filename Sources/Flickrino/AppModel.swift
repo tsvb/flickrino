@@ -165,7 +165,7 @@ final class AppModel {
 
     // MARK: Credentials
 
-    var app = FlickrAppCredentials(key: "", secret: "")
+    var app = FlickrAppCredentials.builtIn
     var token: FlickrAccessToken?
     var permission: FlickrPermission = .read
     var anthropicKey = ""
@@ -733,6 +733,10 @@ final class AppModel {
         }
     }
 
+    var visionProviderChoices: [VisionProvider] {
+        visionSettings.providerChoices(privateCloudAvailable: cachedAppleVisionStatus.privateCloudAvailable)
+    }
+
     var visionUnavailableReason: String? {
         switch visionSettings.provider {
         case .appleOnDevice:
@@ -760,6 +764,13 @@ final class AppModel {
                 ? "Configure an open-weight model (such as gemma3:12b) in Settings → AI."
                 : nil
         }
+    }
+
+    /// Also ends a run that is sending photos there.
+    func withdrawPhotoConsent(from provider: VisionProvider) {
+        visionSettings.withdrawPhotos(from: provider)
+        flushVisionSettingsPersistence()
+        if visionQueue.runSettings?.provider == provider { visionQueue.stop() }
     }
 
     /// Resolves a fresh Gemini credential, coalescing concurrent Google OAuth token refreshes
@@ -1102,7 +1113,7 @@ final class AppModel {
             let loaded = result.credentials
             self.credentialLoadError = nil
             self.stored = loaded
-            self.app = loaded.app
+            self.app = loaded.app(builtIn: .builtIn)
             self.token = loaded.token
             self.permission = loaded.permission
             self.anthropicKey = loaded.anthropicKey
@@ -1127,8 +1138,7 @@ final class AppModel {
             throw KeychainError(status: credentialLoadError)
         }
         var next = stored
-        next.apiKey = app.key
-        next.apiSecret = app.secret
+        next.setApp(app, builtIn: .builtIn)
         next.anthropicKey = anthropicKey
         next.geminiKey = geminiKey
         next.googleOAuthClientID = googleOAuthClientID
@@ -1226,7 +1236,7 @@ final class AppModel {
 
         enqueuePersist { error in
             self.report(
-                "You\u{2019}re signed out for now, but your sign-in couldn\u{2019}t be removed from the keychain, so Flickrino may reconnect when it opens again. To cut off access, remove Flickrino from the apps in your account settings on flickr.com. \(Self.message(for: error))",
+                "You\u{2019}re signed out for now, but your sign-in couldn\u{2019}t be removed from the keychain, so \(AppInfo.name) may reconnect when it opens again. To cut off access, remove \(AppInfo.name) from the apps in your account settings on flickr.com. \(Self.message(for: error))",
                 kind: .failure
             )
         } onSuccess: {

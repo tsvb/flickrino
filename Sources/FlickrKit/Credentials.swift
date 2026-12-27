@@ -16,6 +16,15 @@ public struct FlickrAppCredentials: Codable, Sendable, Equatable {
         self.secret = Self.trimmed(secret)
     }
 
+    /// The key that came with this build, which everyone who uses it shares. Empty unless the build was
+    /// given one; see APP_STORE.md. It can be read out of the app, so it only names the app to Flickr:
+    /// getting at an account still takes that person's sign-in.
+    public static let builtIn = FlickrAppCredentials(info: Bundle.main.infoDictionary ?? [:])
+
+    init(info: [String: Any]) {
+        self.init(key: info["FlickrAPIKey"] as? String ?? "", secret: info["FlickrAPISecret"] as? String ?? "")
+    }
+
     public var isFilled: Bool { !key.isEmpty && !secret.isEmpty }
 
     private static func trimmed(_ value: String) -> String {
@@ -119,6 +128,17 @@ public struct StoredCredentials: Codable, Sendable, Equatable {
 
     public var app: FlickrAppCredentials {
         FlickrAppCredentials(key: apiKey, secret: apiSecret)
+    }
+
+    /// The person's own key if they entered one, and otherwise the one that came with the app.
+    public func app(builtIn: FlickrAppCredentials) -> FlickrAppCredentials {
+        app.isFilled ? app : builtIn
+    }
+
+    /// Keeps only a key that the person entered, so that a later version can bring a new built-in one.
+    public mutating func setApp(_ app: FlickrAppCredentials, builtIn: FlickrAppCredentials) {
+        apiKey = app == builtIn ? "" : app.key
+        apiSecret = app == builtIn ? "" : app.secret
     }
 
     public var token: FlickrAccessToken? {

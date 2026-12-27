@@ -186,6 +186,7 @@ struct VisionQueueTests {
         let (model, _, analyzer) = try await makeModel(4)
         let queue = model.visionQueue
         model.visionSettings.provider = .claude
+        model.visionSettings.allowPhotos(to: .claude)
         defer { model.visionSettings.provider = .appleOnDevice }
         model.anthropicKey = "test"
         let photos = model.photos
@@ -314,6 +315,7 @@ struct VisionQueueTests {
         let (model, server, analyzer) = try await makeModel(1)
         let queue = model.visionQueue
         model.visionSettings.provider = .claude
+        model.visionSettings.allowPhotos(to: .claude)
         defer { model.visionSettings.provider = .appleOnDevice }
         model.anthropicKey = "test"
         server.state.withLock { $0.photos["9"] = .init(title: "Uploaded") }
@@ -350,6 +352,69 @@ struct VisionQueueTests {
         )
         #expect(!model.visionQueue.isRunning && model.visionQueue.queuedCount == 1)
         #expect(analyzer.photoIDs.isEmpty)
+    }
+
+    @Test("No photo goes to a service the user hasn't agreed to, however the analysis starts", arguments: [
+        VisionProvider.claude, .gemini, .applePrivateCloud,
+    ])
+    func needsConsent(provider: VisionProvider) async throws {
+        let (model, server, analyzer) = try await makeModel(1)
+        let queue = model.visionQueue
+        defer { model.visionSettings.provider = .appleOnDevice }
+        model.visionSettings.provider = provider
+        // Agreeing to one service says nothing about another.
+        for other in VisionProvider.allCases { model.visionSettings.allowPhotos(to: other) }
+        model.visionSettings.withdrawPhotos(from: provider)
+        model.anthropicKey = "test"
+        model.geminiKey = "test"
+
+        // The check that every analysis passes through, which comes before the photo is even fetched.
+        let photo = try #require(model.photos.first)
+        let result = await VisionRunner.analyze(photo: photo, model: model)
+        #expect(result.analysis == nil && result.stopsRun)
+        #expect(result.error == VisionRunner.consentMissingMessage(model.visionSettings))
+
+        // Private Cloud Compute may not be available on the Mac that runs this.
+        guard model.canRunVision else { return }
+        queue.enqueue(model.photos, existingResults: [:])
+        queue.start(using: model)
+        #expect(!queue.isRunning && queue.lastActionIsError)
+        queue.clearAll()
+        server.state.withLock { $0.photos["9"] = .init(title: "Uploaded") }
+        await model.enqueueUploadedPhotosInAIQueue(
+            photoIDs: ["9"], autoTagAndDescribe: false, autoStart: true, agreedTo: model.visionSettings
+        )
+        #expect(!queue.isRunning && queue.queuedCount == 1)
+        #expect(analyzer.photoIDs.isEmpty)
+
+        model.visionSettings.allowPhotos(to: provider)
+        queue.start(using: model)
+        try await finish(queue)
+        #expect(analyzer.photoIDs == ["9"])
+    }
+
+    @Test("Withdrawing permission ends a run that sends photos to that service, and no other")
+    func withdrawingStopsRun() async throws {
+        let (model, _, analyzer) = try await makeModel(5)
+        let queue = model.visionQueue
+        model.visionSettings.provider = .claude
+        model.visionSettings.allowPhotos(to: .claude)
+        defer { model.visionSettings.provider = .appleOnDevice }
+        model.anthropicKey = "test"
+        queue.analyzePhoto = { photo, context in
+            analyzer.calls.withLock { $0.append((photo.id, context.settings.provider)) }
+            try? await Task.sleep(for: .seconds(60))
+            return VisionResult(photo: photo, error: VisionRunner.cancelledErrorMessage, model: "test-model")
+        }
+        queue.enqueue(model.photos, existingResults: [:])
+        queue.start(using: model)
+        try await eventually("the run is busy") { !analyzer.photoIDs.isEmpty }
+        model.withdrawPhotoConsent(from: .gemini)
+        #expect(queue.isRunning)
+        model.withdrawPhotoConsent(from: .claude)
+        #expect(!queue.isRunning && model.visionSettings.needsPhotoConsent)
+        try await eventually("the photos are queued again") { queue.queuedCount == 5 }
+        #expect(analyzer.photoIDs.count < 5)
     }
 
     @Test("Saving one field doesn't hide that another one still isn't on Flickr")
