@@ -197,6 +197,150 @@ struct IndexIntegrityTests {
         #expect(try await index.photo(id: "1")?.title == "Later")
     }
 
+    /// Runs SQL in a second connection and returns its rows as text, one line per row.
+    @discardableResult
+    private func query(_ url: URL, _ sql: String) throws -> [String] {
+        var db: OpaquePointer?
+        #expect(sqlite3_open(url.path, &db) == SQLITE_OK)
+        defer { sqlite3_close(db) }
+        var statement: OpaquePointer?
+        #expect(sqlite3_prepare_v2(db, sql, -1, &statement, nil) == SQLITE_OK, "\(sql)")
+        defer { sqlite3_finalize(statement) }
+        var rows: [String] = []
+        while true {
+            let result = sqlite3_step(statement)
+            guard result == SQLITE_ROW else {
+                #expect(result == SQLITE_DONE, "\(sql)")
+                return rows
+            }
+            rows.append((0..<sqlite3_column_count(statement)).map {
+                sqlite3_column_text(statement, $0).map { String(cString: $0) } ?? "NULL"
+            }.joined(separator: "|"))
+        }
+    }
+
+    /// Everything that is derived from what Flickr says about a photo.
+    private func derivedRows(_ url: URL) throws -> [String] {
+        try query(url, """
+            SELECT p.id, p.title_norm, p.tags_text, p.tag_count, p.date_taken_year, p.has_geo, p.views, p.faves, p.comments,
+                   f.title, f.description, f.tags
+            FROM photos p LEFT JOIN photos_fts f ON f.rowid = p.rowid ORDER BY p.id;
+        """) + query(url, "SELECT photo_id, tag_lower, tag_raw FROM photo_tags ORDER BY 1, 2;")
+    }
+
+    @Test("Updating photos leaves the same index as storing them for the first time")
+    func updatesLikeFreshIndex() async throws {
+        try await withDatabase { url in
+            let index = LibraryIndex(fileURL: url)
+            var library: [String: Photo] = [:]
+            for _ in 1...60 {
+                var batch: [Photo] = []
+                for id in 1...20 where Int.random(in: 0..<3) > 0 {
+                    var photo = library["\(id)"] ?? Photo(id: "\(id)", originalSecret: "o", originalFormat: "jpg")
+                    for _ in 0..<Int.random(in: 0...2) {
+                        switch Int.random(in: 0..<11) {
+                        case 0: photo.title = ["Boat", "boat ", "IMG_0001.jpg", ""].randomElement()!
+                        case 1: photo.description = ["", "Low tide", "High tide"].randomElement()!
+                        case 2: photo.tags = [["sea"], ["Sea", "sea"], ["sea", "new york"], [], ["!!", " "]].randomElement()!
+                        case 3: photo.views += 1
+                        case 4: photo.faves += 1
+                        case 5: photo.comments += 1
+                        case 6: photo.dateTaken = [nil, Date(timeIntervalSince1970: 0), Date(timeIntervalSince1970: 1e9)].randomElement()!
+                        case 7: (photo.latitude, photo.longitude) = [(nil, nil), (1, 2), (3, 4)].randomElement()!
+                        case 8: photo.isPublic.toggle()
+                        case 9: photo.urls = [[:], ["z": "https://live.staticflickr.com/1/1_a_z.jpg"]].randomElement()!
+                        default: photo.isDateTakenUnknown.toggle()
+                        }
+                    }
+                    library[photo.id] = photo
+                    // Flickr leaves the original out for some replies, and it is kept.
+                    if Bool.random() { (photo.originalSecret, photo.originalFormat) = (nil, nil) }
+                    batch.append(photo)
+                }
+                try await index.upsertPhotos(batch, requestedAt: Date())
+            }
+
+            let freshURL = url.deletingLastPathComponent().appendingPathComponent("fresh.sqlite")
+            let fresh = LibraryIndex(fileURL: freshURL)
+            try await fresh.upsertPhotos(Array(library.values))
+            #expect(try derivedRows(url) == derivedRows(freshURL))
+            for photo in library.values { #expect(try await index.photo(id: photo.id) == photo) }
+            try query(url, "INSERT INTO photos_fts(photos_fts) VALUES('integrity-check');")
+        }
+    }
+
+    @Test("Reading an unchanged photo again repairs its search data", arguments: [
+        "DELETE FROM photos_fts;",
+        "UPDATE photos_fts SET title = 'Wrong';",
+        "UPDATE photos_fts SET vision_text = 'Wrong';",
+        "DELETE FROM photo_tags;",
+        "UPDATE photo_tags SET tag_lower = 'wrong' WHERE tag_lower = 'sea';",
+        "INSERT INTO photo_tags VALUES ('extra', 'extra', '1');",
+        "UPDATE photos SET title_norm = 'wrong', tags_text = 'wrong';",
+        "UPDATE photos SET date_taken_year = NULL;",
+        "UPDATE photos SET tag_count = 9, has_geo = 0;",
+    ])
+    func repairsSearchData(damage: String) async throws {
+        try await withDatabase { url in
+            let photo = Photo(
+                id: "1", title: "Boat", description: "Low tide", tags: ["Sea", "new york"],
+                dateTaken: Date(timeIntervalSince1970: 1e9), latitude: 1, longitude: 2
+            )
+            let index = LibraryIndex(fileURL: url)
+            try await index.upsertPhotos([photo])
+            try await index.saveVisionResult(analysis(photo))
+            let search = "SELECT * FROM photos_fts;"
+            let before = try derivedRows(url) + query(url, search)
+            try query(url, damage)
+            #expect(try derivedRows(url) + query(url, search) != before)
+
+            try await index.upsertPhotos([photo], requestedAt: Date())
+            #expect(try derivedRows(url) + query(url, search) == before)
+        }
+    }
+
+    @Test("Reading photos again whose counts alone changed doesn't write their search data, which is slow")
+    func skipsUnchangedSearchData() async throws {
+        try await withDatabase { url in
+            let index = LibraryIndex(fileURL: url)
+            var photos = (1...50).map { Photo(id: "\($0)", title: "Boat \($0)", tags: ["sea", "tag\($0)"]) }
+            try await index.upsertPhotos(photos)
+            // Every write to the search index changes its blocks.
+            let blocks = "SELECT id, hex(block) FROM photos_fts_data ORDER BY id;"
+            let before = try query(url, blocks)
+            for i in photos.indices { photos[i].views += 1 }
+            try await index.upsertPhotos(photos, requestedAt: Date())
+            #expect(try query(url, blocks) == before)
+            #expect(try await index.photo(id: "50")?.views == 1)
+
+            photos[0].title = "Ship"
+            try await index.upsertPhotos(photos, requestedAt: Date())
+            #expect(try query(url, blocks) != before)
+        }
+    }
+
+    @Test("Reading an unchanged photo again still protects it from older replies and from pruning")
+    func unchangedPhotoCountsAsRead() async throws {
+        let index = LibraryIndex(inMemory: true)
+        let photo = Photo(id: "1", title: "Current")
+        try await index.upsertPhotos([photo])
+        try await Task.sleep(for: .milliseconds(5))
+        let earlier = Date()
+        try await Task.sleep(for: .milliseconds(5))
+        try await index.upsertPhotos([photo], requestedAt: Date())
+        #expect(try await index.photoIDs(notIn: [], lastWrittenBefore: earlier).isEmpty)
+
+        try await index.upsertPhotos([Photo(id: "1", title: "Older")], requestedAt: earlier)
+        #expect(try await index.photo(id: "1")?.title == "Current")
+        // Counts obey the same rule.
+        var seen = photo
+        seen.views = 7
+        try await index.upsertPhotos([seen], requestedAt: earlier)
+        #expect(try await index.photo(id: "1")?.views == 0)
+        try await index.upsertPhotos([seen], requestedAt: Date())
+        #expect(try await index.photo(id: "1")?.views == 7)
+    }
+
     @Test("A row dated in the future is still refreshed and pruned")
     func ignoresFutureDates() async throws {
         try await withDatabase { url in
