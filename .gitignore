@@ -3,3 +3,5 @@
 dist/
 *.xcuserdatad
 .DS_Store
+AppStore/Secrets.xcconfig
+xcuserdata/

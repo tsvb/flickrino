@@ -11,6 +11,8 @@ struct SettingsView: View {
     @State private var confirmClearEXIF = false
     /// The API key as typed. The app keeps using the saved one until Save.
     @State private var editedApp = FlickrAppCredentials(key: "", secret: "")
+    /// Whether to use a key the person entered instead of the one built into the app.
+    @State private var usesOwnKey = false
 
     // Local open-weight model detection
     @State private var detectedLocalModels: [String] = []
@@ -60,6 +62,8 @@ struct SettingsView: View {
         }
     }
 
+    private var showsKeyFields: Bool { usesOwnKey || !FlickrAppCredentials.builtIn.isFilled }
+
     private func flickrTab(model: AppModel) -> some View {
         Form {
             if let errStatus = model.credentialLoadError {
@@ -82,41 +86,57 @@ struct SettingsView: View {
             }
 
             Section {
-                HStack(spacing: 6) {
-                    if revealFlickrAPIKey {
-                        TextField("API key", text: $editedApp.key)
-                    } else {
-                        SecureField("API key", text: $editedApp.key)
-                    }
-                    Button {
-                        revealFlickrAPIKey.toggle()
-                    } label: {
-                        Image(systemName: revealFlickrAPIKey ? "eye.slash" : "eye").accessibilityLabel(revealFlickrAPIKey ? "Hide API key" : "Reveal API key")
-                            .foregroundStyle(.secondary)
-                    }
-                    .buttonStyle(.plain)
-                    .help(revealFlickrAPIKey ? "Hide API key" : "Reveal API key")
+                if FlickrAppCredentials.builtIn.isFilled {
+                    Toggle("Use my own Flickr API key", isOn: $usesOwnKey)
+                        .onChange(of: usesOwnKey) { _, own in
+                            if !own {
+                                editedApp = .builtIn
+                            } else if editedApp == .builtIn {
+                                editedApp = FlickrAppCredentials(key: "", secret: "")
+                            }
+                        }
                 }
-                SecureField("Shared secret", text: $editedApp.secret)
+                if showsKeyFields {
+                    HStack(spacing: 6) {
+                        if revealFlickrAPIKey {
+                            TextField("API key", text: $editedApp.key)
+                        } else {
+                            SecureField("API key", text: $editedApp.key)
+                        }
+                        Button {
+                            revealFlickrAPIKey.toggle()
+                        } label: {
+                            Image(systemName: revealFlickrAPIKey ? "eye.slash" : "eye").accessibilityLabel(revealFlickrAPIKey ? "Hide API key" : "Reveal API key")
+                                .foregroundStyle(.secondary)
+                        }
+                        .buttonStyle(.plain)
+                        .help(revealFlickrAPIKey ? "Hide API key" : "Reveal API key")
+                    }
+                    SecureField("Shared secret", text: $editedApp.secret)
+                }
                 if model.isConnected, editedApp != model.app {
                     Text("Your sign-in belongs to the current key. After saving a different one, choose Reconnect.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
-                HStack {
-                    Button("Save") {
-                        model.app = editedApp
-                        saveCredentialsWithFeedback()
+                if showsKeyFields || editedApp != model.app {
+                    HStack {
+                        Button("Save") {
+                            model.app = editedApp
+                            saveCredentialsWithFeedback()
+                        }
+                        .disabled(!editedApp.isFilled || model.credentialLoadError != nil)
+                        saveOutcome
                     }
-                    .disabled(!editedApp.isFilled || model.credentialLoadError != nil)
-                    saveOutcome
                 }
             } header: {
                 Text("Application")
             } footer: {
-                Link("Create a key at flickr.com/services/apps/create",
-                     destination: URL(string: "https://www.flickr.com/services/apps/create/")!)
-                    .font(.caption)
+                if showsKeyFields {
+                    Link("Create a key at flickr.com/services/apps/create",
+                         destination: URL(string: "https://www.flickr.com/services/apps/create/")!)
+                        .font(.caption)
+                }
             }
 
             Section("Account") {
@@ -149,9 +169,14 @@ struct SettingsView: View {
                         .disabled(!model.app.isFilled)
                 }
             }
+
+            Section { FlickrNotice() }
         }
         .formStyle(.grouped)
-        .onChange(of: model.app, initial: true) { _, saved in editedApp = saved }
+        .onChange(of: model.app, initial: true) { _, saved in
+            editedApp = saved
+            usesOwnKey = saved.isFilled && saved != .builtIn
+        }
     }
 
     private func aiTab(model: AppModel) -> some View {
@@ -161,7 +186,7 @@ struct SettingsView: View {
         return Form {
             Section("Provider") {
                 Picker("AI Vision engine", selection: $model.visionSettings.provider) {
-                    ForEach(VisionProvider.allCases) { provider in
+                    ForEach(model.visionProviderChoices) { provider in
                         Text(provider.label).tag(provider)
                     }
                 }
@@ -186,6 +211,10 @@ struct SettingsView: View {
                 case .gemini, .claude, .localServer:
                     EmptyView()
                 }
+
+                if let recipient = model.visionSettings.photoRecipient {
+                    photoConsentRow(recipient, model: model)
+                }
             }
 
             switch model.visionSettings.provider {
@@ -209,6 +238,33 @@ struct SettingsView: View {
             }
         }
         .formStyle(.grouped)
+    }
+
+    /// Whether this service may get photos, with a way to withdraw that. Agreeing happens where photos
+    /// are about to be sent.
+    private func photoConsentRow(_ recipient: VisionProvider, model: AppModel) -> some View {
+        let company = model.visionSettings.destinationLabel
+        return LabeledContent {
+            if model.visionSettings.needsPhotoConsent {
+                Text("Asks before the first one").foregroundStyle(.secondary)
+            } else {
+                Button("Withdraw Permission") { model.withdrawPhotoConsent(from: recipient) }
+            }
+        } label: {
+            Text("Sending photos to \(company)")
+            if let policy = Self.privacyPolicy(of: recipient) {
+                Link("\(company)\u{2019}s privacy policy", destination: policy).font(.caption)
+            }
+        }
+    }
+
+    private static func privacyPolicy(of recipient: VisionProvider) -> URL? {
+        switch recipient {
+        case .applePrivateCloud: URL(string: "https://www.apple.com/legal/privacy/")
+        case .gemini: URL(string: "https://policies.google.com/privacy")
+        case .claude: URL(string: "https://www.anthropic.com/legal/privacy")
+        case .appleOnDevice, .localServer: nil
+        }
     }
 
     // MARK: - Google Gemini Settings
@@ -266,7 +322,7 @@ struct SettingsView: View {
             Text("Google Gemini Credentials")
         } footer: {
             if model.visionSettings.geminiAuthMode == .apiKey {
-                Text("Google AI Studio includes a rate-limited free tier as well as pay-as-you-go billing. Falls back to GEMINI_API_KEY when left blank.")
+                Text("Google AI Studio includes a rate-limited free tier as well as pay-as-you-go billing." + (BackupDestination.isSandboxed ? "" : " Falls back to GEMINI_API_KEY when left blank."))
                     .font(.caption)
             } else {
                 Text("Uses your own Google Cloud Desktop OAuth client with the official generative-language scope (bills your Google Cloud API quota, not consumer Google One subscriptions).")
@@ -364,8 +420,11 @@ struct SettingsView: View {
         } header: {
             Text("Anthropic Credentials")
         } footer: {
-            Text("Falls back to the ANTHROPIC_API_KEY environment variable when left blank.")
-                .font(.caption)
+            // Apps from the App Store don't get a shell's environment.
+            if !BackupDestination.isSandboxed {
+                Text("Falls back to the ANTHROPIC_API_KEY environment variable when left blank.")
+                    .font(.caption)
+            }
         }
 
         Section("Claude Model") {
@@ -430,7 +489,7 @@ struct SettingsView: View {
                 Toggle(isOn: $model.visionSettings.allowRemoteLocalServerHTTPS) {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("Allow sending photos to this remote HTTPS server")
-                        Text("This URL is not localhost. Photos and metadata will leave this Mac over HTTPS.")
+                        Text("This URL is not localhost. Each photo you analyze is sent there over HTTPS, with its title, description, tags, and date taken.")
                             .font(.caption)
                             .foregroundStyle(.orange)
                     }
@@ -669,7 +728,7 @@ struct SettingsView: View {
                     }
             }
             Section {
-                Text("Credentials live in your login keychain. The local search index, EXIF table, and private thumbnail cache live under ~/Library/Application Support and ~/Library/Caches with owner-only permissions.")
+                Text("Credentials are kept in your login keychain. The local search index, EXIF table, and thumbnail cache stay on this Mac, readable only by your user account.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }

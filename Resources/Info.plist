@@ -3,13 +3,13 @@
 <plist version="1.0">
 <dict>
 	<key>CFBundleName</key>
-	<string>Flickrino</string>
+	<string>Shutterkeep</string>
 	<key>CFBundleDisplayName</key>
-	<string>Flickrino</string>
+	<string>Shutterkeep</string>
 	<key>CFBundleExecutable</key>
-	<string>Flickrino</string>
+	<string>Shutterkeep</string>
 	<key>CFBundleIdentifier</key>
-	<string>com.flickrino.app</string>
+	<string>$(PRODUCT_BUNDLE_IDENTIFIER)</string>
 	<key>CFBundleIconFile</key>
 	<string>AppIcon</string>
 	<key>CFBundleInfoDictionaryVersion</key>
@@ -17,9 +17,9 @@
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
-	<string>1.0.1</string>
+	<string>1.1.0</string>
 	<key>CFBundleVersion</key>
-	<string>1</string>
+	<string>$(CURRENT_PROJECT_VERSION)</string>
 	<key>LSMinimumSystemVersion</key>
 	<string>15.0</string>
 	<key>LSApplicationCategoryType</key>
@@ -30,16 +30,22 @@
 			<key>UTTypeIdentifier</key>
 			<string>com.flickrino.photo-drag</string>
 			<key>UTTypeDescription</key>
-			<string>Flickrino Photo Selection</string>
+			<string>Shutterkeep Photo Selection</string>
 			<key>UTTypeConformsTo</key>
 			<array>
 				<string>public.data</string>
 			</array>
 		</dict>
 	</array>
+	<key>FlickrAPIKey</key>
+	<string>$(FLICKR_API_KEY)</string>
+	<key>FlickrAPISecret</key>
+	<string>$(FLICKR_API_SECRET)</string>
+	<key>ITSAppUsesNonExemptEncryption</key>
+	<false/>
 	<key>NSHighResolutionCapable</key>
 	<true/>
 	<key>NSHumanReadableCopyright</key>
-	<string>Personal tool. Not affiliated with Flickr or SmugMug.</string>
+	<string>Copyright © 2026 tsvb. This product uses the Flickr API but is not endorsed or certified by SmugMug, Inc.</string>
 </dict>
 </plist>

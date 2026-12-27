@@ -6,6 +6,36 @@ import Testing
 /// Covers the record shape only — nothing here touches the real keychain.
 @Suite("Stored credentials")
 struct CredentialTests {
+    @Test("Trial builds keep their credentials apart from the installed app's")
+    func keychainService() {
+        #expect(Keychain.service(forBundleID: "com.flickrino.app") == "com.flickrino.credentials")
+        #expect(Keychain.service(forBundleID: nil) == "com.flickrino.credentials")
+        #expect(Keychain.service(forBundleID: "com.flickrino.app.sandbox") == "com.flickrino.app.sandbox.credentials")
+    }
+
+    @Test("The key that came with the app is used until someone enters their own, and never saved as theirs")
+    func builtInKey() {
+        let builtIn = FlickrAppCredentials(info: ["FlickrAPIKey": "shared", "FlickrAPISecret": "shared-secret"])
+        #expect(builtIn == FlickrAppCredentials(key: "shared", secret: "shared-secret"))
+        #expect(!FlickrAppCredentials(info: [:]).isFilled)
+
+        var stored = StoredCredentials()
+        #expect(stored.app(builtIn: builtIn) == builtIn)
+        stored.setApp(builtIn, builtIn: builtIn)
+        #expect(stored.apiKey.isEmpty && stored.apiSecret.isEmpty)
+
+        let own = FlickrAppCredentials(key: "own", secret: "own-secret")
+        stored.setApp(own, builtIn: builtIn)
+        #expect(stored.app(builtIn: builtIn) == own)
+        stored.setApp(builtIn, builtIn: builtIn)
+        #expect(stored.app(builtIn: builtIn) == builtIn)
+    }
+
+    @Test("The App Store version finds the sign-in that the download saved")
+    func appStoreKeychainService() {
+        #expect(Keychain.service(forBundleID: "com.shutterkeep.app") == Keychain.service(forBundleID: "com.flickrino.app"))
+    }
+
     @Test("an empty record yields no usable token")
     func emptyRecord() {
         let stored = StoredCredentials()

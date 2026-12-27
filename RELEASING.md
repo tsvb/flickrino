@@ -1,6 +1,9 @@
-# Releasing Flickrino
+# Releasing Shutterkeep
 
-Flickrino is distributed outside the App Store as a disk image. The app and the
+This is about the download on GitHub. For the Mac App Store, see
+[APP_STORE.md](APP_STORE.md).
+
+Shutterkeep is distributed outside the App Store as a disk image. The app and the
 disk image are both signed with a Developer ID and notarized by Apple, so it
 opens without a Gatekeeper warning. `Scripts/release.sh` does all of it on a
 developer's Mac. No signing credentials are stored in this repository.
@@ -48,7 +51,7 @@ developer's Mac. No signing credentials are stored in this repository.
    It stops unless the working tree is clean and matches `main` on GitHub. It then
    runs the tests on Apple silicon and Intel, builds both, signs, notarizes, checks
    the result the way Gatekeeper treats a download, and tags the commit.
-4. Open the app from `dist/Flickrino-X.Y.Z.dmg` and try it. The script never
+4. Open the app from `dist/Shutterkeep-X.Y.Z.dmg` and try it. The script never
    launches it, because that would open your real library.
 5. Run the two commands the script printed, which push the tag and create the
    GitHub release.

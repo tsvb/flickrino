@@ -46,6 +46,13 @@ struct VisionPanel: View {
 
     @State private var pendingDescription: PendingDescription?
 
+    private struct PendingConsent {
+        let photo: Photo
+        let settings: VisionSettings
+    }
+
+    @State private var pendingConsent: PendingConsent?
+
     var body: some View {
         let currentResult = model.visionResults[photo.id]
         let currentFingerprint = ResultFingerprint(result: currentResult)
@@ -64,7 +71,7 @@ struct VisionPanel: View {
                     }
                 } else {
                     Button(currentResult == nil ? "Analyze" : "Redo") {
-                        startAnalysis(for: photo)
+                        requestAnalysis(for: photo)
                     }
                     .disabled(!model.canRunVision)
                 }
@@ -124,6 +131,21 @@ struct VisionPanel: View {
         } message: { pending in
             Text("The current one will be lost:\n\n\(String(pending.photo.description.prefix(300)))")
         }
+        .confirmationDialog(
+            "Send photos to \(pendingConsent?.settings.destinationLabel ?? "")?",
+            isPresented: Binding(get: { pendingConsent != nil }, set: { if !$0 { pendingConsent = nil } }),
+            titleVisibility: .visible,
+            presenting: pendingConsent
+        ) { pending in
+            Button("Allow and Analyze") {
+                model.visionSettings.allowPhotos(to: pending.settings.provider)
+                // Asks again if Settings changed to another service while the question was open.
+                requestAnalysis(for: pending.photo)
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: { pending in
+            Text(pending.settings.photoConsentMessage)
+        }
         .onChange(of: photo.id) {
             excludedTags = []
         }
@@ -134,6 +156,15 @@ struct VisionPanel: View {
             for task in analyzeTasks.values {
                 task.cancel()
             }
+        }
+    }
+
+    /// Starts, or asks first if this service has never been allowed to get photos.
+    private func requestAnalysis(for targetPhoto: Photo) {
+        if model.visionSettings.needsPhotoConsent {
+            pendingConsent = PendingConsent(photo: targetPhoto, settings: model.visionSettings)
+        } else {
+            startAnalysis(for: targetPhoto)
         }
     }
 

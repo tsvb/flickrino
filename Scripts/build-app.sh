@@ -1,5 +1,5 @@
 #!/bin/bash
-# Assembles Flickrino.app from the SwiftPM build products.
+# Assembles Shutterkeep.app from the SwiftPM build products.
 #
 # SwiftPM produces a bare executable; a SwiftUI app needs a real bundle to get a
 # Dock icon, a menu bar, and a stable identity for the keychain.
@@ -10,9 +10,19 @@
 #                      Developer ID Application certificate in the keychain when
 #                      there is exactly one, and ad-hoc otherwise.
 #   ARCHS              architectures to build, e.g. "arm64 x86_64" (default: this Mac's)
-#   APP                where to put the app (default: dist/Flickrino.app)
+#   SANDBOX            1 to run the app in the App Sandbox, as the Mac App Store requires
+#                      (default: 0). Its entitlements are in Resources/Flickrino.entitlements.
+#   BUNDLE_ID          bundle identifier to stamp (default: com.flickrino.app, which
+#                      the app keeps from its old name so that it finds its settings, or
+#                      com.flickrino.app.sandbox with SANDBOX=1, so that a trial build has
+#                      its own library, settings, and keychain item)
+#   APP                where to put the app (default: dist/Shutterkeep.app, or
+#                      dist/Shutterkeep-Sandbox.app with SANDBOX=1)
 #   SCRATCH            SwiftPM build folder (default: .build)
-#   BUILD_NUMBER       CFBundleVersion to stamp (default: the one in Info.plist)
+#   FLICKR_API_KEY, FLICKR_API_SECRET
+#                      a Flickr key to build in, so that people don't need their own
+#                      (default: none)
+#   BUILD_NUMBER       CFBundleVersion to stamp (default: 1)
 #
 # Scripts/release.sh uses this to build what gets notarized and published.
 set -euo pipefail
@@ -20,7 +30,15 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 CONFIG="${CONFIG:-release}"
-APP="${APP:-dist/Flickrino.app}"
+SANDBOX="${SANDBOX:-0}"
+case "$SANDBOX" in
+  0) APP="${APP:-dist/Shutterkeep.app}" ;;
+  1)
+    APP="${APP:-dist/Shutterkeep-Sandbox.app}"
+    BUNDLE_ID="${BUNDLE_ID:-com.flickrino.app.sandbox}"
+    ;;
+  *) echo "SANDBOX must be 0 or 1, got '$SANDBOX'" >&2; exit 1 ;;
+esac
 [[ "$APP" == *.app ]] || { echo "APP must end in .app, got '$APP'" >&2; exit 1; }
 
 # An identity that was asked for gets a secure timestamp, which notarization
@@ -57,13 +75,15 @@ fi
 echo "==> Assembling $APP"
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
-cp "$BIN" "$APP/Contents/MacOS/Flickrino"
+cp "$BIN" "$APP/Contents/MacOS/Shutterkeep"
 cp Resources/Info.plist "$APP/Contents/Info.plist"
 cp Resources/AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"
 printf 'APPL????' > "$APP/Contents/PkgInfo"
-if [ -n "${BUILD_NUMBER:-}" ]; then
-  /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $BUILD_NUMBER" "$APP/Contents/Info.plist"
-fi
+# Xcode fills these in for the App Store build. Here they come from the environment, or stay empty.
+/usr/libexec/PlistBuddy -c "Set :FlickrAPIKey ${FLICKR_API_KEY:-}" -c "Set :FlickrAPISecret ${FLICKR_API_SECRET:-}" \
+  "$APP/Contents/Info.plist"
+/usr/libexec/PlistBuddy -c "Set :CFBundleVersion ${BUILD_NUMBER:-1}" "$APP/Contents/Info.plist"
+/usr/libexec/PlistBuddy -c "Set :CFBundleIdentifier ${BUNDLE_ID:-com.flickrino.app}" "$APP/Contents/Info.plist"
 
 # Every build gets the Hardened Runtime (mitigating DYLD injection, task
 # debugging, and unsigned executable memory): even local ones hold real
@@ -73,7 +93,9 @@ if [ "$CODESIGN_IDENTITY" = "-" ]; then
 else
   echo "==> Signing ($CODESIGN_IDENTITY)"
 fi
-codesign --force --sign "$CODESIGN_IDENTITY" --options runtime "$TIMESTAMP" "$APP"
+SIGN=(codesign --force --sign "$CODESIGN_IDENTITY" --options runtime "$TIMESTAMP")
+if [ "$SANDBOX" = 1 ]; then SIGN+=(--entitlements Resources/Flickrino.entitlements); fi
+"${SIGN[@]}" "$APP"
 
 echo
 echo "Built $APP"

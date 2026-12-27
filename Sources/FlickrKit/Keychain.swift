@@ -10,7 +10,14 @@ public enum KeychainReadResult: Sendable, Equatable {
 
 /// Thin wrapper over the login keychain for the handful of secrets this app holds.
 public enum Keychain {
-    public static let service = "com.flickrino.credentials"
+    public static let service = service(forBundleID: Bundle.main.bundleIdentifier)
+
+    /// Trial builds, such as `com.flickrino.app.sandbox`, keep their own item, so that they never read
+    /// or replace the credentials of the installed app.
+    static func service(forBundleID bundleID: String?) -> String {
+        guard let bundleID, bundleID.hasPrefix("com.flickrino.app.") else { return "com.flickrino.credentials" }
+        return "\(bundleID).credentials"
+    }
 
     /// Atomically updates an existing Keychain item in place, preserving its ACL,
     /// and only inserts a new item when none exists yet (`errSecItemNotFound`).

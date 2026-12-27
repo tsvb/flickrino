@@ -1,4 +1,4 @@
-# Flickrino
+# Shutterkeep
 
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
@@ -10,19 +10,22 @@ Built with SwiftUI and SwiftPM, with no third-party dependencies. OAuth signing,
 the Flickr client, the local search index, and the AI clients are all in
 `FlickrKit`.
 
-Flickrino is an independent project. It is not affiliated with Flickr or SmugMug.
+Shutterkeep is an independent project. This product uses the Flickr API but is not
+endorsed or certified by SmugMug, Inc.
 
 ## Requirements
 
 - macOS 15 or later, on Apple silicon or Intel. Some Apple Intelligence features
   need macOS 26 or 27.
-- A Flickr account and your own [Flickr API key](https://www.flickr.com/services/apps/create/).
+- A Flickr account, and your own [Flickr API key](https://www.flickr.com/services/apps/create/)
+  unless your copy came with one.
 
 ## Install
 
 Download the disk image from the
 [latest release](https://github.com/tsvb/flickrino/releases/latest), open it, and
-drag Flickrino to Applications. The app is signed and notarized by Apple. There is
+drag Shutterkeep to Applications. Up to version 1.0.1 it was called Flickrino: delete
+that app, and Shutterkeep picks up its library, settings, and sign-in. The app is signed and notarized by Apple. There is
 no automatic updater, so check that page for new versions.
 
 ## Build from source
@@ -32,14 +35,14 @@ You need Xcode 27.
 ```sh
 git clone https://github.com/tsvb/flickrino.git
 cd flickrino
-./Scripts/build-app.sh          # builds dist/Flickrino.app
-open dist/Flickrino.app
+./Scripts/build-app.sh          # builds dist/Shutterkeep.app
+open dist/Shutterkeep.app
 ```
 
 To install your build:
 
 ```sh
-cp -R dist/Flickrino.app /Applications/
+cp -R dist/Shutterkeep.app /Applications/
 ```
 
 For development, `swift build` and `swift test` work as usual, and Xcode can
@@ -233,9 +236,10 @@ graph and coerces at the point of use.
   (macOS 15+). `JSONValue` is a typed `Sendable` enum and `LoopbackServer` uses
   `Synchronization.Mutex`.
 
-## Contributing and security
+## Privacy, contributing, and security
 
-See [CONTRIBUTING.md](CONTRIBUTING.md) for how to build, test, and propose a
+See [PRIVACY.md](PRIVACY.md) for what the app does with your data,
+[CONTRIBUTING.md](CONTRIBUTING.md) for how to build, test, and propose a
 change, and [SECURITY.md](SECURITY.md) for how to report a vulnerability and what
 the app connects to.
 

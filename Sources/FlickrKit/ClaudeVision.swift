@@ -114,6 +114,9 @@ public struct VisionSettings: Sendable, Codable, Equatable {
     /// Tied to the address so that editing the URL afterward needs a new approval.
     public private(set) var approvedRemoteServer: String
 
+    /// The services the user agreed to send photos to, by `VisionProvider.rawValue`.
+    public private(set) var photoConsents: Set<String> = []
+
     /// Whether the current `localServerURL` is the remote server the user approved.
     public var allowRemoteLocalServerHTTPS: Bool {
         get { !approvedRemoteServer.isEmpty && approvedRemoteServer == Self.serverIdentity(localServerURL) }
@@ -163,6 +166,42 @@ public struct VisionSettings: Sendable, Codable, Equatable {
         case .applePrivateCloud, .gemini, .claude: return true
         case .localServer: return remoteServerHost != nil
         }
+    }
+
+    /// The services to offer. Private Cloud Compute is left out where it can't be used, unless it is
+    /// what was chosen, so that the choice stays visible with the reason.
+    public func providerChoices(privateCloudAvailable: Bool) -> [VisionProvider] {
+        VisionProvider.allCases.filter { $0 != .applePrivateCloud || privateCloudAvailable || provider == $0 }
+    }
+
+    // MARK: Consent
+
+    /// The company's service that receives photos, if there is one. A server the user runs is approved
+    /// by address instead; see `allowRemoteLocalServerHTTPS`.
+    public var photoRecipient: VisionProvider? {
+        switch provider {
+        case .applePrivateCloud, .gemini, .claude: provider
+        case .appleOnDevice, .localServer: nil
+        }
+    }
+
+    /// Whether the user has yet to agree to send photos to this service. Nothing is sent until they do.
+    public var needsPhotoConsent: Bool {
+        photoRecipient.map { !photoConsents.contains($0.rawValue) } ?? false
+    }
+
+    public mutating func allowPhotos(to provider: VisionProvider) { photoConsents.insert(provider.rawValue) }
+    public mutating func withdrawPhotos(from provider: VisionProvider) { photoConsents.remove(provider.rawValue) }
+
+    /// Says who gets what, for asking the user to agree. Must match what `VisionRunner` sends.
+    public var photoConsentMessage: String {
+        let company = destinationLabel
+        let service = provider == .applePrivateCloud ? "Apple\u{2019}s Private Cloud Compute" : company
+        var text = "Each photo you analyze is sent to \(service), with its title, description, tags, and date taken, and any extra instructions from Settings. Camera and location data in the file is not sent."
+        if provider == .gemini {
+            text += " If you use Google\u{2019}s free tier, Google may use what you send to improve its products."
+        }
+        return text + " \(company)\u{2019}s terms and privacy policy apply. You can withdraw this in Settings \u{2192} AI."
     }
 
     public init(
@@ -217,6 +256,7 @@ public struct VisionSettings: Sendable, Codable, Equatable {
         let decodedMaxDim = try c.decodeIfPresent(Int.self, forKey: .maxImageDimension) ?? 1568
         maxImageDimension = ImagePreparer.clampedDimension(decodedMaxDim)
         extraInstructions = try c.decodeIfPresent(String.self, forKey: .extraInstructions) ?? ""
+        photoConsents = try c.decodeIfPresent(Set<String>.self, forKey: .photoConsents) ?? []
         if let approved = try c.decodeIfPresent(String.self, forKey: .approvedRemoteServer) {
             approvedRemoteServer = approved
         } else {

@@ -142,9 +142,9 @@ private struct RootDetailContent: View {
                 ProgressView("Unlocking keychain…")
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if !model.isConfigured {
-                setupPrompt
+                welcome(setupPrompt)
             } else if !model.isConnected {
-                connectPrompt
+                welcome(connectPrompt)
             } else if model.source == .places {
                 PlacesMapView()
             } else if model.source == .duplicates {
@@ -161,11 +161,18 @@ private struct RootDetailContent: View {
         }
     }
 
+    /// What people see before they connect, with who the app is not from and what it does with their data.
+    private func welcome(_ prompt: some View) -> some View {
+        prompt
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .safeAreaInset(edge: .bottom) { FlickrNotice().padding() }
+    }
+
     private var setupPrompt: some View {
         ContentUnavailableView {
             Label("Add your Flickr API key", systemImage: "key")
         } description: {
-            Text("Flickrino needs the API key and shared secret from your Flickr app to talk to your account.")
+            Text("\(AppInfo.name) needs the API key and shared secret from your Flickr app to talk to your account.")
         } actions: {
             Button("Open Settings") { onOpenSettings() }
                 .buttonStyle(.borderedProminent)
@@ -177,7 +184,7 @@ private struct RootDetailContent: View {
         ContentUnavailableView {
             Label("Connect your Flickr account", systemImage: "person.crop.circle.badge.plus")
         } description: {
-            Text("Sign in through Flickr so Flickrino can see your photos, including private ones.")
+            Text("Sign in through Flickr so \(AppInfo.name) can see your photos, including private ones.")
         } actions: {
             Button("Connect to Flickr") { onConnect() }
                 .buttonStyle(.borderedProminent)
@@ -197,7 +204,7 @@ private struct RootSubtitleView<Content: View>: View {
 
     var body: some View {
         content
-            .navigationTitle(model.isConnected ? model.sourceTitle : "Flickrino")
+            .navigationTitle(model.isConnected ? model.sourceTitle : AppInfo.name)
             .navigationSubtitle(subtitle)
     }
 

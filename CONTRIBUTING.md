@@ -10,8 +10,13 @@ You need macOS 15 or later to run the app, and Xcode 27 to build it.
 ```sh
 swift build
 swift test
-./Scripts/build-app.sh   # builds dist/Flickrino.app
+./Scripts/build-app.sh   # builds dist/Shutterkeep.app
 ```
+
+To try the app in the App Sandbox, which the Mac App Store requires, build it with
+`SANDBOX=1 ./Scripts/build-app.sh`. The result, `dist/Shutterkeep-Sandbox.app`, keeps
+its own library, settings, and credentials, so you have to connect it to Flickr
+separately. Releases are not sandboxed.
 
 There is no hosted CI, so please run every check before you open a pull request:
 

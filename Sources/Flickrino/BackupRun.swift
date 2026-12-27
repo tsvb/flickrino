@@ -298,6 +298,15 @@ enum BackupDestination: Equatable {
     /// The last folder can't be found, most likely because its drive isn't connected.
     case missing(path: String)
 
+    /// Where to go if no folder was ever chosen. In the App Sandbox, only folders that the user picks can
+    /// be written to, so there is none.
+    static func fallback(isSandboxed: Bool = isSandboxed) -> URL? {
+        isSandboxed ? nil : FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first
+    }
+
+    /// macOS sets this for every sandboxed app.
+    static let isSandboxed = ProcessInfo.processInfo.environment["APP_SANDBOX_CONTAINER_ID"] != nil
+
     /// - Parameters:
     ///   - bookmark: preferred, because it still finds a folder that was moved or renamed.
     ///   - fallback: where to go if no folder was ever chosen.

@@ -1,0 +1,5 @@
+// Settings for the Mac App Store build. The Flickr key that everyone who uses it shares comes from
+// Secrets.xcconfig, which is never committed. See APP_STORE.md.
+FLICKR_API_KEY =
+FLICKR_API_SECRET =
+#include? "Secrets.xcconfig"

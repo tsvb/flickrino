@@ -138,6 +138,8 @@ struct UploadSheet: View {
     @State private var showFolderImporter = false
     @State private var isTargeted = false
     @State private var uploadTask: Task<Void, Never>?
+    /// Set while asking whether the AI service may get photos; holds the tags of the upload that waits.
+    @State private var pendingConsent: (settings: VisionSettings, batchTags: [String])?
 
     @AppStorage("flickrino.upload.sendToAIQueue") private var sendToAIQueue = false
     @AppStorage("flickrino.upload.autoApplyAI.v2") private var autoApplyAI = false
@@ -348,7 +350,11 @@ struct UploadSheet: View {
                         .keyboardShortcut(summary.pendingCount == 0 ? .cancelAction : nil)
                 }
                 Button("Upload \(summary.pendingCount) File\(summary.pendingCount == 1 ? "" : "s")") {
-                    startUpload(batchTags: parsedBatchTags)
+                    if sendToAIQueue, model.canRunVision, model.visionSettings.needsPhotoConsent {
+                        pendingConsent = (model.visionSettings, parsedBatchTags)
+                    } else {
+                        startUpload(batchTags: parsedBatchTags)
+                    }
                 }
                 .buttonStyle(.borderedProminent)
                 .disabled(summary.pendingCount == 0 || isUploading || queue.isScanning || !model.canWrite)
@@ -369,6 +375,21 @@ struct UploadSheet: View {
             allowsMultipleSelection: true
         ) { result in
             if case let .success(urls) = result { queue.add(urls, model: model) }
+        }
+        .confirmationDialog(
+            "Send photos to \(pendingConsent?.settings.destinationLabel ?? "") after uploading?",
+            isPresented: Binding(get: { pendingConsent != nil }, set: { if !$0 { pendingConsent = nil } }),
+            titleVisibility: .visible,
+            presenting: pendingConsent
+        ) { pending in
+            Button("Allow and Upload") {
+                model.visionSettings.allowPhotos(to: pending.settings.provider)
+                startUpload(batchTags: pending.batchTags)
+            }
+            Button("Upload Without AI") { startUpload(batchTags: pending.batchTags, usesAI: false) }
+            Button("Cancel", role: .cancel) {}
+        } message: { pending in
+            Text(pending.settings.photoConsentMessage)
         }
         .interactiveDismissDisabled(isUploading || summary.pendingCount > 0)
         .onDisappear {
@@ -463,14 +484,14 @@ struct UploadSheet: View {
         )
     }
 
-    private func startUpload(batchTags: [String]) {
+    private func startUpload(batchTags: [String], usesAI: Bool = true) {
         var applied = options
         applied.tags = batchTags
         uploadTask = Task {
             let canClose = await queue.upload(
                 options: applied,
                 albumID: targetAlbumID,
-                sendToAIQueue: sendToAIQueue,
+                sendToAIQueue: sendToAIQueue && usesAI,
                 autoApplyAI: autoApplyAI,
                 startAI: model.canRunVision,
                 model: model
