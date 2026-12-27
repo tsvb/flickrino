@@ -43,6 +43,26 @@ public func runConcurrent<Item: Sendable, Output: Sendable>(
     return results
 }
 
+/// Spaces out the starts of concurrent calls, so that together they stay under a rate.
+actor CallPacer {
+    private let interval: Duration
+    private var nextStart: ContinuousClock.Instant?
+
+    init(interval: Duration) {
+        self.interval = interval
+    }
+
+    /// Waits for the caller's turn. The first call goes ahead at once. Throws if canceled meanwhile.
+    func waitForTurn() async throws {
+        try Task.checkCancellation()
+        guard interval > .zero else { return }
+        let now = ContinuousClock.now
+        let start = max(nextStart ?? now, now)
+        nextStart = start + interval
+        if start > now { try await Task.sleep(until: start, clock: .continuous) }
+    }
+}
+
 /// Shared helpers for parsing user-entered comma-separated tags and encoding them
 /// in Flickr's space-delimited, quoted syntax.
 public enum FlickrTags {

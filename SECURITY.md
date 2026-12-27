@@ -17,8 +17,9 @@ There is no bounty; this is a one-developer project.
 ## Supported versions
 
 Only the [latest release](https://github.com/tsvb/flickrino/releases/latest) and
-the latest commit on `main` are supported. There is no back-porting. The app has
-no automatic updater, so check the releases page for fixes.
+the latest commit on `main` are supported. There is no back-porting. The
+download has no automatic updater, so check the releases page for fixes. The Mac App
+Store updates the version from there.
 
 ## What Shutterkeep protects, and how
 
@@ -28,9 +29,10 @@ no automatic updater, so check the releases page for fixes.
   choose when connecting. With a `read` or `write` token, Flickr itself refuses.
 - **Downloads** follow redirects only to Flickr's media hosts, and backups refuse
   to write outside the folder you chose or through symbolic links.
-- **Releases** are signed with a Developer ID and notarized by Apple, and each has
-  a SHA-256 checksum next to it. All builds use the Hardened Runtime. The app is
-  not sandboxed.
+- **Releases** on GitHub are signed with a Developer ID and notarized by Apple, and
+  each has a SHA-256 checksum next to it. They are not sandboxed. The Mac App Store
+  version runs in the App Sandbox, so it only sees files and folders that you choose.
+  All builds use the Hardened Runtime.
 
 ## Where your data goes
 

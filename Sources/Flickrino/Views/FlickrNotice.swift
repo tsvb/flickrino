@@ -7,7 +7,7 @@ struct FlickrNotice: View {
     static let text = "This product uses the Flickr API but is not endorsed or certified by SmugMug, Inc."
     static let privacyPolicy = URL(string: "https://github.com/tsvb/flickrino/blob/main/PRIVACY.md")!
 
-    static let help = URL(string: "https://github.com/tsvb/flickrino#readme")!
+    static let help = URL(string: "https://github.com/tsvb/flickrino/blob/main/HELP.md")!
     static let support = URL(string: "https://github.com/tsvb/flickrino/issues")!
 
     var body: some View {

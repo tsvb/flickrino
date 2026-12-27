@@ -13,8 +13,11 @@ struct FlickrNoticeTests {
         let info = try #require(PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any])
         let copyright = try #require(info["NSHumanReadableCopyright"] as? String)
         #expect(copyright.hasSuffix(FlickrNotice.text))
-        // The link in the app opens this file on GitHub.
+        // The links in the app open these files on GitHub.
         #expect(FlickrNotice.privacyPolicy.lastPathComponent == "PRIVACY.md")
-        #expect(FileManager.default.fileExists(atPath: root.appendingPathComponent("PRIVACY.md").path))
+        #expect(FlickrNotice.help.lastPathComponent == "HELP.md")
+        for link in [FlickrNotice.privacyPolicy, FlickrNotice.help] {
+            #expect(FileManager.default.fileExists(atPath: root.appendingPathComponent(link.lastPathComponent).path))
+        }
     }
 }
